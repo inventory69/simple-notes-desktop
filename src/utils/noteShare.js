@@ -5,6 +5,7 @@
  * No DOM, no Tauri — testable in isolation.
  */
 import { Marked } from 'marked';
+import { byOrder, normalize, TEXT_INDENT } from './checklistNesting.js';
 import { IMAGE_REGEX, imagePlaceholderText, parseImageAlt } from './imageAltTokens.js';
 import { tolerantTables } from './markdownTable.js';
 
@@ -19,11 +20,13 @@ function escapeAttr(str) {
  *  but rendered as real Markdown checkboxes instead of "✓ "/"• " bullets. */
 function noteBody(note) {
   if (note.noteType === 'CHECKLIST' && Array.isArray(note.checklistItems)) {
-    return note.checklistItems
-      .slice()
-      .sort((a, b) => a.order - b.order)
+    // Unterpunkte: zwei Leerzeichen Einzug (GFM-verschachtelte Task-Liste), wie Android
+    return normalize(byOrder(note.checklistItems))
       .filter((item) => item.text.trim() !== '')
-      .map((item) => `- [${item.isChecked ? 'x' : ' '}] ${item.text.trim()}`)
+      .map(
+        (item) =>
+          `${TEXT_INDENT.repeat(item.indentationLevel ?? 0)}- [${item.isChecked ? 'x' : ' '}] ${item.text.trim()}`,
+      )
       .join('\n');
   }
   return (note.content ?? '').trim();

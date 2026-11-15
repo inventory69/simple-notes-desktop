@@ -399,3 +399,89 @@ describe('NoteEditor — addChecklistItem shortcut & header button', () => {
     expect(editor.currentNote.checklistItems.length).toBe(2);
   });
 });
+
+describe('NoteEditor — Unterpunkte (Android-Parität)', () => {
+  let NoteEditor;
+  let editor;
+
+  beforeEach(async () => {
+    setupDOM();
+    vi.clearAllMocks();
+    const mod = await import('../components/NoteEditor.js');
+    NoteEditor = mod.NoteEditor;
+    editor = new NoteEditor();
+    editor.scheduleSave = vi.fn();
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.resetModules();
+  });
+
+  const item = (id, isChecked, order, indentationLevel = 0) => ({
+    id,
+    text: id,
+    isChecked,
+    order,
+    originalOrder: order,
+    indentationLevel,
+  });
+  const rows = () =>
+    Array.from(document.querySelectorAll('#checklist-container .checklist-item, .checklist-separator')).map((el) =>
+      el.classList.contains('checklist-separator')
+        ? '|'
+        : `${el.classList.contains('checklist-item-child') ? '-' : ''}${el.dataset.itemId}${el.classList.contains('checked') ? '*' : ''}`,
+    );
+
+  it('abgehakter Unterpunkt bleibt beim offenen Oberpunkt über dem Trenner, eingerückt', () => {
+    editor.currentNote = {
+      id: 'n',
+      noteType: 'CHECKLIST',
+      checklistSortOption: 'MANUAL',
+      checklistItems: [item('A', false, 0), item('a1', true, 1, 1), item('B', true, 2)],
+    };
+    editor.renderChecklist();
+    expect(rows()).toEqual(['A', '-a1*', '|', 'B*']);
+    expect(document.querySelector('.checklist-separator-text').textContent).toBe('1 completed');
+  });
+
+  it('Oberpunkt abhaken nimmt die Gruppe unter den Trenner mit', () => {
+    editor.currentNote = {
+      id: 'n',
+      noteType: 'CHECKLIST',
+      checklistSortOption: 'MANUAL',
+      checklistItems: [item('A', false, 0), item('a1', false, 1, 1), item('B', false, 2)],
+    };
+    editor.renderChecklist();
+    const box = document.querySelector('.checklist-item[data-item-id="A"] input[type="checkbox"]');
+    box.checked = true;
+    box.dispatchEvent(new Event('change'));
+    expect(rows()).toEqual(['B', '|', 'A*', '-a1*']);
+  });
+
+  it('Tab rückt ein, Shift+Tab rückt aus, Enter erbt die Ebene', () => {
+    editor.currentNote = {
+      id: 'n',
+      noteType: 'CHECKLIST',
+      checklistSortOption: 'MANUAL',
+      checklistItems: [item('A', false, 0), item('B', false, 1)],
+    };
+    editor.renderChecklist();
+    const textOf = (id) => document.querySelector(`.checklist-item[data-item-id="${id}"] .checklist-item-text`);
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    textOf('B').dispatchEvent(tab);
+    expect(tab.defaultPrevented).toBe(true);
+    expect(rows()).toEqual(['A', '-B']);
+
+    textOf('B').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    expect(editor.currentNote.checklistItems.map((i) => i.indentationLevel)).toEqual([0, 1, 1]);
+
+    textOf('B').dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true }));
+    expect(rows().filter((r) => r.includes('B'))).toEqual(['B']);
+
+    // Erste Zeile: Tab bleibt beim Fokuswechsel
+    const firstTab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    textOf('A').dispatchEvent(firstTab);
+    expect(firstTab.defaultPrevented).toBe(false);
+  });
+});

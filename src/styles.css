@@ -1780,6 +1780,11 @@ body {
   background-color: var(--color-hover);
 }
 
+/* Unterpunkte (Android-Parität): eine Ebene, um eine Kästchenbreite eingerückt */
+.checklist-item-child {
+  margin-left: 1.75rem;
+}
+
 .checklist-item input[type="checkbox"] {
   width: 18px;
   height: 18px;
