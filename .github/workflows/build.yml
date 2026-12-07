@@ -142,7 +142,6 @@ jobs:
           releaseBody: ${{ steps.changelog.outputs.release_body }}
           releaseDraft: true
           prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
-          includeDebug: false
           updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --verbose
 
