@@ -1,3 +1,5 @@
+import { byOrder, normalize, TEXT_INDENT } from './checklistNesting.js';
+
 /** Title fallback length when the note has no title (matches Android's CALENDAR_TITLE_FALLBACK_MAX_LENGTH) */
 const TITLE_FALLBACK_MAX_LENGTH = 50;
 
@@ -10,11 +12,12 @@ const TITLE_FALLBACK_MAX_LENGTH = 50;
  */
 function formatContent(note) {
   if (note.noteType === 'CHECKLIST' && Array.isArray(note.checklistItems)) {
-    return note.checklistItems
-      .slice()
-      .sort((a, b) => a.order - b.order)
+    // Unterpunkte: zwei Leerzeichen Einzug, wie Androids Text-Teilen
+    return normalize(byOrder(note.checklistItems))
       .filter((item) => item.text.trim() !== '')
-      .map((item) => `${item.isChecked ? '✓' : '•'} ${item.text.trim()}`)
+      .map(
+        (item) => `${TEXT_INDENT.repeat(item.indentationLevel ?? 0)}${item.isChecked ? '✓' : '•'} ${item.text.trim()}`,
+      )
       .join('\n');
   }
   return (note.content ?? '').trim();

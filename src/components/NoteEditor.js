@@ -12,6 +12,21 @@ import noteService from '../services/noteService.js';
 import { assetUrl, attachImage, exportToCalendar, getAssetDataUrl } from '../services/tauri.js';
 import { colorPicker } from '../utils/ColorPicker.js';
 import { buildCalendarPayload, buildCalendarPayloadForItem } from '../utils/calendarExport.js';
+import {
+  byOrder,
+  finishDrag,
+  groupRange,
+  inCheckedSection,
+  indent,
+  levelForNewRowAfter,
+  move,
+  openRowCount,
+  outdent,
+  remove,
+  sortGroups,
+  toggle,
+  withoutBlank,
+} from '../utils/checklistNesting.js';
 import { computeImageRewrite, parseImageAlt } from '../utils/imageAltTokens.js';
 import { markdownHighlightExtensions } from '../utils/markdownHighlight.js';
 import { tolerantTables } from '../utils/markdownTable.js';
@@ -504,16 +519,18 @@ export class NoteEditor {
     const items = this.sortChecklistItems(this.currentNote.checklistItems, sortOption);
 
     // F2: Separator-Position berechnen
-    const checkedCount = items.filter((item) => item.isChecked).length;
-    const uncheckedCount = items.length - checkedCount;
+    // Unterpunkte: der Abschnitt einer Zeile ist der Zustand ihres Oberpunkts; abgehakte Unterpunkte
+    // offener Oberpunkte stehen über dem Trenner (Android-Parität, ChecklistNesting.openRowCount).
+    const uncheckedCount = openRowCount(items);
+    const checkedCount = items.length - uncheckedCount;
     let separatorIndex = -1;
 
     // Separator only makes sense when BOTH groups exist
     if (checkedCount > 0 && uncheckedCount > 0) {
       if (sortOption === 'UNCHECKED_FIRST' || sortOption === 'MANUAL') {
-        separatorIndex = items.findIndex((item) => item.isChecked);
+        separatorIndex = uncheckedCount;
       } else if (sortOption === 'CHECKED_FIRST') {
-        separatorIndex = items.findIndex((item) => !item.isChecked);
+        separatorIndex = checkedCount;
       }
     }
 
@@ -535,43 +552,10 @@ export class NoteEditor {
   }
 
   // F2: Sort checklist items according to sort option
+  // Unterpunkte: gruppenweise (Android ChecklistSorter), Unterpunkte bleiben bei ihrem Oberpunkt.
+  // Flache Listen sortieren wie bisher (MANUAL nach originalOrder, sonst stabil nach order).
   sortChecklistItems(items, sortOption) {
-    const sorted = [...items];
-
-    switch (sortOption) {
-      case 'ALPHABETICAL_ASC':
-        sorted.sort((a, b) => a.text.localeCompare(b.text));
-        break;
-      case 'ALPHABETICAL_DESC':
-        sorted.sort((a, b) => b.text.localeCompare(a.text));
-        break;
-      case 'UNCHECKED_FIRST':
-        sorted.sort((a, b) => {
-          if (a.isChecked !== b.isChecked) return a.isChecked ? 1 : -1;
-          return a.order - b.order;
-        });
-        break;
-      case 'CHECKED_FIRST':
-        sorted.sort((a, b) => {
-          if (a.isChecked !== b.isChecked) return a.isChecked ? -1 : 1;
-          return a.order - b.order;
-        });
-        break;
-      default: {
-        // Android-Parität (ChecklistSorter.kt): unchecked vor checked, innerhalb jeder
-        // Gruppe nach originalOrder sortiert (zementierte Drag-Drop-Position). Falls das
-        // Feld fehlt (Pre-F04-Notiz), fällt order als Fallback ein.
-        const unchecked = sorted
-          .filter((i) => !i.isChecked)
-          .sort((a, b) => (a.originalOrder ?? a.order) - (b.originalOrder ?? b.order));
-        const checked = sorted
-          .filter((i) => i.isChecked)
-          .sort((a, b) => (a.originalOrder ?? a.order) - (b.originalOrder ?? b.order));
-        return [...unchecked, ...checked];
-      }
-    }
-
-    return sorted;
+    return sortGroups(items, sortOption);
   }
 
   // Android-Parität: order und originalOrder nach jeder strukturellen Änderung synchron halten.
@@ -585,24 +569,30 @@ export class NoteEditor {
   addChecklistItem(afterItemId = null) {
     if (!this.currentNote || this.currentNote.noteType !== 'CHECKLIST') return null;
 
-    const items = this.currentNote.checklistItems;
+    // Unterpunkte: in Strukturreihenfolge arbeiten (Gruppen ergeben sich aus der Position)
+    const items = byOrder(this.currentNote.checklistItems);
+    this.currentNote.checklistItems = items;
     const sort = this.currentNote.checklistSortOption ?? 'MANUAL';
     const hasSeparator = sort === 'MANUAL' || sort === 'UNCHECKED_FIRST';
     let insertIdx;
+    let level = 0;
 
     if (afterItemId) {
       const trigger = items.findIndex((i) => i.id === afterItemId);
-      if (hasSeparator && trigger >= 0 && items[trigger].isChecked) {
-        const firstChecked = items.findIndex((i) => i.isChecked);
-        insertIdx = firstChecked >= 0 ? firstChecked : trigger + 1;
+      if (trigger >= 0 && inCheckedSection(items, trigger)) {
+        // Die neue offene Zeile darf nicht in den erledigten Abschnitt: mit Trenner vor die erste
+        // abgehakte Gruppe, ohne Trenner hinter die Gruppe (Android placeNewOpenRow).
+        insertIdx = hasSeparator ? openRowCount(items) : groupRange(items, trigger)[1];
       } else {
         insertIdx = trigger + 1;
+        // Enter erbt die Ebene; auf einem Oberpunkt mit Unterpunkten entsteht ein erster Unterpunkt
+        if (trigger >= 0) level = levelForNewRowAfter(items, trigger);
       }
     } else {
       insertIdx = items.length;
     }
 
-    const newItem = { id: crypto.randomUUID(), text: '', isChecked: false, order: insertIdx };
+    const newItem = { id: crypto.randomUUID(), text: '', isChecked: false, order: insertIdx, indentationLevel: level };
     items.splice(insertIdx, 0, newItem);
     this._renumberOrders();
     this._pushSnapshot();
@@ -674,7 +664,8 @@ export class NoteEditor {
       // Checkbox toggle
       checkbox.addEventListener('change', () => {
         this._pushSnapshot(); // immediate snapshot before state changes
-        this.currentNote.checklistItems[originalIndex].isChecked = checkbox.checked;
+        // Unterpunkte: Oberpunkt abhaken nimmt die Unterpunkte mit, Unterpunkt aufhaken den Oberpunkt
+        this.currentNote.checklistItems = toggle(byOrder(this.currentNote.checklistItems), item.id, checkbox.checked);
         this._pushSnapshot(); // snapshot after
         this._scheduleLocalUpdate();
         this.scheduleSave();
@@ -726,11 +717,14 @@ export class NoteEditor {
           setTimeout(() => {
             // Guard: user switched to a different note during the 200ms window
             if (this.currentNote?.id !== targetNoteId) return;
+            // Chromium feuert blur auch beim Neuaufbau der Liste (Tab): Zeile hat den Fokus schon wieder
+            if (document.activeElement?.closest('.checklist-item')?.dataset.itemId === targetItemId) return;
             const idx = this.currentNote.checklistItems.findIndex((i) => i.id === targetItemId);
             if (idx === -1) return;
             if (this.currentNote.checklistItems[idx].text.trim() !== '') return;
             this._pushSnapshot();
-            this.currentNote.checklistItems.splice(idx, 1);
+            // Unterpunkte eines entfernten Oberpunkts werden Oberpunkte
+            this.currentNote.checklistItems = remove(byOrder(this.currentNote.checklistItems), targetItemId);
             this._renumberOrders();
             this._pushSnapshot();
             this.renderChecklist();
@@ -740,17 +734,37 @@ export class NoteEditor {
       });
 
       // F1: Enter → neues Item unterhalb erstellen
+      // Unterpunkte: Tab rückt ein, Shift+Tab rückt aus. Geht das nicht, bleibt Tab beim Fokuswechsel.
       textInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
           e.preventDefault();
           this.addChecklistItem(item.id);
+        } else if ((e.key === 'Tab' || e.code === 'Tab') && !e.altKey && !e.ctrlKey && !e.metaKey) {
+          // `code`: WebKitGTK meldet Shift+Tab als key "Unidentified"
+          const current = byOrder(this.currentNote.checklistItems);
+          const next = e.shiftKey ? outdent(current, item.id) : indent(current, item.id);
+          if (next === current) return;
+          e.preventDefault();
+          const caret = textInput.selectionStart;
+          this._pushSnapshot();
+          this.currentNote.checklistItems = next;
+          this._renumberOrders();
+          this._pushSnapshot();
+          this.renderChecklist();
+          this.scheduleSave();
+          const rebuilt = this.checklistContainer.querySelector(
+            `.checklist-item[data-item-id="${item.id}"] .checklist-item-text`,
+          );
+          rebuilt?.focus();
+          rebuilt?.setSelectionRange(caret, caret);
         }
       });
 
       // Delete button
       deleteBtn.addEventListener('click', () => {
         this._pushSnapshot();
-        this.currentNote.checklistItems.splice(originalIndex, 1);
+        // Unterpunkte eines gelöschten Oberpunkts werden Oberpunkte
+        this.currentNote.checklistItems = remove(byOrder(this.currentNote.checklistItems), item.id);
         this._renumberOrders();
         this._pushSnapshot();
         this.renderChecklist();
@@ -847,8 +861,10 @@ export class NoteEditor {
       window.addEventListener('blur', onBlur);
 
       // Track source item's checked state for visual cross-boundary feedback
+      // Unterpunkte: entscheidend ist der Abschnitt (Zustand des Oberpunkts), nicht die Zeile selbst
       const sourceItem = sortedItems[displayIndex];
       const sourceChecked = sourceItem ? sourceItem.isChecked : false;
+      const sourceSection = sourceItem ? inCheckedSection(sortedItems, displayIndex) : false;
       let visuallyToggled = false;
 
       const onMouseMove = (moveEvent) => {
@@ -876,12 +892,13 @@ export class NoteEditor {
         // Visual cross-boundary feedback: toggle dragged item appearance
         // when it hovers over an item with a different checked state
         const targetItem = sortedItems[clampedTarget];
-        const wouldToggle = targetItem && targetItem.isChecked !== sourceChecked;
+        const targetSection = targetItem ? inCheckedSection(sortedItems, clampedTarget) : sourceSection;
+        const wouldToggle = targetSection !== sourceSection;
         if (wouldToggle !== visuallyToggled) {
           visuallyToggled = wouldToggle;
           const checkbox = dragItem.querySelector('input[type="checkbox"]');
           const textEl = dragItem.querySelector('.checklist-item-text');
-          const displayChecked = wouldToggle ? !sourceChecked : sourceChecked;
+          const displayChecked = wouldToggle ? targetSection : sourceChecked;
           dragItem.classList.toggle('checked', displayChecked);
           if (checkbox) checkbox.checked = displayChecked;
           if (textEl) textEl.style.opacity = displayChecked ? '0.5' : '1';
@@ -930,31 +947,25 @@ export class NoteEditor {
         dragItem.classList.remove('dragging');
 
         if (currentIndex !== dragIndex) {
-          // Perform the move in the data model
+          // Perform the move in the data model.
+          // Unterpunkte (Android-Parität): die Anzeige-Reihenfolge wird zur neuen Struktur. Über den
+          // Trenner gezogen übernimmt die Zeile den Zustand des Ziel-Abschnitts (move); die Unterpunkte
+          // eines gezogenen Oberpunkts rücken hinter ihn, mitten in einer Gruppe wird die Zeile
+          // Unterpunkt (finishDrag).
           const sourceItem = sortedItems[dragIndex];
-          const targetItem = sortedItems[currentIndex];
+          if (sourceItem) {
+            const [groupStartIdx, groupEndIdx] = groupRange(sortedItems, dragIndex);
+            const formerChildIds =
+              groupStartIdx === dragIndex ? sortedItems.slice(dragIndex + 1, groupEndIdx).map((i) => i.id) : [];
+            this.currentNote.checklistItems = finishDrag(
+              move(sortedItems, dragIndex, currentIndex),
+              sourceItem.id,
+              formerChildIds,
+            );
+            this._renumberOrders();
 
-          if (sourceItem && targetItem) {
-            const sourceOrigIdx = this.currentNote.checklistItems.findIndex((i) => i.id === sourceItem.id);
-            const targetOrigIdx = this.currentNote.checklistItems.findIndex((i) => i.id === targetItem.id);
-
-            if (sourceOrigIdx !== -1 && targetOrigIdx !== -1) {
-              // Remove from source and insert at target
-              const [moved] = this.currentNote.checklistItems.splice(sourceOrigIdx, 1);
-
-              // Auto-toggle: if dragged across the checked/unchecked boundary,
-              // toggle the isChecked state (matching Android app behavior)
-              if (sourceItem.isChecked !== targetItem.isChecked) {
-                moved.isChecked = targetItem.isChecked;
-              }
-
-              const insertIdx = this.currentNote.checklistItems.findIndex((i) => i.id === targetItem.id);
-              this.currentNote.checklistItems.splice(currentIndex > dragIndex ? insertIdx + 1 : insertIdx, 0, moved);
-              this._renumberOrders();
-
-              // Switch to MANUAL sort if re-ordering manually
-              this.currentNote.checklistSortOption = 'MANUAL';
-            }
+            // Switch to MANUAL sort if re-ordering manually
+            this.currentNote.checklistSortOption = 'MANUAL';
           }
 
           this._pushSnapshot();
@@ -974,8 +985,10 @@ export class NoteEditor {
     const checked = item.isChecked ? 'checked' : '';
     const isEmpty = item.text.trim() === '';
     const emptyClass = isEmpty ? 'checklist-item-empty' : '';
+    // Unterpunkte: eingerückt, Griff rückt mit ein
+    const childClass = (item.indentationLevel ?? 0) > 0 ? 'checklist-item-child' : '';
     return `
-      <div class="checklist-item ${checked} ${emptyClass}" data-item-id="${item.id}">
+      <div class="checklist-item ${checked} ${emptyClass} ${childClass}" data-item-id="${item.id}">
         <span class="checklist-drag-handle" title="Drag to reorder">⋮</span>
         <input type="checkbox" ${checked} />
         <div class="checklist-item-text-wrapper">
@@ -1575,9 +1588,11 @@ export class NoteEditor {
     if (note?.noteType !== 'CHECKLIST' || !Array.isArray(note.checklistItems)) {
       return note;
     }
-    const cleaned = note.checklistItems
-      .filter((i) => i.text.trim() !== '')
-      .map((i, idx) => ({ ...i, order: idx, originalOrder: idx }));
+    const cleaned = withoutBlank(byOrder(note.checklistItems)).map((i, idx) => ({
+      ...i,
+      order: idx,
+      originalOrder: idx,
+    }));
     return { ...note, checklistItems: cleaned };
   }
 

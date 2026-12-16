@@ -193,7 +193,7 @@ impl Note {
     }
 
     /// Inhalt verschieden? Typabhängig wie Android: Bei Checklisten nur Titel und Items (Text,
-    /// Haken, Reihenfolge), nie der Fallback-`content`, den die Checkliste mitschleppt.
+    /// Haken, Reihenfolge, Ebene), nie der Fallback-`content`, den die Checkliste mitschleppt.
     pub fn content_differs(&self, other: &Note) -> bool {
         if self.note_type != other.note_type || self.title != other.title {
             return true;
@@ -202,11 +202,14 @@ impl Note {
             return self.content.trim() != other.content.trim();
         }
         let sorted = |n: &Note| {
-            let mut items: Vec<(i32, String, bool)> = n
+            let mut items: Vec<(i32, String, bool, i64)> = n
                 .checklist_items
                 .iter()
                 .flatten()
-                .map(|i| (i.order, i.text.clone(), i.is_checked))
+                .map(|i| {
+                    let level = i.extra.get("indentationLevel").and_then(|v| v.as_i64());
+                    (i.order, i.text.clone(), i.is_checked, level.unwrap_or(0))
+                })
                 .collect();
             items.sort_by_key(|i| i.0);
             items

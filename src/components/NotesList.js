@@ -4,6 +4,7 @@ import { marked } from 'marked';
 import { dialogService } from '../services/DialogService.js';
 import noteService, { editedAt } from '../services/noteService.js';
 import { colorPicker } from '../utils/ColorPicker.js';
+import { sortGroups } from '../utils/checklistNesting.js';
 import { imagePreviewText } from '../utils/imageAltTokens.js';
 import { flattenTableRows } from '../utils/markdownTable.js';
 import { getColorPair, NOTE_COLORS } from '../utils/noteColors.js';
@@ -1095,26 +1096,8 @@ export class NotesList {
       return ['Empty checklist'];
     }
 
-    const sorted = [...items];
-    switch (sortOption) {
-      case 'ALPHABETICAL_ASC':
-        sorted.sort((a, b) => a.text.localeCompare(b.text));
-        break;
-      case 'ALPHABETICAL_DESC':
-        sorted.sort((a, b) => b.text.localeCompare(a.text));
-        break;
-      case 'CHECKED_FIRST':
-        sorted.sort((a, b) => {
-          if (a.isChecked !== b.isChecked) return a.isChecked ? -1 : 1;
-          return a.order - b.order;
-        });
-        break;
-      default:
-        sorted.sort((a, b) => {
-          if (a.isChecked !== b.isChecked) return a.isChecked ? 1 : -1;
-          return (a.originalOrder ?? a.order) - (b.originalOrder ?? b.order);
-        });
-    }
+    // Unterpunkte: gruppenweise wie im Editor (Android ChecklistSorter), Unterpunkte bleiben beim Oberpunkt
+    const sorted = sortGroups(items, sortOption || 'MANUAL');
 
     const total = sorted.length;
     const checked = sorted.filter((item) => item.isChecked).length;
@@ -1122,7 +1105,9 @@ export class NotesList {
     const previewItems = sorted.slice(0, 3).map((item) => {
       const icon = item.isChecked ? '☑' : '☐';
       const text = item.text.length > 100 ? `${item.text.substring(0, 100)}…` : item.text;
-      return `${icon} ${text}`;
+      // Unterpunkte: Geviert-Leerzeichen, wird anders als ein Leerzeichen im HTML nicht zusammengefasst
+      const indent = (item.indentationLevel ?? 0) > 0 ? '\u2003' : '';
+      return `${indent}${icon} ${text}`;
     });
 
     if (total > 3) {

@@ -1775,6 +1775,21 @@ mod tests {
     }
 
     #[test]
+    fn indent_counts_as_content() {
+        // Android-Parität (Note.contentDiffers): nur die Ebene geändert, Text und Haken gleich.
+        let stored = checklist();
+        let mut indented = stored.clone();
+        indented.updated_at = 9_000;
+        let extra = &mut indented.checklist_items.as_mut().unwrap()[0].extra;
+        extra.insert("indentationLevel".into(), 1.into());
+        assert_eq!(content_time(&indented, Some(&stored)), 9_000);
+        // Fehlendes Feld = Ebene 0: das Frontend ergänzt es beim Bearbeiten.
+        let extra = &mut indented.checklist_items.as_mut().unwrap()[0].extra;
+        extra.insert("indentationLevel".into(), 0.into());
+        assert_eq!(content_time(&indented, Some(&stored)), 1_000);
+    }
+
+    #[test]
     fn content_time_falls_back_for_stored_note_without_field() {
         let mut stored = checklist();
         stored.content_updated_at = None;
