@@ -1,6 +1,7 @@
 mod activity_log;
 mod assets;
 mod calendar;
+mod crypto;
 mod error;
 mod folders;
 mod images;

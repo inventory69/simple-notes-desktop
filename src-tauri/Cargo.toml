@@ -44,6 +44,10 @@ image = "0.25"
 webp = "0.3"
 sha2 = "0.10"
 kamadak-exif = "0.6"
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
+pbkdf2 = "0.12"
+hex = "0.4"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
 # Nur für Tests: Mock-WebDAV-Server für die HTTP-Schicht (E2EE-Gate)
 [dev-dependencies]
@@ -56,6 +60,10 @@ glib = "0.18"
 # Windows-only: In-App-Updater (Linux-Nutzer aktualisieren via Paketmanager)
 [target.'cfg(target_os = "windows")'.dependencies]
 tauri-plugin-updater = "2"
+
+# PBKDF2 mit 600 000 Iterationen (E2EE): unoptimiert rund 7 s je Ableitung, so rund 3,5 s (cargo test, tauri dev)
+[profile.dev.package.sha2]
+opt-level = 3
 
 # Release Profil Optimierungen
 [profile.release]
