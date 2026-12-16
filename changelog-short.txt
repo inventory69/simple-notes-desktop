@@ -1,5 +1,5 @@
-- Pressing Enter while the conflict dialog appears now keeps your text instead of loading the server version
-- Fewer false sync conflicts on Nutstore, Nextcloud and Apache, for example after moving a note to another folder
-- A note moved to another folder and back before syncing no longer disappears from the server
-- Saving over a version that another device synced in the meantime now asks instead of overwriting it
-- The activity log shows why a conflict happened and no longer cuts off long entries
+- Checklists now support sub-items, in sync with the Android app
+- Tab indents a checklist item, Shift+Tab moves it back out
+- Checking or dragging an item takes its sub-items along
+- Sub-items also show up indented in the note list, when sharing and when printing
+- Checklists sorted by creation date on Android keep that order on the desktop

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-16
+
+### Added
+
+- Checklists show and edit sub-items, matching the Android app since v2.24.0 ([a357034](https://github.com/inventory69/simple-notes-desktop/commit/a357034f6e2346094f12814c4792d20c2b512aa0))
+  - Tab indents an item and Shift+Tab outdents it; a new item created with Enter keeps the level of its neighbors
+  - Checking an item checks its sub-items, and unchecking a sub-item of a checked item unchecks that item as well
+  - A checked sub-item stays with its open parent; only whole groups move below the separator, and every sort mode keeps groups together
+  - Dragging an item moves its sub-items along, and dropping it inside a group turns it into a sub-item
+  - The note list, sharing, printing and the calendar export show the indent too
+  - Notes without sub-items read and save exactly as before
+
+### Changed
+
+- Checklists sorted by creation date in the Android app now keep that order on the desktop instead of falling back to the manual order ([a357034](https://github.com/inventory69/simple-notes-desktop/commit/a357034f6e2346094f12814c4792d20c2b512aa0))
+
 ## [0.16.1] - 2026-11-27
 
 ### Fixed
