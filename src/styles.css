@@ -1780,9 +1780,10 @@ body {
   background-color: var(--color-hover);
 }
 
-/* Unterpunkte (Android-Parität): eine Ebene, um eine Kästchenbreite eingerückt */
+/* Unterpunkte (Android-Parität): eine Ebene, um eine Kästchenbreite eingerückt.
+   Innen- statt Außenabstand: die Zeilen sind 100% breit, margin ließe sie rechts überlaufen. */
 .checklist-item-child {
-  margin-left: 1.75rem;
+  padding-left: 2.25rem;
 }
 
 .checklist-item input[type="checkbox"] {

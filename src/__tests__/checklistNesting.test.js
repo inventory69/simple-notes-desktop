@@ -75,6 +75,18 @@ describe('checklistNesting (Android-Parität)', () => {
     expect(spec(finishDrag(list('B C -b1'), 'C', []))).toBe('B -C -b1');
   });
 
+  it('Oberpunkt ziehen ändert keine Haken seiner Unterpunkte', () => {
+    const drag = (s, id, to, childIds) => {
+      const items = list(s);
+      const from = items.findIndex((i) => i.id === id);
+      return spec(finishDrag(move(items, from, to), id, childIds));
+    };
+    // Erste Gruppe: der abgehakte a1 steht zwischendurch ohne Oberpunkt ganz oben
+    expect(drag('A -a1* -a2 B', 'A', 3, ['a1', 'a2'])).toBe('B A -a1* -a2');
+    // Sortierungen ohne Trenner: die Unterpunkte stehen zwischendurch unter einem abgehakten Oberpunkt
+    expect(drag('A* B -b1 C', 'B', 3, ['b1'])).toBe('A* C B -b1');
+  });
+
   it('indent/outdent und neue Zeile nach Oberpunkt', () => {
     const items = list('A B -b1 C*');
     expect(canIndent(items, 0)).toBe(false);

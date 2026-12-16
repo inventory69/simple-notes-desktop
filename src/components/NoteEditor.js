@@ -25,6 +25,7 @@ import {
   remove,
   sortGroups,
   toggle,
+  withoutBlank,
 } from '../utils/checklistNesting.js';
 import { computeImageRewrite, parseImageAlt } from '../utils/imageAltTokens.js';
 import { markdownHighlightExtensions } from '../utils/markdownHighlight.js';
@@ -716,6 +717,8 @@ export class NoteEditor {
           setTimeout(() => {
             // Guard: user switched to a different note during the 200ms window
             if (this.currentNote?.id !== targetNoteId) return;
+            // Chromium feuert blur auch beim Neuaufbau der Liste (Tab): Zeile hat den Fokus schon wieder
+            if (document.activeElement?.closest('.checklist-item')?.dataset.itemId === targetItemId) return;
             const idx = this.currentNote.checklistItems.findIndex((i) => i.id === targetItemId);
             if (idx === -1) return;
             if (this.currentNote.checklistItems[idx].text.trim() !== '') return;
@@ -736,20 +739,24 @@ export class NoteEditor {
         if (e.key === 'Enter') {
           e.preventDefault();
           this.addChecklistItem(item.id);
-        } else if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        } else if ((e.key === 'Tab' || e.code === 'Tab') && !e.altKey && !e.ctrlKey && !e.metaKey) {
+          // `code`: WebKitGTK meldet Shift+Tab als key "Unidentified"
           const current = byOrder(this.currentNote.checklistItems);
           const next = e.shiftKey ? outdent(current, item.id) : indent(current, item.id);
           if (next === current) return;
           e.preventDefault();
+          const caret = textInput.selectionStart;
           this._pushSnapshot();
           this.currentNote.checklistItems = next;
           this._renumberOrders();
           this._pushSnapshot();
           this.renderChecklist();
           this.scheduleSave();
-          this.checklistContainer
-            .querySelector(`.checklist-item[data-item-id="${item.id}"] .checklist-item-text`)
-            ?.focus();
+          const rebuilt = this.checklistContainer.querySelector(
+            `.checklist-item[data-item-id="${item.id}"] .checklist-item-text`,
+          );
+          rebuilt?.focus();
+          rebuilt?.setSelectionRange(caret, caret);
         }
       });
 
@@ -1581,9 +1588,11 @@ export class NoteEditor {
     if (note?.noteType !== 'CHECKLIST' || !Array.isArray(note.checklistItems)) {
       return note;
     }
-    const cleaned = note.checklistItems
-      .filter((i) => i.text.trim() !== '')
-      .map((i, idx) => ({ ...i, order: idx, originalOrder: idx }));
+    const cleaned = withoutBlank(byOrder(note.checklistItems)).map((i, idx) => ({
+      ...i,
+      order: idx,
+      originalOrder: idx,
+    }));
     return { ...note, checklistItems: cleaned };
   }
 

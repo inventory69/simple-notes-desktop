@@ -145,6 +145,8 @@ export function toggle(items, id, checked) {
  * Ein Zug beim Ziehen (Anzeige-Liste). Wechselt die Zeile den Abschnitt, übernimmt sie dessen
  * Zustand. Ein Unterpunkt, der dabei an einen Oberpunkt des anderen Abschnitts geriete (direkt unter
  * den Trenner oder ganz nach oben), wird selbst Oberpunkt und übernimmt den Zustand seines Abschnitts.
+ * Ohne `normalize` (anders als Android): die Unterpunkte eines gezogenen Oberpunkts stehen hier noch
+ * verwaist und würden unter einem abgehakten Vorgänger mit abgehakt. Erst `finishDrag` räumt auf.
  */
 export function move(items, fromIndex, toIndex) {
   if (fromIndex < 0 || toIndex < 0 || fromIndex >= items.length || toIndex >= items.length) return items;
@@ -156,7 +158,7 @@ export function move(items, fromIndex, toIndex) {
   if (isChild(list[toIndex]) && inCheckedSection(list, toIndex) !== toChecked) {
     list[toIndex] = { ...list[toIndex], indentationLevel: 0, isChecked: toChecked };
   }
-  return normalize(list);
+  return list;
 }
 
 /**
@@ -233,4 +235,9 @@ export function remove(items, id) {
       })
       .filter(Boolean),
   );
+}
+
+/** Leere Zeilen entfernen wie `remove` (Speichern verwirft sie): Unterpunkte eines leeren Oberpunkts werden Oberpunkte. */
+export function withoutBlank(items) {
+  return items.filter((i) => i.text.trim() === '').reduce((acc, blank) => remove(acc, blank.id), items);
 }
