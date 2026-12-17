@@ -260,6 +260,15 @@ export class NoteEditor {
     // F2: Sort button with dropdown
     this.sortBtn.addEventListener('click', () => this.showSortMenu());
 
+    // Breite geändert (Fenster, Seitenleiste, Sichtbarwerden): Zeilen brechen anders um
+    let checklistWidth = 0;
+    new ResizeObserver(([entry]) => {
+      const width = Math.round(entry.contentRect.width);
+      if (width === checklistWidth) return;
+      checklistWidth = width;
+      this._fitTextareas([...this.checklistContainer.querySelectorAll('.checklist-item-text')]);
+    }).observe(this.checklistContainer);
+
     // Undo button
     this.undoBtn.addEventListener('click', () => this._handleUndo());
 
@@ -510,6 +519,9 @@ export class NoteEditor {
   }
 
   // F2: Render checklist with sorting and separator
+  // Zeilen werden nach Item-ID wiederverwendet und nur angepasst, nicht neu gebaut: Fokus, Cursor,
+  // Scrollposition und Texthöhen bleiben erhalten. Vorher ging nach jedem Neuaufbau der Fokus
+  // verloren (Tippen landete im Nichts) und die Liste sprang beim Abhaken.
   renderChecklist() {
     if (!this.currentNote?.checklistItems) {
       return;
@@ -534,21 +546,66 @@ export class NoteEditor {
       }
     }
 
-    // Render items with separator
-    let html = '';
+    const box = this.checklistContainer;
+    const active = document.activeElement;
+    const existing = new Map([...box.querySelectorAll('.checklist-item')].map((el) => [el.dataset.itemId, el]));
+    box.querySelector('.checklist-separator')?.remove();
+    const next = [];
+    const toFit = [];
     items.forEach((item, index) => {
-      if (index === separatorIndex) {
-        html += this.renderSeparator(checkedCount);
+      if (index === separatorIndex) next.push(this._fromHtml(this.renderSeparator(checkedCount)));
+      let row = existing.get(item.id);
+      existing.delete(item.id);
+      if (!row) {
+        row = this._fromHtml(this.renderChecklistItem(item));
+        this._bindChecklistRow(row, item.id);
+        toFit.push(row);
+      } else if (this._syncRow(row, item)) {
+        toFit.push(row);
       }
-      html += this.renderChecklistItem(item, index);
+      next.push(row);
     });
+    next.push(box.querySelector('#add-checklist-item') ?? this._createAddItemButton());
+    for (const row of existing.values()) row.remove();
 
-    html += `<button class="checklist-add-btn" id="add-checklist-item">+ Add Item</button>`;
+    let at = box.firstElementChild;
+    for (const el of next) {
+      if (el === at) at = at.nextElementSibling;
+      else box.insertBefore(el, at);
+    }
+    // Verschieben im DOM nimmt den Fokus weg: zurückgeben, ohne dorthin zu scrollen
+    if (active !== document.activeElement && box.contains(active)) active.focus({ preventScroll: true });
+    this._fitTextareas(toFit.map((row) => row.querySelector('.checklist-item-text')));
+  }
 
-    this.checklistContainer.innerHTML = html;
+  _fromHtml(html) {
+    const template = document.createElement('template');
+    template.innerHTML = html.trim();
+    return template.content.firstElementChild;
+  }
 
-    // F2: Attach event listeners
-    this.attachChecklistListeners(items);
+  _createAddItemButton() {
+    const btn = this._fromHtml('<button class="checklist-add-btn" id="add-checklist-item">+ Add Item</button>');
+    btn.addEventListener('click', () => this.addChecklistItem());
+    return btn;
+  }
+
+  /** Bestehende Zeile an `item` angleichen. true, wenn sich ihre Höhe geändert haben kann. */
+  _syncRow(row, item) {
+    const text = row.querySelector('.checklist-item-text');
+    const empty = item.text.trim() === '';
+    const child = (item.indentationLevel ?? 0) > 0;
+    // Ein Textfeld speichert Zeilenumbrüche als \n: ohne Angleichen wäre der Wert immer "anders"
+    const value = item.text.replace(/\r\n?/g, '\n');
+    const resize = text.value !== value || row.classList.contains('checklist-item-child') !== child;
+    if (text.value !== value) text.value = value;
+    row.classList.toggle('checked', item.isChecked);
+    row.classList.toggle('checklist-item-child', child);
+    row.classList.toggle('checklist-item-empty', empty);
+    row.querySelector('input[type="checkbox"]').checked = item.isChecked;
+    row.querySelector('.checklist-item-calendar').disabled = empty;
+    row.querySelector('.checklist-item-unsaved-hint').hidden = !empty;
+    return resize;
   }
 
   // F2: Sort checklist items according to sort option
@@ -643,184 +700,144 @@ export class NoteEditor {
     `;
   }
 
-  // F2: Attach all event listeners for checklist items
-  attachChecklistListeners(sortedItems) {
-    const itemElements = this.checklistContainer.querySelectorAll('.checklist-item');
+  // F2: Listener einer Zeile, einmal beim Anlegen. Der Eintrag wird bei jedem Ereignis über die ID
+  // gesucht: die Zeile lebt länger als ein einzelnes Rendern.
+  _bindChecklistRow(el, id) {
+    const find = () => this.currentNote?.checklistItems.find((i) => i.id === id);
+    const checkbox = el.querySelector('input[type="checkbox"]');
+    const textInput = el.querySelector('.checklist-item-text');
 
-    itemElements.forEach((el, displayIndex) => {
-      const item = sortedItems[displayIndex];
+    // Checkbox toggle
+    checkbox.addEventListener('change', () => {
+      this._pushSnapshot(); // immediate snapshot before state changes
+      // Unterpunkte: Oberpunkt abhaken nimmt die Unterpunkte mit, Unterpunkt aufhaken den Oberpunkt
+      this.currentNote.checklistItems = toggle(byOrder(this.currentNote.checklistItems), id, checkbox.checked);
+      this._pushSnapshot(); // snapshot after
+      this._scheduleLocalUpdate();
+      this.scheduleSave();
+      // Die Zeile wandert in ihren Abschnitt, der Trenner zählt neu. Die Ansicht bleibt stehen.
+      this.renderChecklist();
+    });
+
+    // Text input
+    textInput.addEventListener('input', () => {
+      const item = find();
       if (!item) return;
+      item.text = textInput.value;
+      this._schedulePushSnapshot();
+      this._scheduleLocalUpdate();
+      this.scheduleSave();
+      // F3: Leer-Status (Hinweis, Kalender) und Höhe nachziehen
+      this._syncRow(el, item);
+      this._fitTextareas([textInput]);
+    });
 
-      // Find the actual index in the original array
-      const originalIndex = this.currentNote.checklistItems.findIndex((i) => i.id === item.id);
-      if (originalIndex === -1) return;
-
-      const checkbox = el.querySelector('input[type="checkbox"]');
-      const textInput = el.querySelector('.checklist-item-text');
-      const deleteBtn = el.querySelector('.checklist-item-delete');
-      const calendarBtn = el.querySelector('.checklist-item-calendar');
-      const dragHandle = el.querySelector('.checklist-drag-handle');
-
-      // Checkbox toggle
-      checkbox.addEventListener('change', () => {
-        this._pushSnapshot(); // immediate snapshot before state changes
-        // Unterpunkte: Oberpunkt abhaken nimmt die Unterpunkte mit, Unterpunkt aufhaken den Oberpunkt
-        this.currentNote.checklistItems = toggle(byOrder(this.currentNote.checklistItems), item.id, checkbox.checked);
-        this._pushSnapshot(); // snapshot after
-        this._scheduleLocalUpdate();
-        this.scheduleSave();
-        // Always re-render so the item moves into its group and the separator
-        // updates; restore focus to the same checkbox after the DOM rebuild.
-        const itemId = item.id;
-        this.renderChecklist();
-        this.checklistContainer
-          .querySelector(`.checklist-item[data-item-id="${itemId}"] input[type="checkbox"]`)
-          ?.focus();
-      });
-
-      // Text input
-      textInput.addEventListener('input', () => {
-        this.currentNote.checklistItems[originalIndex].text = textInput.value;
-        this._schedulePushSnapshot();
-        this._scheduleLocalUpdate();
-        this.scheduleSave();
-
-        // v0.3.1: Auto-resize textarea and update scroll gradients
-        this.autoResizeTextarea(textInput);
-        const scrollContainer = textInput.closest('.checklist-item-scroll');
-        if (scrollContainer) {
-          this.updateScrollGradients(scrollContainer);
-        }
-
-        // F3: Visuellen Leer-Status aktualisieren
-        const itemEl = textInput.closest('.checklist-item');
-        if (textInput.value.trim() === '') {
-          itemEl.classList.add('checklist-item-empty');
-          if (!itemEl.querySelector('.checklist-item-unsaved-hint')) {
-            const hint = document.createElement('span');
-            hint.className = 'checklist-item-unsaved-hint';
-            hint.textContent = 'not saved';
-            itemEl.appendChild(hint);
-          }
-        } else {
-          itemEl.classList.remove('checklist-item-empty');
-          const hint = itemEl.querySelector('.checklist-item-unsaved-hint');
-          if (hint) hint.remove();
-        }
-      });
-
-      // F3: Bei Fokusverlust leere Einträge entfernen (mit kurzer Verzögerung für UX)
-      textInput.addEventListener('blur', () => {
-        if (textInput.value.trim() === '') {
-          const targetNoteId = this.currentNote?.id;
-          const targetItemId = item.id;
-          setTimeout(() => {
-            // Guard: user switched to a different note during the 200ms window
-            if (this.currentNote?.id !== targetNoteId) return;
-            // Chromium feuert blur auch beim Neuaufbau der Liste (Tab): Zeile hat den Fokus schon wieder
-            if (document.activeElement?.closest('.checklist-item')?.dataset.itemId === targetItemId) return;
-            const idx = this.currentNote.checklistItems.findIndex((i) => i.id === targetItemId);
-            if (idx === -1) return;
-            if (this.currentNote.checklistItems[idx].text.trim() !== '') return;
-            this._pushSnapshot();
-            // Unterpunkte eines entfernten Oberpunkts werden Oberpunkte
-            this.currentNote.checklistItems = remove(byOrder(this.currentNote.checklistItems), targetItemId);
-            this._renumberOrders();
-            this._pushSnapshot();
-            this.renderChecklist();
-            this.scheduleSave();
-          }, 200);
-        }
-      });
-
-      // F1: Enter → neues Item unterhalb erstellen
-      // Unterpunkte: Tab rückt ein, Shift+Tab rückt aus. Geht das nicht, bleibt Tab beim Fokuswechsel.
-      textInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          this.addChecklistItem(item.id);
-        } else if ((e.key === 'Tab' || e.code === 'Tab') && !e.altKey && !e.ctrlKey && !e.metaKey) {
-          // `code`: WebKitGTK meldet Shift+Tab als key "Unidentified"
-          const current = byOrder(this.currentNote.checklistItems);
-          const next = e.shiftKey ? outdent(current, item.id) : indent(current, item.id);
-          if (next === current) return;
-          e.preventDefault();
-          const caret = textInput.selectionStart;
-          this._pushSnapshot();
-          this.currentNote.checklistItems = next;
-          this._renumberOrders();
-          this._pushSnapshot();
-          this.renderChecklist();
-          this.scheduleSave();
-          const rebuilt = this.checklistContainer.querySelector(
-            `.checklist-item[data-item-id="${item.id}"] .checklist-item-text`,
-          );
-          rebuilt?.focus();
-          rebuilt?.setSelectionRange(caret, caret);
-        }
-      });
-
-      // Delete button
-      deleteBtn.addEventListener('click', () => {
+    // F3: Bei Fokusverlust leere Einträge entfernen (mit kurzer Verzögerung für UX)
+    textInput.addEventListener('blur', () => {
+      if (textInput.value.trim() !== '') return;
+      const targetNoteId = this.currentNote?.id;
+      setTimeout(() => {
+        // Guard: user switched to a different note during the 200ms window
+        if (this.currentNote?.id !== targetNoteId) return;
+        // Zeile hat den Fokus schon wieder (Verschieben im DOM löst blur aus)
+        if (document.activeElement?.closest('.checklist-item')?.dataset.itemId === id) return;
+        const item = find();
+        if (!item || item.text.trim() !== '') return;
         this._pushSnapshot();
-        // Unterpunkte eines gelöschten Oberpunkts werden Oberpunkte
-        this.currentNote.checklistItems = remove(byOrder(this.currentNote.checklistItems), item.id);
+        // Unterpunkte eines entfernten Oberpunkts werden Oberpunkte
+        this.currentNote.checklistItems = remove(byOrder(this.currentNote.checklistItems), id);
         this._renumberOrders();
         this._pushSnapshot();
         this.renderChecklist();
         this.scheduleSave();
-      });
+      }, 200);
+    });
 
-      // Add to calendar
-      calendarBtn?.addEventListener('click', async () => {
-        const payload = buildCalendarPayloadForItem(item, this.currentNote.title);
-        try {
-          await exportToCalendar(payload.title, payload.description);
-        } catch (error) {
-          console.error('Failed to export item to calendar:', error);
-          await dialogService.error({ title: 'Calendar', message: error.message || String(error) });
-        }
-      });
-
-      // F2: Drag-and-Drop via drag handle
-      if (dragHandle) {
-        this.setupDragAndDrop(dragHandle, el, displayIndex, sortedItems);
-      }
-
-      // v0.3.1: Scroll event for gradient visibility
-      const scrollContainer = el.querySelector('.checklist-item-scroll');
-      if (scrollContainer) {
-        scrollContainer.addEventListener('scroll', () => {
-          this.updateScrollGradients(scrollContainer);
-        });
+    // F1: Enter → neues Item unterhalb erstellen
+    // Unterpunkte: Tab rückt ein, Shift+Tab rückt aus. Geht das nicht, bleibt Tab beim Fokuswechsel.
+    textInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        this.addChecklistItem(id);
+      } else if ((e.key === 'Tab' || e.code === 'Tab') && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        // `code`: WebKitGTK meldet Shift+Tab als key "Unidentified"
+        const current = byOrder(this.currentNote.checklistItems);
+        const next = e.shiftKey ? outdent(current, id) : indent(current, id);
+        if (next === current) return;
+        e.preventDefault();
+        const caret = textInput.selectionStart;
+        this._pushSnapshot();
+        this.currentNote.checklistItems = next;
+        this._renumberOrders();
+        this._pushSnapshot();
+        this.renderChecklist();
+        this.scheduleSave();
+        textInput.focus({ preventScroll: true });
+        textInput.setSelectionRange(caret, caret);
       }
     });
 
-    // Add new item button
-    const addBtn = this.checklistContainer.querySelector('#add-checklist-item');
-    if (addBtn) {
-      addBtn.addEventListener('click', () => this.addChecklistItem());
-    }
+    // Delete button
+    el.querySelector('.checklist-item-delete').addEventListener('click', () => {
+      this._pushSnapshot();
+      // Unterpunkte eines gelöschten Oberpunkts werden Oberpunkte
+      this.currentNote.checklistItems = remove(byOrder(this.currentNote.checklistItems), id);
+      this._renumberOrders();
+      this._pushSnapshot();
+      this.renderChecklist();
+      this.scheduleSave();
+    });
 
-    // v0.3.1: Initialize textarea auto-resize and scroll gradients
-    this.initChecklistTextareas();
+    // Add to calendar
+    el.querySelector('.checklist-item-calendar').addEventListener('click', async () => {
+      const item = find();
+      if (!item) return;
+      const payload = buildCalendarPayloadForItem(item, this.currentNote.title);
+      try {
+        await exportToCalendar(payload.title, payload.description);
+      } catch (error) {
+        console.error('Failed to export item to calendar:', error);
+        await dialogService.error({ title: 'Calendar', message: error.message || String(error) });
+      }
+    });
+
+    // F2: Drag-and-Drop via drag handle
+    this.setupDragAndDrop(el.querySelector('.checklist-drag-handle'), el);
+
+    // v0.3.1: Scroll event for gradient visibility
+    const scrollContainer = el.querySelector('.checklist-item-scroll');
+    scrollContainer.addEventListener('scroll', () => this.updateScrollGradients(scrollContainer));
   }
 
   // F2: Drag-and-Drop setup for a checklist item
-  setupDragAndDrop(handle, itemElement, displayIndex, sortedItems) {
+  // Ein Oberpunkt nimmt seine Unterpunkte sichtbar mit (beim Loslassen rücken sie ohnehin hinter ihn).
+  setupDragAndDrop(handle, dragItem) {
     handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
       e.preventDefault();
-      const dragItem = itemElement;
       const container = this.checklistContainer;
+      const sortOption = this.currentNote.checklistSortOption || 'UNCHECKED_FIRST';
+      const sortedItems = this.sortChecklistItems(this.currentNote.checklistItems, sortOption);
       const allItems = Array.from(container.querySelectorAll('.checklist-item'));
       const dragIndex = allItems.indexOf(dragItem);
+      if (dragIndex < 0 || allItems.length !== sortedItems.length) return;
 
-      dragItem.classList.add('dragging');
+      const [groupStartIdx, groupEndIdx] = groupRange(sortedItems, dragIndex);
+      const moving = groupStartIdx === dragIndex ? allItems.slice(dragIndex, groupEndIdx) : [dragItem];
+      moving.forEach((el) => {
+        el.classList.add('dragging');
+      });
       let currentIndex = dragIndex;
 
       const startY = e.clientY;
+      let lastY = e.clientY;
       const initialScrollTop = container.scrollTop;
-      const itemHeight = dragItem.getBoundingClientRect().height;
+      const maxScrollTop = container.scrollHeight - container.clientHeight;
+      // Platz, den die gezogenen Zeilen samt Abstand freimachen
+      const blockHeight =
+        moving.at(-1).getBoundingClientRect().bottom -
+        dragItem.getBoundingClientRect().top +
+        parseFloat(getComputedStyle(dragItem).marginBottom);
       // Cache initial item center positions for separator-aware calculation
       const itemCenters = allItems.map((el) => {
         const rect = el.getBoundingClientRect();
@@ -835,17 +852,79 @@ export class NoteEditor {
       let scrollRAF = null;
       let scrollDir = 0;
 
-      const runScroll = () => {
-        if (scrollDir !== 0) {
-          container.scrollTop += scrollDir * SCROLL_SPEED;
-          scrollRAF = requestAnimationFrame(runScroll);
+      // Track source item's checked state for visual cross-boundary feedback
+      // Unterpunkte: entscheidend ist der Abschnitt (Zustand des Oberpunkts), nicht die Zeile selbst
+      const sourceItem = sortedItems[dragIndex];
+      const sourceChecked = sourceItem.isChecked;
+      const sourceSection = inCheckedSection(sortedItems, dragIndex);
+      let visuallyToggled = false;
+
+      const update = () => {
+        // Compensate transform for container scroll so the item follows the mouse
+        const deltaY = lastY - startY + container.scrollTop - initialScrollTop;
+        moving.forEach((el) => {
+          el.style.transform = `translateY(${deltaY}px)`;
+          el.style.zIndex = '100';
+        });
+
+        // Ziel: nächstgelegene Zeilenmitte, die eigenen Unterpunkte zählen nicht als Ziel
+        const dragCenter = itemCenters[dragIndex] + deltaY;
+        let clampedTarget = dragIndex;
+        let minDist = Infinity;
+        for (let i = 0; i < itemCenters.length; i++) {
+          if (i > dragIndex && i < dragIndex + moving.length) continue;
+          const dist = Math.abs(dragCenter - itemCenters[i]);
+          if (dist < minDist) {
+            minDist = dist;
+            clampedTarget = i;
+          }
+        }
+
+        // Visual cross-boundary feedback: toggle dragged item appearance
+        // when it hovers over an item with a different checked state
+        const targetSection = inCheckedSection(sortedItems, clampedTarget);
+        const wouldToggle = targetSection !== sourceSection;
+        if (wouldToggle !== visuallyToggled) {
+          visuallyToggled = wouldToggle;
+          const displayChecked = wouldToggle ? targetSection : sourceChecked;
+          dragItem.classList.toggle('checked', displayChecked);
+          dragItem.querySelector('input[type="checkbox"]').checked = displayChecked;
+        }
+
+        if (clampedTarget !== currentIndex) {
+          // Visual feedback: shift items AND separator together.
+          // Build a visual slot list (items + separator) in DOM order so the
+          // separator moves with the items that surround it.
+          const allVisual = Array.from(
+            container.querySelectorAll('.checklist-item, .checklist-separator[data-separator]'),
+          );
+          const dragVisualIdx = allVisual.indexOf(dragItem);
+          const targetVisualIdx = allVisual.indexOf(allItems[clampedTarget]);
+          const lo = Math.min(dragVisualIdx, targetVisualIdx);
+          const hi = Math.max(dragVisualIdx, targetVisualIdx);
+          const shift = clampedTarget > dragIndex ? -blockHeight : blockHeight;
+
+          allVisual.forEach((el, vi) => {
+            if (moving.includes(el)) return;
+            el.style.transform = vi >= lo && vi <= hi ? `translateY(${shift}px)` : '';
+          });
+          currentIndex = clampedTarget;
         }
       };
 
-      const updateAutoScroll = (mouseY) => {
+      // Auch ohne Mausbewegung nachziehen, sonst bleibt die Zeile beim Scrollen hinter dem Zeiger
+      // zurück. Begrenzt auf die Höhe beim Start: die verschobene Zeile vergrößert die Liste sonst endlos.
+      const runScroll = () => {
+        if (scrollDir === 0) return;
+        container.scrollTop = Math.max(0, Math.min(maxScrollTop, container.scrollTop + scrollDir * SCROLL_SPEED));
+        update();
+        scrollRAF = requestAnimationFrame(runScroll);
+      };
+
+      const updateAutoScroll = () => {
         let newDir = 0;
-        if (mouseY < containerRect.top + SCROLL_ZONE) newDir = -1;
-        else if (mouseY > containerRect.bottom - SCROLL_ZONE) newDir = 1;
+        if (lastY < containerRect.top + SCROLL_ZONE) newDir = -1;
+        else if (lastY > containerRect.bottom - SCROLL_ZONE) newDir = 1;
         if (newDir !== scrollDir) {
           scrollDir = newDir;
           if (scrollRAF) cancelAnimationFrame(scrollRAF);
@@ -860,75 +939,10 @@ export class NoteEditor {
       };
       window.addEventListener('blur', onBlur);
 
-      // Track source item's checked state for visual cross-boundary feedback
-      // Unterpunkte: entscheidend ist der Abschnitt (Zustand des Oberpunkts), nicht die Zeile selbst
-      const sourceItem = sortedItems[displayIndex];
-      const sourceChecked = sourceItem ? sourceItem.isChecked : false;
-      const sourceSection = sourceItem ? inCheckedSection(sortedItems, displayIndex) : false;
-      let visuallyToggled = false;
-
       const onMouseMove = (moveEvent) => {
-        // Compensate transform for container scroll so the item follows the mouse
-        const scrollOffset = container.scrollTop - initialScrollTop;
-        const deltaY = moveEvent.clientY - startY + scrollOffset;
-        dragItem.style.transform = `translateY(${deltaY}px)`;
-        dragItem.style.zIndex = '100';
-
-        // Calculate target based on actual item center positions (separator-aware).
-        // deltaY already incorporates scrollOffset, so comparing itemCenters[dragIndex] + deltaY
-        // against itemCenters[i] is equivalent to the scroll-adjusted form but without allocation.
-        const dragCenter = itemCenters[dragIndex] + deltaY;
-        let clampedTarget = dragIndex;
-        let minDist = Infinity;
-        for (let i = 0; i < itemCenters.length; i++) {
-          const dist = Math.abs(dragCenter - itemCenters[i]);
-          if (dist < minDist) {
-            minDist = dist;
-            clampedTarget = i;
-          }
-        }
-        clampedTarget = Math.max(0, Math.min(allItems.length - 1, clampedTarget));
-
-        // Visual cross-boundary feedback: toggle dragged item appearance
-        // when it hovers over an item with a different checked state
-        const targetItem = sortedItems[clampedTarget];
-        const targetSection = targetItem ? inCheckedSection(sortedItems, clampedTarget) : sourceSection;
-        const wouldToggle = targetSection !== sourceSection;
-        if (wouldToggle !== visuallyToggled) {
-          visuallyToggled = wouldToggle;
-          const checkbox = dragItem.querySelector('input[type="checkbox"]');
-          const textEl = dragItem.querySelector('.checklist-item-text');
-          const displayChecked = wouldToggle ? targetSection : sourceChecked;
-          dragItem.classList.toggle('checked', displayChecked);
-          if (checkbox) checkbox.checked = displayChecked;
-          if (textEl) textEl.style.opacity = displayChecked ? '0.5' : '1';
-        }
-
-        updateAutoScroll(moveEvent.clientY);
-
-        if (clampedTarget !== currentIndex) {
-          // Visual feedback: shift items AND separator together.
-          // Build a visual slot list (items + separator) in DOM order so the
-          // separator moves with the items that surround it.
-          const allVisual = Array.from(
-            container.querySelectorAll('.checklist-item, .checklist-separator[data-separator]'),
-          );
-          const dragVisualIdx = allVisual.indexOf(dragItem);
-          const targetVisualIdx = allVisual.indexOf(allItems[clampedTarget]);
-
-          allVisual.forEach((el, vi) => {
-            if (el === dragItem) return;
-            const lo = Math.min(dragVisualIdx, targetVisualIdx);
-            const hi = Math.max(dragVisualIdx, targetVisualIdx);
-            if (vi >= lo && vi <= hi) {
-              const shift = clampedTarget > dragIndex ? -itemHeight : itemHeight;
-              el.style.transform = `translateY(${shift}px)`;
-            } else {
-              el.style.transform = '';
-            }
-          });
-          currentIndex = clampedTarget;
-        }
+        lastY = moveEvent.clientY;
+        update();
+        updateAutoScroll();
       };
 
       const onMouseUp = () => {
@@ -939,12 +953,16 @@ export class NoteEditor {
         if (scrollRAF) cancelAnimationFrame(scrollRAF);
         scrollDir = 0;
 
-        // Reset visual state (items + separator)
+        // Reset visual state (items + separator): die Elemente werden weiterverwendet
         container.querySelectorAll('.checklist-item, .checklist-separator[data-separator]').forEach((el) => {
           el.style.transform = '';
           el.style.zIndex = '';
         });
-        dragItem.classList.remove('dragging');
+        moving.forEach((el) => {
+          el.classList.remove('dragging');
+        });
+        dragItem.classList.toggle('checked', sourceChecked);
+        dragItem.querySelector('input[type="checkbox"]').checked = sourceChecked;
 
         if (currentIndex !== dragIndex) {
           // Perform the move in the data model.
@@ -952,21 +970,16 @@ export class NoteEditor {
           // Trenner gezogen übernimmt die Zeile den Zustand des Ziel-Abschnitts (move); die Unterpunkte
           // eines gezogenen Oberpunkts rücken hinter ihn, mitten in einer Gruppe wird die Zeile
           // Unterpunkt (finishDrag).
-          const sourceItem = sortedItems[dragIndex];
-          if (sourceItem) {
-            const [groupStartIdx, groupEndIdx] = groupRange(sortedItems, dragIndex);
-            const formerChildIds =
-              groupStartIdx === dragIndex ? sortedItems.slice(dragIndex + 1, groupEndIdx).map((i) => i.id) : [];
-            this.currentNote.checklistItems = finishDrag(
-              move(sortedItems, dragIndex, currentIndex),
-              sourceItem.id,
-              formerChildIds,
-            );
-            this._renumberOrders();
+          const formerChildIds = moving.slice(1).map((el) => el.dataset.itemId);
+          this.currentNote.checklistItems = finishDrag(
+            move(sortedItems, dragIndex, currentIndex),
+            sourceItem.id,
+            formerChildIds,
+          );
+          this._renumberOrders();
 
-            // Switch to MANUAL sort if re-ordering manually
-            this.currentNote.checklistSortOption = 'MANUAL';
-          }
+          // Switch to MANUAL sort if re-ordering manually
+          this.currentNote.checklistSortOption = 'MANUAL';
 
           this._pushSnapshot();
           this.renderChecklist();
@@ -981,7 +994,7 @@ export class NoteEditor {
 
   // F2: Render checklist item with drag handle
   // v0.3.1: textarea for word-wrap + scroll gradient container
-  renderChecklistItem(item, _index) {
+  renderChecklistItem(item) {
     const checked = item.isChecked ? 'checked' : '';
     const isEmpty = item.text.trim() === '';
     const emptyClass = isEmpty ? 'checklist-item-empty' : '';
@@ -1007,7 +1020,7 @@ export class NoteEditor {
           </svg>
         </button>
         <button class="checklist-item-delete" type="button">✕</button>
-        ${isEmpty ? '<span class="checklist-item-unsaved-hint">not saved</span>' : ''}
+        <span class="checklist-item-unsaved-hint" ${isEmpty ? '' : 'hidden'}>not saved</span>
       </div>
     `;
   }
@@ -1276,10 +1289,16 @@ export class NoteEditor {
       this.editorView = null;
     }
     this.editorDiv.innerHTML = '';
-    this.checklistContainer.innerHTML = '';
+    // Dieselbe Checkliste neu geladen (Sync von einem anderen Gerät, Konflikt gelöst): Zeilen,
+    // Fokus und Scrollposition behalten, renderChecklist gleicht nur an.
+    const sameChecklist =
+      this.currentNote?.id === note.id && this.currentNote.noteType === 'CHECKLIST' && note.noteType === 'CHECKLIST';
+    if (!sameChecklist) {
+      this.checklistContainer.innerHTML = '';
+      this.checklistContainer.scrollTop = 0;
+    }
 
     // Reset scroll positions before loading new content
-    this.checklistContainer.scrollTop = 0;
     this.editorDiv.scrollTop = 0;
     this.previewDiv.scrollTop = 0;
 
@@ -1611,8 +1630,7 @@ export class NoteEditor {
       // at stale data and causing ghost saves of unintended notes.
       if (this.currentNote?.id === noteToSave.id) {
         // Keep the live client checklistItems — they may contain unsaved empty items that
-        // _sanitizeForSave stripped. Replacing them with the server copy would desync
-        // the DOM event listeners (whose originalIndex was captured at render time).
+        // _sanitizeForSave stripped and that are still on screen.
         this.currentNote = { ...updatedNote, checklistItems: this.currentNote.checklistItems };
         this._isDirty = false;
         this.updateSyncStatus('Saved');
@@ -1717,12 +1735,23 @@ export class NoteEditor {
   // ── v0.3.1: Textarea & Scroll Gradient Helpers ──────────────────────────────
 
   /**
-   * Auto-resize a textarea to fit its content.
-   * The textarea has overflow:hidden; the scroll container (parent) clips at max-height.
+   * Textfelder an ihren Inhalt anpassen: erst alle Höhen lesen, dann alle schreiben (ein Layout statt
+   * eines pro Zeile). Das kurze 'auto' verkleinert die Liste, dabei kappt der Browser die
+   * Scrollpositionen: die werden zurückgesetzt, sonst springt die Liste beim Tippen.
    */
-  autoResizeTextarea(textarea) {
-    textarea.style.height = 'auto';
-    textarea.style.height = `${textarea.scrollHeight}px`;
+  _fitTextareas(textareas) {
+    if (textareas.length === 0) return;
+    const scrollers = [this.checklistContainer, ...textareas.map((t) => t.parentElement)];
+    const tops = scrollers.map((el) => el.scrollTop);
+    for (const t of textareas) t.style.height = 'auto';
+    const heights = textareas.map((t) => t.scrollHeight);
+    textareas.forEach((t, i) => {
+      t.style.height = `${heights[i]}px`;
+    });
+    scrollers.forEach((el, i) => {
+      el.scrollTop = tops[i];
+    });
+    for (const t of textareas) this.updateScrollGradients(t.parentElement);
   }
 
   /**
@@ -1746,26 +1775,6 @@ export class NoteEditor {
 
     // Bottom: visible when more content exists below current view
     bottomGradient.classList.toggle('visible', hasOverflow && scrollTop + clientHeight < scrollHeight - 1);
-  }
-
-  /**
-   * Initialize all checklist textareas: auto-resize to fit content,
-   * then check scroll overflow and set initial gradient visibility.
-   * Must be called after attachChecklistListeners().
-   */
-  initChecklistTextareas() {
-    const textareas = this.checklistContainer.querySelectorAll('.checklist-item-text');
-    textareas.forEach((textarea) => {
-      this.autoResizeTextarea(textarea);
-    });
-
-    // Check gradients after browser has laid out the resized textareas
-    requestAnimationFrame(() => {
-      const scrollContainers = this.checklistContainer.querySelectorAll('.checklist-item-scroll');
-      scrollContainers.forEach((container) => {
-        this.updateScrollGradients(container);
-      });
-    });
   }
 
   // ── /v0.3.1 Helpers ─────────────────────────────────────────────────────────
