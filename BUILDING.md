@@ -46,6 +46,12 @@ Der `pnpm dev` Befehl setzt automatisch die notwendigen WebKit-Umgebungsvariable
 - `WEBKIT_DISABLE_DMABUF_RENDERER=1`
 - `WEBKIT_DISABLE_COMPOSITING_MODE=1`
 
+Beide schalten die GPU-Darstellung ab. Von außen gesetzte Werte haben Vorrang, zum Vergleichen mit GPU:
+
+```bash
+WEBKIT_DISABLE_DMABUF_RENDERER=0 WEBKIT_DISABLE_COMPOSITING_MODE=0 pnpm dev
+```
+
 ---
 
 ## Manuell Bauen
