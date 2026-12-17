@@ -5,7 +5,7 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::LazyLock;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 
 /// Referenz-Pattern für Bild-Anhänge im Notiz-Content: `![alt](.assets/<name>)`.
 /// Identisch zu Android `AssetReferences.kt` / `MarkdownEngine.IMAGE_REGEX`.
@@ -46,7 +46,7 @@ fn guard_name(name: &str) -> Result<()> {
 
 /// Lokales Asset-Verzeichnis: `app_data_dir()/assets/` (persistent, nicht cache_dir —
 /// Assets müssen bis zum erfolgreichen Upload überleben).
-pub fn assets_dir(app: &AppHandle) -> Result<PathBuf> {
+pub fn assets_dir(app: &AppHandle<impl Runtime>) -> Result<PathBuf> {
     let dir = app
         .path()
         .app_data_dir()
@@ -56,17 +56,17 @@ pub fn assets_dir(app: &AppHandle) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn asset_path(app: &AppHandle, name: &str) -> Result<PathBuf> {
+pub fn asset_path(app: &AppHandle<impl Runtime>, name: &str) -> Result<PathBuf> {
     guard_name(name)?;
     Ok(assets_dir(app)?.join(name))
 }
 
-pub fn is_cached(app: &AppHandle, name: &str) -> bool {
+pub fn is_cached(app: &AppHandle<impl Runtime>, name: &str) -> bool {
     asset_path(app, name).map(|p| p.exists()).unwrap_or(false)
 }
 
 /// Speichert ein Asset atomar (Temp-Datei + rename), wie Androids AssetStore.
-pub fn save_asset(app: &AppHandle, name: &str, bytes: &[u8]) -> Result<()> {
+pub fn save_asset(app: &AppHandle<impl Runtime>, name: &str, bytes: &[u8]) -> Result<()> {
     let path = asset_path(app, name)?;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).map_err(|e| AppError::Io(e.to_string()))?;
@@ -75,7 +75,7 @@ pub fn save_asset(app: &AppHandle, name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Alle lokal zwischengespeicherten Assets mit Änderungszeit (Unix ms).
-pub fn list_local(app: &AppHandle) -> Result<Vec<(String, i64)>> {
+pub fn list_local(app: &AppHandle<impl Runtime>) -> Result<Vec<(String, i64)>> {
     let dir = assets_dir(app)?;
     let mut out = Vec::new();
     for entry in std::fs::read_dir(&dir).map_err(|e| AppError::Io(e.to_string()))? {
@@ -97,7 +97,7 @@ pub fn list_local(app: &AppHandle) -> Result<Vec<(String, i64)>> {
     Ok(out)
 }
 
-pub fn delete_local(app: &AppHandle, name: &str) {
+pub fn delete_local(app: &AppHandle<impl Runtime>, name: &str) {
     if let Ok(path) = asset_path(app, name) {
         let _ = std::fs::remove_file(path);
     }

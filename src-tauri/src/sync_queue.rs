@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
 
 use crate::folders::FolderMeta;
@@ -25,7 +25,7 @@ pub struct PendingDeletion {
 
 // ── Interne Lade-/Speicherfunktionen ────────────────────────────────────────
 
-fn load_deletions(app: &AppHandle) -> Vec<PendingDeletion> {
+fn load_deletions(app: &AppHandle<impl Runtime>) -> Vec<PendingDeletion> {
     app.store(STORE_FILE)
         .ok()
         .and_then(|s| s.get(KEY_DELETIONS))
@@ -33,7 +33,7 @@ fn load_deletions(app: &AppHandle) -> Vec<PendingDeletion> {
         .unwrap_or_default()
 }
 
-fn save_deletions(app: &AppHandle, items: &[PendingDeletion]) {
+fn save_deletions(app: &AppHandle<impl Runtime>, items: &[PendingDeletion]) {
     if let Ok(store) = app.store(STORE_FILE) {
         store.set(
             KEY_DELETIONS,
@@ -43,7 +43,7 @@ fn save_deletions(app: &AppHandle, items: &[PendingDeletion]) {
     }
 }
 
-fn load_tombstones(app: &AppHandle) -> Vec<String> {
+fn load_tombstones(app: &AppHandle<impl Runtime>) -> Vec<String> {
     app.store(STORE_FILE)
         .ok()
         .and_then(|s| s.get(KEY_TOMBSTONES))
@@ -51,7 +51,7 @@ fn load_tombstones(app: &AppHandle) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn save_tombstones(app: &AppHandle, names: &[String]) {
+fn save_tombstones(app: &AppHandle<impl Runtime>, names: &[String]) {
     if let Ok(store) = app.store(STORE_FILE) {
         store.set(
             KEY_TOMBSTONES,
@@ -65,7 +65,7 @@ fn save_tombstones(app: &AppHandle, names: &[String]) {
 
 /// Hängt Notiz-IDs (mit Ordner-Zuordnung) in die Offline-Lösch-Queue ein.
 /// Dedupliziert nach ID — idempotent bei wiederholtem Aufruf.
-pub fn enqueue_deletions(app: &AppHandle, items: &[(String, Option<String>)]) {
+pub fn enqueue_deletions(app: &AppHandle<impl Runtime>, items: &[(String, Option<String>)]) {
     if items.is_empty() {
         return;
     }
@@ -83,7 +83,7 @@ pub fn enqueue_deletions(app: &AppHandle, items: &[(String, Option<String>)]) {
 }
 
 /// Hängt Move-Cleanup-Einträge in die Queue ein (löscht alte Server-Datei, kein Ledger-Eintrag).
-pub fn enqueue_move_deletions(app: &AppHandle, items: &[(String, Option<String>)]) {
+pub fn enqueue_move_deletions(app: &AppHandle<impl Runtime>, items: &[(String, Option<String>)]) {
     if items.is_empty() {
         return;
     }
@@ -101,12 +101,12 @@ pub fn enqueue_move_deletions(app: &AppHandle, items: &[(String, Option<String>)
 }
 
 /// Alle ausstehenden Löschoperationen.
-pub fn all_deletions(app: &AppHandle) -> Vec<PendingDeletion> {
+pub fn all_deletions(app: &AppHandle<impl Runtime>) -> Vec<PendingDeletion> {
     load_deletions(app)
 }
 
 /// Entfernt erfolgreich ausgeführte Löschungen aus der Queue.
-pub fn remove_deletions(app: &AppHandle, ids: &[String]) {
+pub fn remove_deletions(app: &AppHandle<impl Runtime>, ids: &[String]) {
     if ids.is_empty() {
         return;
     }
@@ -120,7 +120,7 @@ pub fn remove_deletions(app: &AppHandle, ids: &[String]) {
 
 /// Hängt einen Ordner-Tombstone in die Offline-Queue ein.
 /// Dedupliziert nach Name (case-insensitiv).
-pub fn enqueue_folder_tombstone(app: &AppHandle, name: &str) {
+pub fn enqueue_folder_tombstone(app: &AppHandle<impl Runtime>, name: &str) {
     let mut names = load_tombstones(app);
     if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
         names.push(name.to_string());
@@ -129,12 +129,12 @@ pub fn enqueue_folder_tombstone(app: &AppHandle, name: &str) {
 }
 
 /// Alle ausstehenden Ordner-Tombstones.
-pub fn all_folder_tombstones(app: &AppHandle) -> Vec<String> {
+pub fn all_folder_tombstones(app: &AppHandle<impl Runtime>) -> Vec<String> {
     load_tombstones(app)
 }
 
 /// Entfernt einen Ordner-Tombstone aus der Queue.
-pub fn remove_folder_tombstone(app: &AppHandle, name: &str) {
+pub fn remove_folder_tombstone(app: &AppHandle<impl Runtime>, name: &str) {
     let names = load_tombstones(app);
     let updated: Vec<_> = names
         .into_iter()
@@ -146,7 +146,7 @@ pub fn remove_folder_tombstone(app: &AppHandle, name: &str) {
 /// Entfernt alle Queue-Einträge die zu einem bestimmten Ordner gehören.
 /// Wird aufgerufen wenn ein Ordner wieder in den Sync aufgenommen wird
 /// (Phase 2 / includeFoldersInSync-Parität mit Android).
-pub fn cancel_folder_deletions(app: &AppHandle, folder_name: &str) {
+pub fn cancel_folder_deletions(app: &AppHandle<impl Runtime>, folder_name: &str) {
     let existing = load_deletions(app);
     let updated: Vec<_> = existing
         .into_iter()
@@ -164,7 +164,7 @@ pub fn cancel_folder_deletions(app: &AppHandle, folder_name: &str) {
 /// Gesamte Offline-Queue leeren (ausstehende Löschungen + Ordner-Tombstones). Wird beim Replace
 /// aufgerufen: die für das alte Ziel eingereihten Operationen sind für das neue Ziel irrelevant
 /// und würden dort sonst fälschlich löschen/tombstonen.
-pub fn clear_all(app: &AppHandle) {
+pub fn clear_all(app: &AppHandle<impl Runtime>) {
     if let Ok(store) = app.store(STORE_FILE) {
         store.delete(KEY_DELETIONS);
         store.delete(KEY_TOMBSTONES);
@@ -207,12 +207,29 @@ fn move_cleanup(
     }
 }
 
+/// Liegen im Server-Ordner nur Notizen in der Fassung, die dieses Gerät zuletzt gesehen hat?
+/// Das DELETE trifft den ganzen Ordner, also auch Neues und Geändertes von anderen Geräten.
+/// Im Zweifel `false`: ein übrig gebliebener Ordner ist harmlos.
+async fn only_known_notes(
+    client: &WebDavClient,
+    app: &AppHandle<impl Runtime>,
+    folder: &str,
+) -> bool {
+    let known = crate::sync_engine::load_etags(app);
+    match client.list_note_etags(Some(folder)).await {
+        Ok(listed) => listed.iter().all(|(id, etag)| {
+            crate::webdav::etags_match(known.get(id).map(String::as_str), Some(etag))
+        }),
+        Err(_) => false,
+    }
+}
+
 /// Verarbeitet die Offline-Queue: führt ausstehende Löschungen und
 /// Ordner-Tombstones aus, schreibt erfolgreich gelöschte IDs ins Lösch-Ledger.
 /// Port von Android's `processPendingServerDeletions`.
 pub async fn drain_sync_queue(
     client: &WebDavClient,
-    app: &AppHandle,
+    app: &AppHandle<impl Runtime>,
     device_id: &str,
     retention_ms: i64,
 ) {
@@ -262,9 +279,15 @@ pub async fn drain_sync_queue(
         }
 
         if !ledger_ids.is_empty() {
-            client
+            if let Err(e) = client
                 .append_deletions(&ledger_ids, device_id, now, retention_ms)
-                .await;
+                .await
+            {
+                // Ohne Ledger-Eintrag wüssten andere Geräte nicht, dass gelöscht werden sollte.
+                // In der Queue lassen, das DELETE darf beim nächsten Lauf ins Leere gehen.
+                eprintln!("[drain_sync_queue] Ledger nicht geschrieben: {}", e);
+                ledger_ids.clear();
+            }
         }
         let all_done: Vec<String> = ledger_ids.into_iter().chain(move_ids).collect();
         if !all_done.is_empty() {
@@ -299,7 +322,9 @@ pub async fn drain_sync_queue(
         {
             Ok(_) => {
                 remove_folder_tombstone(app, &name);
-                client.delete_folder_dirs(&name).await;
+                if only_known_notes(client, app, &name).await {
+                    client.delete_folder_dirs(&name).await;
+                }
             }
             Err(e) => eprintln!(
                 "[drain_sync_queue] tombstone '{}' fehlgeschlagen: {}",

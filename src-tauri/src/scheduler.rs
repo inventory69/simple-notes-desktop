@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_store::StoreExt;
 use tokio::sync::Notify;
 
@@ -10,7 +10,7 @@ const DEBOUNCE: Duration = Duration::from_secs(5);
 const PERIODIC: Duration = Duration::from_secs(300);
 
 /// Von jedem Mutations-Command aufgerufen. Nicht blockierend.
-pub fn trigger_sync(app: &AppHandle) {
+pub fn trigger_sync(app: &AppHandle<impl Runtime>) {
     if let Some(t) = app.try_state::<SyncTrigger>() {
         t.0.notify_one();
     }
