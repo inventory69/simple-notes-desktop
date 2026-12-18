@@ -761,7 +761,10 @@ export class NoteEditor {
         this.addChecklistItem(id);
       } else if ((e.key === 'Tab' || e.code === 'Tab') && !e.altKey && !e.ctrlKey && !e.metaKey) {
         // `code`: WebKitGTK meldet Shift+Tab als key "Unidentified"
-        const current = byOrder(this.currentNote.checklistItems);
+        // Nach der Anzeige-Reihenfolge wie Android (dort ist die Editor-Liste so sortiert): nach
+        // `order` stünde ein abgehakter Eintrag noch über dem nächsten offenen, Tab ginge dann nicht.
+        const sort = this.currentNote.checklistSortOption || 'UNCHECKED_FIRST';
+        const current = this.sortChecklistItems(this.currentNote.checklistItems, sort);
         const next = e.shiftKey ? outdent(current, id) : indent(current, id);
         if (next === current) return;
         e.preventDefault();

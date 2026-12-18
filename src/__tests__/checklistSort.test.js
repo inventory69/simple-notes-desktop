@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { byOrder } from '../utils/checklistNesting.js';
 
 vi.mock('codemirror', () => ({ basicSetup: [] }));
 vi.mock('@codemirror/state', () => ({ EditorState: { create: vi.fn(() => ({})) } }));
@@ -489,6 +490,29 @@ describe('NoteEditor — Unterpunkte (Android-Parität)', () => {
     const firstTab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
     textOf('A').dispatchEvent(firstTab);
     expect(firstTab.defaultPrevented).toBe(false);
+  });
+
+  it('Tab rückt nach der Anzeige ein, nicht nach `order` (abgehakter Eintrag dazwischen)', () => {
+    editor.currentNote = {
+      id: 'n',
+      noteType: 'CHECKLIST',
+      checklistSortOption: 'UNCHECKED_FIRST',
+      checklistItems: [item('Milch', false, 0), item('Brot', true, 1), item('Eier', false, 2)],
+    };
+    editor.renderChecklist();
+    expect(rows()).toEqual(['Milch', 'Eier', '|', 'Brot*']);
+    const textOf = (id) => document.querySelector(`.checklist-item[data-item-id="${id}"] .checklist-item-text`);
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    textOf('Eier').dispatchEvent(tab);
+    expect(tab.defaultPrevented).toBe(true);
+    expect(rows()).toEqual(['Milch', '-Eier', '|', 'Brot*']);
+    // Gespeicherte Struktur folgt der Anzeige (wie Android: order = Position)
+    expect(byOrder(editor.currentNote.checklistItems).map((i) => i.id)).toEqual(['Milch', 'Eier', 'Brot']);
+
+    textOf('Eier').dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Unidentified', code: 'Tab', shiftKey: true, bubbles: true }),
+    );
+    expect(rows()).toEqual(['Milch', 'Eier', '|', 'Brot*']);
   });
 
   it('Tab auf einer leeren Zeile löscht sie nicht, wenn der Neuaufbau blur auslöst (Chromium/WebView2)', () => {
