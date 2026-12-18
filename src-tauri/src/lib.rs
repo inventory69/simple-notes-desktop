@@ -934,12 +934,17 @@ async fn delete_folder<R: Runtime>(
         })
         .collect();
 
-    if keep_notes {
-        for note in &notes {
-            if note.trashed_at.is_some() {
-                continue;
-            }
-            // Alte Server-Datei aufräumen wenn Notiz synchronisiert war
+    for note in &notes {
+        let trashed = note.trashed_at.is_some();
+        // Nur-lokaler Ordner: der Papierkorb bleibt lokal, auf dem Server liegt nichts
+        if trashed && is_local {
+            continue;
+        }
+        let mut n = note.clone();
+        if keep_notes || trashed {
+            // Auf Root, auch Notizen im Papierkorb (Android: queueOldPathDeletions). Der
+            // Ordner-Grabstein löscht das Server-Verzeichnis samt Inhalt: mit altem folderName
+            // stünde eine Notiz im Papierkorb danach ohne Server-Datei da.
             if !is_local
                 && matches!(
                     note.sync_status,
@@ -948,23 +953,13 @@ async fn delete_folder<R: Runtime>(
             {
                 sync_queue::enqueue_move_deletions(&app, &[(note.id.clone(), Some(name.clone()))]);
             }
-            let mut n = note.clone();
             n.folder_name = None;
-            n.updated_at = now;
-            local_store::mark_dirty(&app, &mut n);
-            local_store::put_note(&app, &n);
-        }
-    } else {
-        for note in &notes {
-            if note.trashed_at.is_some() {
-                continue;
-            }
-            let mut n = note.clone();
+        } else {
             n.trashed_at = Some(now);
-            n.updated_at = now;
-            local_store::mark_dirty(&app, &mut n);
-            local_store::put_note(&app, &n);
         }
+        n.updated_at = now;
+        local_store::mark_dirty(&app, &mut n);
+        local_store::put_note(&app, &n);
     }
 
     local_store::upsert_folder(&app, &name, None, true, is_local);

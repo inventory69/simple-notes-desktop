@@ -660,6 +660,46 @@ async fn a_folder_deleted_with_its_notes_lands_in_the_trash_of_every_device() {
 }
 
 #[tokio::test]
+async fn a_trashed_note_keeps_its_server_file_when_its_folder_is_deleted() {
+    for keep_notes in [true, false] {
+        let (server, a, b, id) = shared_note(Some("Arbeit")).await;
+        tick();
+        crate::delete_note(id.clone(), a.handle()).await.unwrap();
+        a.sync().await;
+        b.sync().await;
+        a.delete_folder("Arbeit", keep_notes).await;
+        for _ in 0..2 {
+            a.sync().await;
+            b.sync().await;
+        }
+
+        let path = format!("/notes/{id}.json");
+        assert_eq!(server.notes(), [path.clone()], "keep_notes={keep_notes}");
+        assert!(server.note_at(&path).trashed_at.is_some());
+        assert!(!server.dav().dirs.contains("/notes/Arbeit/"));
+        let in_ledger = server
+            .dav()
+            .files
+            .get("/notes/deletions.json")
+            .map(|(body, _)| String::from_utf8_lossy(body).contains(&id));
+        assert_ne!(in_ledger, Some(true));
+        for device in [&a, &b] {
+            let note = device.get(&id);
+            assert!(note.trashed_at.is_some());
+            assert_eq!(note.folder_name, None);
+            assert_eq!(note.sync_status, SyncStatus::Synced);
+        }
+
+        tick();
+        crate::restore_note(id.clone(), b.handle()).await.unwrap();
+        b.sync().await;
+        a.sync().await;
+        assert!(a.get(&id).trashed_at.is_none());
+        assert_eq!(server.notes(), [path]);
+    }
+}
+
+#[tokio::test]
 async fn an_idle_sync_with_folders_writes_nothing() {
     let (server, a, b, _id) = shared_note(Some("Work")).await;
     a.sync().await;
