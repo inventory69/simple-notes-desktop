@@ -539,7 +539,11 @@ export class NoteEditor {
 
     // Separator only makes sense when BOTH groups exist
     if (checkedCount > 0 && uncheckedCount > 0) {
-      if (sortOption === 'UNCHECKED_FIRST' || sortOption === 'MANUAL') {
+      if (
+        sortOption === 'UNCHECKED_FIRST' ||
+        sortOption === 'UNCHECKED_FIRST_ALPHABETICAL' ||
+        sortOption === 'MANUAL'
+      ) {
         separatorIndex = uncheckedCount;
       } else if (sortOption === 'CHECKED_FIRST') {
         separatorIndex = checkedCount;
@@ -630,7 +634,7 @@ export class NoteEditor {
     const items = byOrder(this.currentNote.checklistItems);
     this.currentNote.checklistItems = items;
     const sort = this.currentNote.checklistSortOption ?? 'MANUAL';
-    const hasSeparator = sort === 'MANUAL' || sort === 'UNCHECKED_FIRST';
+    const hasSeparator = sort === 'MANUAL' || sort === 'UNCHECKED_FIRST' || sort === 'UNCHECKED_FIRST_ALPHABETICAL';
     let insertIdx;
     let level = 0;
 
@@ -1046,6 +1050,7 @@ export class NoteEditor {
     const options = [
       { value: 'MANUAL', label: 'Manual (Drag & Drop)' },
       { value: 'UNCHECKED_FIRST', label: 'Unchecked First' },
+      { value: 'UNCHECKED_FIRST_ALPHABETICAL', label: 'Unchecked First, A → Z' },
       { value: 'CHECKED_FIRST', label: 'Checked First' },
       { value: 'ALPHABETICAL_ASC', label: 'A → Z' },
       { value: 'ALPHABETICAL_DESC', label: 'Z → A' },

@@ -107,6 +107,11 @@ export function sortGroups(items, sortOption) {
     case 'UNCHECKED_FIRST':
       sorted = [...open, ...done];
       break;
+    case 'UNCHECKED_FIRST_ALPHABETICAL': {
+      const alpha = (a, b) => a[0].text.localeCompare(b[0].text);
+      sorted = [...open.sort(alpha), ...done.sort(alpha)];
+      break;
+    }
     case 'CHECKED_FIRST':
       sorted = [...done, ...open];
       break;

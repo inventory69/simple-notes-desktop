@@ -51,6 +51,10 @@ describe('checklistNesting (Android-Parität)', () => {
     expect(spec(sortGroups(items, 'ALPHABETICAL_DESC'))).toBe('C B -b1 A* -a1*');
   });
 
+  it('UNCHECKED_FIRST_ALPHABETICAL sortiert offene und erledigte Gruppen je A bis Z (wie Android)', () => {
+    expect(spec(sortGroups(list('c D* b -z A* -x*'), 'UNCHECKED_FIRST_ALPHABETICAL'))).toBe('b -z c A* -x* D*');
+  });
+
   it('flache Listen sortieren wie bisher (MANUAL nach originalOrder)', () => {
     const items = list('A B C*').map((i, n) => ({ ...i, originalOrder: [2, 0, 1][n] }));
     expect(spec(sortGroups(items, 'MANUAL'))).toBe('B A C*');
