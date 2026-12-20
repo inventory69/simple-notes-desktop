@@ -62,12 +62,22 @@ impl Store {
     /// Übersteht Absturz und vollen Datenträger. Nach einem Stromausfall kann der vorige Stand da sein.
     // ponytail: ohne fsync, ein Sync speichert je Notiz einmal. Gebündelt schreiben, falls nötig.
     pub fn save(&self) -> Result<()> {
+        self.write(false)
+    }
+
+    /// Kehrt erst zurück, wenn der Stand einen Stromausfall übersteht. Für Schritte, deren Reihenfolge
+    /// über mehrere Dateien zählt.
+    pub fn save_durable(&self) -> Result<()> {
+        self.write(true)
+    }
+
+    fn write(&self, durable: bool) -> Result<()> {
         // Bis zum Ende gehalten: sonst überholte ein älterer Stand einen neueren.
         let values = lock_recover(&self.values);
         let json = serde_json::to_vec_pretty(&*values).map_err(|e| storage(&self.path, e))?;
         // Die meisten Aufrufer können nichts tun. Im Speicher bleibt der neue Stand, das nächste
         // Speichern schreibt ihn mit.
-        replace_file(&self.path, &json, false)
+        replace_file(&self.path, &json, durable)
             .map_err(|e| storage(&self.path, e))
             .inspect_err(|e| eprintln!("[store] {e}"))
     }
@@ -101,7 +111,7 @@ fn load(path: &Path) -> Result<Map<String, Value>> {
 }
 
 /// Ersetzt eine Datei in einem Zug: scheitert das Schreiben, bleibt die alte. Nur für diesen Benutzer
-/// lesbar. `durable`: kehrt erst zurück, wenn der Stand einen Stromausfall übersteht.
+/// lesbar. `durable` siehe [`Store::save_durable`].
 pub fn replace_file(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
     // Ein Symlink bleibt einer.
     let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());

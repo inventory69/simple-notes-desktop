@@ -254,7 +254,11 @@ async fn collect_server_folder_names(
     client: &WebDavClient,
 ) -> crate::error::Result<HashSet<String>> {
     let mut names = HashSet::new();
-    let (locations, _etags, _complete) = client.list_notes_with_folders().await?;
+    let (locations, _etags, complete) = client.list_notes_with_folders().await?;
+    // Ein Ordner, der hier fehlt, gilt danach für immer als nur-lokal.
+    if !complete {
+        return Err(AppError::WebDav("Not all notes could be read".to_string()));
+    }
     for (_id, folder) in locations {
         if let Some(f) = folder {
             names.insert(f.to_lowercase());

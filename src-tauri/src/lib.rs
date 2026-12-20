@@ -1187,25 +1187,25 @@ async fn count_unsynced(app: AppHandle) -> Result<UnsyncedCounts> {
     })
 }
 
-/// "Notizen mitnehmen": alle Notizen auf PENDING zurücksetzen und den local_only-Reconcile-
-/// Marker löschen. Der Frontend-Aufrufer verbindet danach mit dem neuen Ziel (`connect`), was
-/// einen normalen Merge-Sync anstößt — nichts wird hier gelöscht oder heruntergeladen.
+/// "Notizen mitnehmen": alle Notizen außer offenen Konflikten auf PENDING zurücksetzen und den
+/// local_only-Reconcile-Marker löschen. Der Frontend-Aufrufer verbindet danach mit dem neuen Ziel
+/// (`connect`), was einen normalen Merge-Sync anstößt — nichts wird hier gelöscht oder heruntergeladen.
 #[tauri::command]
-async fn migrate_to_new_target(app: AppHandle) -> Result<()> {
-    local_store::mark_all_dirty(&app);
+async fn migrate_to_new_target<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    local_store::queue_upload(&app, |_| true)?;
     local_store::reset_local_only_reconciled(&app);
     sync_engine::clear_etags(&app);
     Ok(())
 }
 
 /// Wird aufgerufen wenn der Nutzer den Markdown-Export in den Einstellungen einschaltet (false →
-/// true). Setzt alle Notizen auf PENDING, damit der nächste Sync den `.md`-Spiegel für den
+/// true). Setzt alle synchronen Notizen auf PENDING, damit der nächste Sync den `.md`-Spiegel für den
 /// gesamten Bestand nachträgt — sonst hätten nur künftig bearbeitete Notizen eine `.md`-Datei.
 // ponytail: re-uploadet dabei auch die unveränderte JSON (kein md-only Export-Pass) — auf einem
 // LAN-Server ein einmaliger, vernachlässigbarer Zusatz-Traffic; reuse statt Sonderlogik.
 #[tauri::command]
-async fn backfill_markdown(app: AppHandle) -> Result<()> {
-    local_store::mark_all_dirty(&app);
+async fn backfill_markdown<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    local_store::queue_upload(&app, |status| status == SyncStatus::Synced)?;
     scheduler::trigger_sync(&app);
     Ok(())
 }

@@ -4,7 +4,7 @@ use tauri::{AppHandle, Runtime};
 
 use crate::error::{AppError, Result};
 use crate::folders::{is_dot_segment, same_name, FolderMeta};
-use crate::models::Note;
+use crate::models::{Note, SyncStatus};
 use crate::store::StoreExt;
 
 // ponytail: global lock, per-key locks if throughput matters
@@ -132,7 +132,6 @@ pub fn merge_server_folders(
 
 /// PENDING setzen, außer in local-only-Ordnern (dort LOCAL_ONLY, wird nie hochgeladen).
 pub fn mark_dirty(app: &AppHandle<impl Runtime>, note: &mut crate::models::Note) {
-    use crate::models::SyncStatus;
     note.sync_status = if is_local_only(app, note.folder_name.as_deref()) {
         SyncStatus::LocalOnly
     } else {
@@ -298,6 +297,25 @@ pub fn try_put_note(app: &AppHandle<impl Runtime>, note: &Note) -> Result<()> {
     store.save()
 }
 
+/// Alle Notizen in einem Schreibvorgang ändern, `None` = bleibt. `change` sieht den aktuellen Stand
+/// unter dem Lock, eine gerade gespeicherte Bearbeitung geht also nicht verloren.
+pub fn update_notes(
+    app: &AppHandle<impl Runtime>,
+    mut change: impl FnMut(&Note) -> Option<Note>,
+) -> Result<()> {
+    let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut map = load_notes_map(app);
+    for value in map.values_mut() {
+        if let Some(next) = decode_note(value).as_ref().and_then(&mut change) {
+            *value =
+                serde_json::to_value(next).map_err(|e| AppError::StorageError(e.to_string()))?;
+        }
+    }
+    let store = app.store(STORE_FILE)?;
+    store.set(KEY_NOTES, map);
+    store.save_durable()
+}
+
 /// Notiz laden. Gibt `None` zurück wenn nicht vorhanden.
 pub fn get_note(app: &AppHandle<impl Runtime>, id: &str) -> Option<Note> {
     let map = load_notes_map(app);
@@ -328,7 +346,6 @@ pub fn remove_note(app: &AppHandle<impl Runtime>, id: &str) {
 /// (gleicher updated_at, noch Pending/LocalOnly). Verhindert das Überschreiben eines Edits,
 /// der während des Upload-awaits eingetroffen ist.
 pub fn mark_synced_if_unchanged(app: &AppHandle<impl Runtime>, id: &str, uploaded_updated_at: i64) {
-    use crate::models::SyncStatus;
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut map = load_notes_map(app);
     if let Some(v) = map.get(id) {
@@ -345,7 +362,6 @@ pub fn mark_synced_if_unchanged(app: &AppHandle<impl Runtime>, id: &str, uploade
 }
 
 fn should_mark_synced(note: &Note, uploaded_updated_at: i64) -> bool {
-    use crate::models::SyncStatus;
     note.updated_at == uploaded_updated_at
         && matches!(
             note.sync_status,
@@ -361,36 +377,21 @@ pub fn list_notes(app: &AppHandle<impl Runtime>) -> Vec<Note> {
         .collect()
 }
 
-/// Alle Notizen auf PENDING zurücksetzen (Migrate zu neuem Sync-Ziel). Notizen in local-only-
-/// Ordnern werden LOCAL_ONLY (nie hochgeladen). Ersetzt Androids clearServerCaches + reset-to-pending
-/// (Desktop hat keinen ETag/Content-Hash-Cache — der Upload-Skip hängt allein am sync_status).
-pub fn mark_all_dirty(app: &AppHandle<impl Runtime>) {
-    use crate::models::SyncStatus;
-    let local_only: std::collections::HashSet<String> = load_folders(app)
-        .iter()
-        .filter(|f| !f.deleted && f.local_only)
-        .map(|f| f.name.to_lowercase())
-        .collect();
-    let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut map = load_notes_map(app);
-    for v in map.values_mut() {
-        if let Ok(mut note) = serde_json::from_value::<Note>(v.clone()) {
-            note.sync_status = if note
-                .folder_name
-                .as_deref()
-                .map(|f| local_only.contains(&f.to_lowercase()))
-                .unwrap_or(false)
-            {
-                SyncStatus::LocalOnly
-            } else {
-                SyncStatus::Pending
-            };
-            if let Ok(nv) = serde_json::to_value(&note) {
-                *v = nv;
-            }
-        }
-    }
-    save_notes_map(app, &map);
+/// Notizen noch einmal zum Hochladen vormerken (in local-only-Ordnern LOCAL_ONLY), wenn `which` auf
+/// ihren Status zutrifft. Ein offener Konflikt bleibt offen: als PENDING gewönne still die hiesige
+/// Seite (Android `resetAllSyncStatusToPending`).
+pub fn queue_upload(
+    app: &AppHandle<impl Runtime>,
+    which: impl Fn(SyncStatus) -> bool,
+) -> Result<()> {
+    update_notes(app, |note| {
+        let queue = which(note.sync_status) && note.sync_status != SyncStatus::Conflict;
+        queue.then(|| {
+            let mut note = note.clone();
+            mark_dirty(app, &mut note);
+            note
+        })
+    })
 }
 
 /// Alle Notizen hart entfernen (Replace-Vorbereitung: lokalen Stand verwerfen).
@@ -419,7 +420,6 @@ pub fn reset_local_only_reconciled(app: &AppHandle<impl Runtime>) {
 /// `at_risk` = Pending|LocalOnly (könnten beim Wechsel verloren gehen),
 /// `local_only` = LocalOnly (nie hochgeladen → beim Replace endgültig weg).
 pub fn unsynced_counts(notes: &[Note]) -> (usize, usize) {
-    use crate::models::SyncStatus;
     let mut at_risk = 0;
     let mut local_only = 0;
     for n in notes {

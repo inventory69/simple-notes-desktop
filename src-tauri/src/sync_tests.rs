@@ -901,6 +901,51 @@ async fn saving_to_a_full_disk_is_an_error() {
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
 
+#[tokio::test]
+async fn uploading_everything_again_decides_no_conflict() {
+    let (server, a, b, id) = shared_note(None).await;
+    let vanished = a.write("Vanished", None).await;
+    let synced = a.write("Synced", None).await;
+    a.sync().await;
+    // Die hiesige Fassung ist die jüngere: nur so überschriebe sie die andere.
+    b.edit(&id, "from b").await;
+    a.edit(&id, "from a").await;
+    b.sync().await;
+    server
+        .dav()
+        .files
+        .remove(&format!("/notes/{vanished}.json"));
+    a.sync().await;
+    assert_eq!(a.get(&vanished).sync_status, SyncStatus::DeletedOnServer);
+
+    crate::backfill_markdown(a.handle()).await.unwrap();
+    assert_eq!(a.get(&synced).sync_status, SyncStatus::Pending);
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Conflict);
+    assert_eq!(a.get(&vanished).sync_status, SyncStatus::DeletedOnServer);
+
+    // Derselbe Server unter neuer Adresse: ohne gemerkte ETags schützt nur noch der Status.
+    crate::migrate_to_new_target(a.handle()).await.unwrap();
+    assert_eq!(a.get(&vanished).sync_status, SyncStatus::Pending);
+    a.sync().await;
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Conflict);
+    let path = format!("/notes/{id}.json");
+    assert_eq!(server.note_at(&path).content, "from b");
+}
+
+#[tokio::test]
+async fn an_incomplete_listing_never_makes_a_folder_local_only() {
+    let (server, a, _b, id) = shared_note(Some("Work")).await;
+    local_store::reset_local_only_reconciled(a.app.handle());
+    server.fail("PROPFIND /notes/Work/", 500);
+    a.sync().await;
+    assert!(!local_store::local_only_reconciled(a.app.handle()));
+    server.recover();
+    a.sync().await;
+    assert!(local_store::local_only_reconciled(a.app.handle()));
+    assert!(!local_store::is_local_only(a.app.handle(), Some("Work")));
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Synced);
+}
+
 // ── Papierkorb ───────────────────────────────────────────────────────────────
 
 #[tokio::test]
