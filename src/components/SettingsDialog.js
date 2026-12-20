@@ -333,6 +333,8 @@ export class SettingsDialog {
       const settings = await tauri.getSettings();
       const deviceId = await tauri.getDeviceId();
 
+      // What is stored, to put it back when switching the target fails
+      this._loadedSettings = settings;
       // Store original theme for cancel
       this.originalTheme = settings.theme;
       // Store original font size for cancel
@@ -515,6 +517,8 @@ export class SettingsDialog {
 
   _revertTargetFields() {
     this.serverUrlInput.value = this._confirmedServerUrl;
+    this.serverUsernameInput.value = this._loadedCreds.username;
+    this.serverPasswordInput.value = this._loadedCreds.password;
     this.syncFolderInput.value = this._confirmedSyncFolder;
   }
 
@@ -545,11 +549,77 @@ export class SettingsDialog {
     el.textContent = hints[mode] || hints.compressed;
   }
 
-  _finishSave(settings) {
+  async _persist(settings, creds) {
+    await tauri.saveSettings(settings);
+    // Update tray runtime state immediately (no restart needed)
+    await tauri.updateTraySetting(settings.minimize_to_tray);
+    if (creds.url && creds.username && creds.password) await tauri.saveCredentials(creds);
+  }
+
+  async _finishSave(settings) {
+    // false → true transition: backfill the mirror for all existing notes (only matters
+    // online — offline mode never syncs).
+    if (!settings.offline_mode && settings.markdown_export && !this._previousMarkdownExport) {
+      await tauri.backfillMarkdown();
+    }
+    this.applyTheme(settings.theme);
+    if (this.onReconnectCallback) await this.onReconnectCallback();
     this._updateConnectionSubtitle(settings.sync_folder);
     this._updateMarkdownSubtitle(settings.markdown_export);
     if (this.onSaveCallback) this.onSaveCallback(settings);
     this.hide();
+  }
+
+  /**
+   * The server or the folder of a working connection changed. Ask everything first: until the user
+   * has decided, nothing is stored.
+   * @returns {Promise<boolean>} false if the old target stays
+   */
+  async _switchTarget(kind, settings, creds) {
+    const target = [creds.url, creds.username, creds.password, settings.sync_folder];
+    const { at_risk, local_only } = await tauri.countUnsynced();
+    const choice = await dialogService.confirmRemoteTargetChange({ kind, atRisk: at_risk });
+    if (choice === null) return false;
+    const replace = choice === 'replace';
+    if (replace && local_only > 0) {
+      const ok = await dialogService.confirm({
+        title: 'Delete local-only notes?',
+        type: 'danger',
+        confirmText: 'Switch & Delete',
+        cancelText: 'Cancel',
+        message: `${local_only} note(s) exist only on this device and were never uploaded. They will be permanently deleted when switching to the new target.`,
+      });
+      if (!ok) return false;
+    }
+
+    const run = async () => {
+      // Stored first: a switch interrupted by a crash then continues with the new target.
+      await this._persist(settings, creds);
+      try {
+        if (replace) {
+          await tauri.replaceWithNewTarget(...target);
+        } else {
+          await tauri.migrateToNewTarget();
+          if (!(await tauri.connect(...target))) throw new Error('Could not connect to the new target.');
+        }
+      } catch (e) {
+        await this._persist(this._loadedSettings, this._loadedCreds);
+        throw e;
+      }
+    };
+
+    this._setSaveBusy(true);
+    try {
+      // Throws if the server can't be reached. Without this, "take along" had already reset every note.
+      await tauri.testConnection(...target);
+      await run();
+      return true;
+    } catch (e) {
+      await dialogService.error({ title: 'Switch Failed', message: `${e.message || e}` });
+      return false;
+    } finally {
+      this._setSaveBusy(false);
+    }
   }
 
   async handleSave() {
@@ -571,100 +641,37 @@ export class SettingsDialog {
         default_image_size_percent: Number(this.defaultImageSizeSelect.value),
       };
 
-      await tauri.saveSettings(settings);
-      // Update tray runtime state immediately (no restart needed)
-      await tauri.updateTraySetting(settings.minimize_to_tray);
-      this.applyTheme(settings.theme);
-
-      // false → true transition: backfill the mirror for all existing notes (only matters
-      // online — offline mode never syncs).
-      if (!offline && settings.markdown_export && !this._previousMarkdownExport) {
-        await tauri.backfillMarkdown();
-      }
-
       const url = this.serverUrlInput.value.trim();
       const username = this.serverUsernameInput.value.trim();
       const password = this.serverPasswordInput.value;
-      if (url && username && password) {
-        await tauri.saveCredentials({ url, username, password });
-      }
+      const creds = { url, username, password };
 
-      if (offline) {
-        // Going offline never needs the remote-target gate.
-        if (!this._previousOffline) {
-          await tauri.disconnect();
+      // Gate: server and/or folder actually changed on an already-confirmed connection. Going
+      // offline never needs it, nor does first-time setup, a credential-only edit or offline→online
+      // with the same target: none of these move notes between different remote destinations.
+      const serverChanged = !offline && this._isServerReallyChanged(this._confirmedServerUrl, url);
+      const folderChanged =
+        !offline && this._hadConfirmedConnection && settings.sync_folder !== this._confirmedSyncFolder;
+      if (serverChanged || folderChanged) {
+        const kind = serverChanged && folderChanged ? 'both' : serverChanged ? 'server' : 'folder';
+        if (!(await this._switchTarget(kind, settings, creds))) {
+          this._revertTargetFields();
+          return; // stay open, nothing changed
         }
-        if (this.onReconnectCallback) await this.onReconnectCallback();
-        this._finishSave(settings);
-        return;
-      }
-
-      const serverChanged = this._isServerReallyChanged(this._confirmedServerUrl, url);
-      const folderChanged = this._hadConfirmedConnection && settings.sync_folder !== this._confirmedSyncFolder;
-      const pending = serverChanged || folderChanged;
-
-      if (!pending) {
-        // Silent path: first-time setup, credential-only edits, or offline→online with the
-        // same target — none of these move notes between different remote destinations.
-        if (url && username && password) {
+      } else {
+        await this._persist(settings, creds);
+        if (offline && !this._previousOffline) await tauri.disconnect();
+        if (!offline && url && username && password) {
           const ok = await tauri.connect(url, username, password, settings.sync_folder);
           if (!ok) {
             await dialogService.error({
               title: 'Connection Failed',
               message: 'Could not connect. Saved offline; check server details.',
             });
-          } else {
-            this._confirmedServerUrl = this._normalizeUrl(url);
-            this._confirmedSyncFolder = settings.sync_folder;
           }
         }
-        if (this.onReconnectCallback) await this.onReconnectCallback();
-        this._finishSave(settings);
-        return;
       }
-
-      // Gate: server and/or folder actually changed on an already-confirmed connection.
-      const kind = serverChanged && folderChanged ? 'both' : serverChanged ? 'server' : 'folder';
-      const { at_risk } = await tauri.countUnsynced();
-      const choice = await dialogService.confirmRemoteTargetChange({ kind, atRisk: at_risk });
-      if (choice === null) {
-        this._revertTargetFields();
-        return; // stay open, nothing changed
-      }
-
-      this._setSaveBusy(true);
-      try {
-        if (choice === 'migrate') {
-          await tauri.migrateToNewTarget();
-          const ok = await tauri.connect(url, username, password, settings.sync_folder);
-          if (!ok) throw new Error('Could not connect to the new target.');
-        } else {
-          const { local_only } = await tauri.countUnsynced();
-          if (local_only > 0) {
-            const ok = await dialogService.confirm({
-              title: 'Delete local-only notes?',
-              type: 'danger',
-              confirmText: 'Switch & Delete',
-              cancelText: 'Cancel',
-              message: `${local_only} note(s) exist only on this device and were never uploaded. They will be permanently deleted when switching to the new target.`,
-            });
-            if (!ok) {
-              this._revertTargetFields();
-              return;
-            }
-          }
-          await tauri.replaceWithNewTarget(url, username, password, settings.sync_folder);
-        }
-        this._confirmedServerUrl = this._normalizeUrl(url);
-        this._confirmedSyncFolder = settings.sync_folder;
-        if (this.onReconnectCallback) await this.onReconnectCallback();
-        this._finishSave(settings);
-      } catch (e) {
-        this._revertTargetFields();
-        await dialogService.error({ title: 'Switch Failed', message: `${e.message || e}` });
-      } finally {
-        this._setSaveBusy(false);
-      }
+      await this._finishSave(settings);
     } catch (error) {
       console.error('Failed to save settings:', error);
       await dialogService.error({

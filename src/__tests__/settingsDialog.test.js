@@ -517,11 +517,15 @@ describe('SettingsDialog', () => {
       const dialog = new SettingsDialog();
       await showConfirmedOnline(dialog);
       dialog.serverUrlInput.value = 'http://b.local';
+      dialog.serverPasswordInput.value = 'other';
       dialogService.confirmRemoteTargetChange.mockResolvedValue(null);
 
       await dialog.handleSave();
 
       expect(dialog.serverUrlInput.value).toBe('http://a.local');
+      expect(dialog.serverPasswordInput.value).toBe('pw');
+      expect(tauri.saveSettings).not.toHaveBeenCalled();
+      expect(tauri.saveCredentials).not.toHaveBeenCalled();
       expect(tauri.migrateToNewTarget).not.toHaveBeenCalled();
       expect(tauri.replaceWithNewTarget).not.toHaveBeenCalled();
       expect(dialog.dialog.classList.contains('hidden')).toBe(false);
@@ -600,6 +604,27 @@ describe('SettingsDialog', () => {
       expect(dialogService.error).toHaveBeenCalledWith(expect.objectContaining({ title: 'Switch Failed' }));
       expect(dialog.dialog.classList.contains('hidden')).toBe(false);
       expect(dialog.saveBtn.disabled).toBe(false);
+      // The next start must not connect to the target that was not switched to.
+      expect(tauri.saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({ sync_folder: 'notes' }));
+      expect(tauri.saveCredentials).toHaveBeenLastCalledWith({
+        url: 'http://a.local',
+        username: 'admin',
+        password: 'pw',
+      });
+    });
+
+    it('migrate to an unreachable server: touches neither notes nor settings', async () => {
+      const dialog = new SettingsDialog();
+      await showConfirmedOnline(dialog);
+      dialog.serverUrlInput.value = 'http://unreachable.local';
+      dialogService.confirmRemoteTargetChange.mockResolvedValue('migrate');
+      tauri.testConnection.mockRejectedValue('Network error');
+
+      await dialog.handleSave();
+
+      expect(tauri.migrateToNewTarget).not.toHaveBeenCalled();
+      expect(tauri.saveSettings).not.toHaveBeenCalled();
+      expect(dialogService.error).toHaveBeenCalledWith(expect.objectContaining({ title: 'Switch Failed' }));
     });
   });
 
