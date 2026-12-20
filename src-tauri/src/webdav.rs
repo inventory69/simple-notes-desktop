@@ -966,7 +966,10 @@ impl WebDavClient {
         mutation: impl FnOnce(DeletionLedger) -> DeletionLedger,
     ) -> Result<()> {
         let remote = self.read_deletions().await?;
-        let updated = mutation(remote);
+        let mut updated = mutation(remote);
+        // Android liest die Datei streng und bricht bei einer anderen Version ab. Ältere Desktops
+        // haben 0 geschrieben, wenn es noch keine Datei gab.
+        updated.version = 1;
         let json = serde_json::to_string_pretty(&updated)
             .map_err(|e| AppError::ParseError(e.to_string()))?;
 

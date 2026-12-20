@@ -2014,6 +2014,27 @@ async fn a_deletion_is_recorded_once_the_ledger_is_reachable_again() {
 }
 
 #[tokio::test]
+async fn the_deletion_list_is_always_written_as_version_1() {
+    let version = |server: &Server| -> serde_json::Value {
+        serde_json::from_slice::<serde_json::Value>(&server.dav().files["/notes/deletions.json"].0)
+            .unwrap()["version"]
+            .clone()
+    };
+    // Die erste Datei entsteht nach dem ersten Upload.
+    let (server, a, _b, id) = shared_note(None).await;
+    assert_eq!(version(&server), 1);
+
+    // Eine Datei mit 0 von einem älteren Desktop wird beim nächsten Schreiben richtig.
+    server.dav().put(
+        "/notes/deletions.json",
+        br#"{"version":0,"deletedNotes":[]}"#.to_vec(),
+    );
+    crate::delete_note_permanent(id, a.handle()).await.unwrap();
+    a.sync().await;
+    assert_eq!(version(&server), 1);
+}
+
+#[tokio::test]
 async fn a_local_only_folder_never_reaches_the_server() {
     let server = Server::start().await;
     let a = Device::connected_to(&server).await;
