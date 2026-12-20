@@ -1,6 +1,6 @@
 use crate::crypto;
 use crate::error::{AppError, Result};
-use crate::folders::{parse_folders_json, sanitize_folder_name, FolderMeta};
+use crate::folders::{is_dot_segment, parse_folders_json, sanitize_folder_name, FolderMeta};
 use crate::markdown;
 use crate::models::{DeletionLedger, DeletionRecord, Note};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -311,7 +311,8 @@ impl WebDavClient {
     /// Löscht das JSON-Unterverzeichnis und das MD-Unterverzeichnis eines Ordners.
     /// Fehler werden ignoriert (404 = bereits gelöscht, 409 = nicht leer, etc.).
     pub async fn delete_folder_dirs(&self, folder: &str) {
-        if self.encrypted() {
+        // `..` löschte das ganze Verzeichnis des Nutzers, `.` alle Notizen.
+        if self.encrypted() || is_dot_segment(folder) {
             return;
         }
         let _ = self

@@ -33,13 +33,19 @@ pub struct Folder {
     pub local_only: bool,
 }
 
+/// `.` oder `..`: kein Name, sondern ein Pfad-Segment. Der HTTP-Client löst es auf, auch kodiert, und
+/// träfe damit das Verzeichnis darüber. Steht in keiner `folders.json` von uns, kann aber dort liegen.
+pub fn is_dot_segment(name: &str) -> bool {
+    matches!(name.trim(), "." | "..")
+}
+
 /// Validiert einen Ordnernamen (Port von `FolderNameValidator.kt`)
 pub fn validate_folder_name(name: &str) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
         return false;
     }
-    if trimmed == "." || trimmed == ".." {
+    if is_dot_segment(trimmed) {
         return false;
     }
     for c in trimmed.chars() {
@@ -81,7 +87,7 @@ pub fn sanitize_folder_name(raw: &str) -> Option<String> {
 }
 
 /// Parst `folders.json` im neuen Format (Array von Objekten) **und** im
-/// Legacy-Format (Array von Strings). Leer-/Whitespace-Namen werden gefiltert.
+/// Legacy-Format (Array von Strings). Leer-/Whitespace-Namen, `.` und `..` werden gefiltert.
 pub fn parse_folders_json(text: &str) -> Vec<FolderMeta> {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
@@ -93,7 +99,7 @@ pub fn parse_folders_json(text: &str) -> Vec<FolderMeta> {
     for item in arr {
         if let Some(s) = item.as_str() {
             let trimmed = s.trim().to_string();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && !is_dot_segment(&trimmed) {
                 result.push(FolderMeta {
                     name: trimmed,
                     color: None,
@@ -105,7 +111,7 @@ pub fn parse_folders_json(text: &str) -> Vec<FolderMeta> {
         } else if item.is_object() {
             if let Ok(meta) = serde_json::from_value::<FolderMeta>(item.clone()) {
                 let trimmed = meta.name.trim().to_string();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() && !is_dot_segment(&trimmed) {
                     result.push(FolderMeta {
                         name: trimmed,
                         ..meta

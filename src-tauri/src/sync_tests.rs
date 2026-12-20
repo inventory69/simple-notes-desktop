@@ -1126,6 +1126,32 @@ async fn deleting_a_folder_does_not_lose_an_edit_this_device_does_not_know() {
     assert_eq!(server.note_at(&path).content, "latest edit");
 }
 
+/// `..` und `.` im Pfad löst der HTTP-Client auf: das DELETE träfe das ganze Verzeichnis des Nutzers
+/// oder alle Notizen.
+#[tokio::test]
+async fn a_folder_named_like_a_path_segment_never_deletes_a_parent() {
+    let (server, a, _b, id) = shared_note(None).await;
+    let folders =
+        br#"[{"name":"..","updatedAt":1},{"name":".","updatedAt":1},{"name":"Ok","updatedAt":1}]"#;
+    server.dav().put("/notes/folders.json", folders.to_vec());
+    a.sync().await;
+    assert_eq!(a.folders().await, ["Ok"]);
+
+    // Aus der Zeit vor der Prüfung: der Ordner liegt schon lokal, der Grabstein in der Queue.
+    for name in ["..", "."] {
+        local_store::upsert_folder(a.app.handle(), name, None, false, false);
+        a.delete_folder(name, true).await;
+    }
+    server.take_writes();
+    a.sync().await;
+    let deletes: Vec<String> = server.take_writes();
+    assert!(
+        !deletes.iter().any(|r| r.starts_with("DELETE")),
+        "{deletes:?}"
+    );
+    assert_eq!(server.notes(), [format!("/notes/{id}.json")]);
+}
+
 #[tokio::test]
 async fn a_deletion_is_recorded_once_the_ledger_is_reachable_again() {
     let (server, a, b, id) = shared_note(None).await;

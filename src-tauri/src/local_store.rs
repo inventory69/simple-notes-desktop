@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
 
-use crate::folders::{same_name, FolderMeta};
+use crate::folders::{is_dot_segment, same_name, FolderMeta};
 use crate::models::Note;
 
 // ponytail: global lock, per-key locks if throughput matters
@@ -15,11 +15,15 @@ const KEY_NOTES: &str = "notes";
 const KEY_LOCAL_ONLY_RECONCILED: &str = "local_only_reconciled";
 
 fn load_folders(app: &AppHandle<impl Runtime>) -> Vec<FolderMeta> {
-    app.store(STORE_FILE)
+    let mut folders: Vec<FolderMeta> = app
+        .store(STORE_FILE)
         .ok()
         .and_then(|s| s.get(KEY_FOLDERS))
         .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Frühere Versionen haben sie aus der folders.json übernommen.
+    folders.retain(|f| !is_dot_segment(&f.name));
+    folders
 }
 
 fn save_folders(app: &AppHandle<impl Runtime>, folders: &Vec<FolderMeta>) {
