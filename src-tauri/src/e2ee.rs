@@ -3,9 +3,10 @@
 
 use crate::crypto::Marker;
 use crate::error::{AppError, Result};
+use crate::store::replace_file;
 use crate::webdav::WebDavClient;
 use serde::{Deserialize, Serialize};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -47,26 +48,12 @@ fn load_key(app: &AppHandle<impl Runtime>, target: &str) -> Result<Option<Vec<u8
 // Bis zum Beitritt (Slice 6, nächster Schritt) legen nur Tests einen Schlüssel ab.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn save_key(app: &AppHandle<impl Runtime>, target: &str, key: &[u8]) -> Result<()> {
-    let path = key_path(app)?;
     let json = serde_json::to_vec(&StoredKey {
         target: target.to_string(),
         key: hex::encode(key),
     })
     .map_err(storage)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(storage)?;
-    }
-    // Neu anlegen und umbenennen: `mode` gilt nur beim Anlegen, und ein Abbruch lässt die alte Datei stehen.
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&tmp).map_err(storage)?;
-    file.write_all(&json).map_err(storage)?;
-    file.sync_all().map_err(storage)?;
-    std::fs::rename(&tmp, &path).map_err(storage)
+    replace_file(&key_path(app)?, &json, true).map_err(storage)
 }
 
 /// Darf dieses Gerät das Ziel anfassen, und wie? Ein GET auf den Marker, keine Schlüsselableitung.

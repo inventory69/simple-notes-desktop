@@ -1,10 +1,11 @@
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Runtime};
-use tauri_plugin_store::StoreExt;
 
+use crate::error::{AppError, Result};
 use crate::folders::{is_dot_segment, same_name, FolderMeta};
 use crate::models::Note;
+use crate::store::StoreExt;
 
 // ponytail: global lock, per-key locks if throughput matters
 static STORE_LOCK: Mutex<()> = Mutex::new(());
@@ -283,12 +284,18 @@ pub fn rename_folder(app: &AppHandle<impl Runtime>, old_name: &str, new_name: &s
 
 /// Notiz speichern / überschreiben.
 pub fn put_note(app: &AppHandle<impl Runtime>, note: &Note) {
+    let _ = try_put_note(app, note);
+}
+
+/// Wie [`put_note`], meldet aber, wenn der Datenträger sie nicht angenommen hat.
+pub fn try_put_note(app: &AppHandle<impl Runtime>, note: &Note) -> Result<()> {
+    let value = serde_json::to_value(note).map_err(|e| AppError::StorageError(e.to_string()))?;
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut map = load_notes_map(app);
-    if let Ok(v) = serde_json::to_value(note) {
-        map.insert(note.id.clone(), v);
-    }
-    save_notes_map(app, &map);
+    map.insert(note.id.clone(), value);
+    let store = app.store(STORE_FILE)?;
+    store.set(KEY_NOTES, map);
+    store.save()
 }
 
 /// Notiz laden. Gibt `None` zurück wenn nicht vorhanden.

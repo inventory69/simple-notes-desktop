@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
-use tauri_plugin_store::StoreExt;
 
 use crate::folders::FolderMeta;
 use crate::local_store;
 use crate::models::SyncStatus;
+use crate::store::StoreExt;
 use crate::webdav::WebDavClient;
 
 const STORE_FILE: &str = "sync_state.json";

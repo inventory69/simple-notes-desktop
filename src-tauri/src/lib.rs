@@ -11,6 +11,7 @@ mod markdown;
 mod models;
 mod scheduler;
 mod storage;
+mod store;
 mod sync_engine;
 mod sync_queue;
 // Nicht unter Windows: Test-Binaries mit Tauri-App brauchen dort ein eigenes Manifest. Die Logik ist
@@ -24,13 +25,13 @@ use folders::{same_name, validate_folder_name, Folder};
 use models::{Note, NoteMetadata, SyncStatus};
 use std::sync::{Arc, Mutex};
 use storage::{Credentials, Settings};
+use store::StoreExt;
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, Runtime, State,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
-use tauri_plugin_store::StoreExt;
 use uuid::Uuid;
 use webdav::WebDavClient;
 
@@ -71,9 +72,7 @@ pub(crate) fn get_or_create_device_id(
         return Ok(id.clone());
     }
 
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     if let Some(stored_id) = store.get("device_id") {
         if let Some(id_str) = stored_id.as_str() {
@@ -86,9 +85,7 @@ pub(crate) fn get_or_create_device_id(
     let new_id = format!("tauri-{}", &uuid[..16]);
 
     store.set("device_id", serde_json::json!(new_id.clone()));
-    store
-        .save()
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    store.save()?;
 
     *device_id_lock = Some(new_id.clone());
     Ok(new_id)
@@ -206,7 +203,8 @@ async fn save_note<R: Runtime>(mut note: Note, app: AppHandle<R>) -> Result<Note
     if outdated || stored.is_some_and(|s| s.sync_status == SyncStatus::Conflict) {
         note.sync_status = SyncStatus::Conflict;
     }
-    local_store::put_note(&app, &note);
+    // Voller Datenträger: der Editor zeigt „Save error" und versucht es wieder, statt „Saved".
+    local_store::try_put_note(&app, &note)?;
     if outdated {
         eprintln!(
             "[save_note] {} während der Bearbeitung vom Sync aktualisiert → CONFLICT",
@@ -504,9 +502,7 @@ async fn empty_trash(app: AppHandle) -> Result<()> {
 
 #[tauri::command]
 async fn get_credentials(app: AppHandle) -> Result<Option<Credentials>> {
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     let url = store
         .get("server_url")
@@ -530,34 +526,26 @@ async fn get_credentials(app: AppHandle) -> Result<Option<Credentials>> {
 
 #[tauri::command]
 async fn save_credentials(credentials: Credentials, app: AppHandle) -> Result<()> {
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     store.set("server_url", serde_json::json!(credentials.url));
     store.set("username", serde_json::json!(credentials.username));
     store.set("password", serde_json::json!(credentials.password));
 
-    store
-        .save()
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    store.save()?;
 
     Ok(())
 }
 
 #[tauri::command]
 async fn clear_credentials(app: AppHandle) -> Result<()> {
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     store.delete("server_url");
     store.delete("username");
     store.delete("password");
 
-    store
-        .save()
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    store.save()?;
 
     Ok(())
 }
@@ -569,9 +557,7 @@ async fn get_device_id(app: AppHandle, state: State<'_, DeviceIdState>) -> Resul
 
 #[tauri::command]
 async fn get_settings(app: AppHandle) -> Result<Settings> {
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     let mut map = serde_json::Map::new();
     for key in [
@@ -598,9 +584,7 @@ async fn get_settings(app: AppHandle) -> Result<Settings> {
 
 #[tauri::command]
 async fn save_settings(settings: Settings, app: AppHandle) -> Result<()> {
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     let value = serde_json::to_value(&settings).map_err(|e| AppError::ParseError(e.to_string()))?;
     if let serde_json::Value::Object(map) = value {
@@ -615,9 +599,7 @@ async fn save_settings(settings: Settings, app: AppHandle) -> Result<()> {
         let _ = app.autolaunch().disable();
     }
 
-    store
-        .save()
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    store.save()?;
 
     Ok(())
 }
@@ -1289,9 +1271,7 @@ async fn sync_blocked(app: AppHandle) -> Result<bool> {
     let Some(stored) = sync_engine::e2ee_blocked_marker(&app) else {
         return Ok(false);
     };
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
     let get = |key: &str| store.get(key).and_then(|v| v.as_str().map(String::from));
     let Some(url) = get("server_url") else {
         return Ok(false);
@@ -1455,7 +1435,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -1522,7 +1501,7 @@ pub fn run() {
             // Einmalige Migration: Upgrade von einer Version ohne Offline-Modus.
             // Fehlt der offline_mode-Key, aber Credentials sind vorhanden, war der Nutzer
             // vorher online → online lassen (sonst erscheint die Notizliste nach dem Update leer).
-            if let Ok(store) = app.store("settings.json") {
+            if let Ok(store) = app.handle().store("settings.json") {
                 let has_offline_key = store.get("offline_mode").is_some();
                 let has_credentials = store.get("server_url").is_some();
                 if !has_offline_key && has_credentials {
@@ -1535,7 +1514,7 @@ pub fn run() {
             scheduler::spawn(app.handle().clone(), notify.clone());
 
             // Minimize-to-tray und Autostart aus gespeicherten Settings laden
-            if let Ok(store) = app.store("settings.json") {
+            if let Ok(store) = app.handle().store("settings.json") {
                 let minimize = store
                     .get("minimize_to_tray")
                     .and_then(|v| v.as_bool())

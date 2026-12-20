@@ -2,12 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
-use tauri_plugin_store::StoreExt;
 
 use crate::activity_log::{self, Op, Src};
 use crate::error::AppError;
 use crate::local_store;
 use crate::models::{Note, SyncStatus};
+use crate::store::StoreExt;
 use crate::sync_queue;
 use crate::webdav::WebDavClient;
 

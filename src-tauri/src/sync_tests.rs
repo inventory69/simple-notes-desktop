@@ -3,6 +3,7 @@
 
 use crate::error::AppError;
 use crate::models::{Note, SyncStatus};
+use crate::store::StoreExt;
 use crate::sync_engine::{run_sync, SyncSummary};
 use crate::webdav::WebDavClient;
 use crate::{assets, crypto, e2ee, local_store, WebDavState, TRASH_RETENTION_MS};
@@ -227,10 +228,7 @@ impl Device {
         // Tauri hängt den Identifier an den Datenordner des Nutzers. `Path::join` mit einem
         // absoluten Pfad ersetzt den Anfang: so landet alles im Temp-Ordner.
         ctx.config_mut().identifier = dir.to_string_lossy().into_owned();
-        let app = mock_builder()
-            .plugin(tauri_plugin_store::Builder::default().build())
-            .build(ctx)
-            .unwrap();
+        let app = mock_builder().build(ctx).unwrap();
         // Vor dem ersten Schreiben: niemals in echte Nutzerdaten.
         assert_eq!(app.path().app_data_dir().unwrap(), dir);
 
@@ -618,7 +616,7 @@ async fn shared_encrypted_note(
 async fn an_encrypted_folder_round_trips_without_any_plaintext() {
     let (server, a, b, _key) = two_encrypted_devices().await;
     // Auch mit eingeschaltetem Markdown-Export verlässt kein Klartext das Gerät.
-    let settings = tauri_plugin_store::StoreExt::store(a.app.handle(), "settings.json").unwrap();
+    let settings = a.app.handle().store("settings.json").unwrap();
     settings.set("markdown_export", true);
     a.create_folder("Secret folder", false).await;
     assets::save_asset(a.app.handle(), IMAGE, b"secret pixels").unwrap();
@@ -886,6 +884,21 @@ async fn the_key_file_is_private() {
     e2ee::save_key(a.app.handle(), "target", &[1; 32]).unwrap();
     let mode = std::fs::metadata(&file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+#[tokio::test]
+async fn saving_to_a_full_disk_is_an_error() {
+    let server = Server::start().await;
+    let a = Device::connected_to(&server).await;
+    let id = a.write("Note", None).await;
+    let file = a.dir.join("local.json");
+    let before = std::fs::read(&file).unwrap();
+    std::fs::create_dir(a.dir.join("local.tmp")).unwrap();
+    let mut note = a.get(&id);
+    note.content = "does not fit".to_string();
+    let result = crate::save_note(note, a.handle()).await;
+    assert!(matches!(result, Err(AppError::StorageError(_))));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
 }
 
 // ── Papierkorb ───────────────────────────────────────────────────────────────

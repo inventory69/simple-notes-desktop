@@ -1,7 +1,7 @@
+use crate::store::StoreExt;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
-use tauri_plugin_store::StoreExt;
 use tokio::sync::Notify;
 
 pub struct SyncTrigger(pub Arc<Notify>);
