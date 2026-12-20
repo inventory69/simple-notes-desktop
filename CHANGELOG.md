@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Turning on encryption in the Android app no longer fails with "Some files on the server can't be read" after this app created the shared deletion list ([c0045f2](https://github.com/inventory69/simple-notes-desktop/commit/c0045f2de0c7e2c50e7c071542bbd81971c9eee1))
+- Images with 16 bits per channel or in grayscale can now be inserted with compressed or lossless image quality ([ae0cbdc](https://github.com/inventory69/simple-notes-desktop/commit/ae0cbdcd211e863e1398c03226665576632d3c16))
 - A folder named `.` or `..` in the shared folder list can no longer make the app delete all notes or the whole WebDAV directory on the server ([339ceb1](https://github.com/inventory69/simple-notes-desktop/commit/339ceb13ee2bd8b70643f18a23440ec78561393e))
 - A full disk or a crash while saving no longer leaves an empty notes file, which looked like "no notes" on the next start ([325357f](https://github.com/inventory69/simple-notes-desktop/commit/325357fa9113e2c5b194810ff8d587a7efa24da6))
   - A file that cannot be read is kept as `.broken`, and saving a note to a full disk shows an error and is tried again
