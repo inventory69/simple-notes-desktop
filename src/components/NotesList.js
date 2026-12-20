@@ -193,7 +193,7 @@ export class NotesList {
   }
 
   // Farbe mehrerer Notizen setzen
-  colorSelected() {
+  colorSelected(onColored) {
     if (this.selectedIds.size === 0) return;
     const btn = document.getElementById('batch-color-btn');
     if (colorPicker.isVisible()) {
@@ -207,6 +207,7 @@ export class NotesList {
       const ids = this.getSelectedIds();
       try {
         await noteService.colorNotes(ids, color);
+        onColored(ids, color);
       } catch (e) {
         console.error('[NotesList] colorSelected failed:', e);
         await dialogService.error({ title: 'Color Failed', message: e.message || 'Could not update notes.' });

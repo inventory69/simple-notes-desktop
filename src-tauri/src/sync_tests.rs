@@ -803,3 +803,21 @@ async fn a_local_only_folder_never_reaches_the_server() {
     assert_eq!(server.notes(), Vec::<String>::new());
     assert!(!server.dav().requests.iter().any(|r| r.contains("Private")));
 }
+
+// ── Liste und Editor ─────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn saving_the_open_note_does_not_undo_a_move_or_a_deletion() {
+    let (_server, a, _b, id) = shared_note(None).await;
+    a.create_folder("Work", false).await;
+    let mut open = a.get(&id);
+    a.move_to(&id, Some("Work")).await;
+    crate::delete_note(id.clone(), a.handle()).await.unwrap();
+    open.content = "typed later".into();
+    tick();
+    crate::save_note(open, a.handle()).await.unwrap();
+    let saved = a.get(&id);
+    assert_eq!(saved.content, "typed later");
+    assert_eq!(saved.folder_name.as_deref(), Some("Work"));
+    assert!(saved.trashed_at.is_some());
+}

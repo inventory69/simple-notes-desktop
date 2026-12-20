@@ -199,6 +199,14 @@ async fn save_note<R: Runtime>(mut note: Note, app: AppHandle<R>) -> Result<Note
     let outdated = stored
         .as_ref()
         .is_some_and(|s| editor_base_outdated(&note, s));
+    // Ordner, Anheften, Archiv und Papierkorb ändern nur die Listen-Commands. Die offene Notiz im
+    // Editor kennt davon nichts, ihr alter Stand machte ein Verschieben oder Löschen rückgängig.
+    if let Some(s) = &stored {
+        note.folder_name = s.folder_name.clone();
+        note.is_pinned = s.is_pinned;
+        note.archived_at = s.archived_at;
+        note.trashed_at = s.trashed_at;
+    }
     note.updated_at = chrono::Utc::now().timestamp_millis();
     note.content_updated_at = Some(content_time(&note, stored.as_ref()));
     local_store::mark_dirty(&app, &mut note);

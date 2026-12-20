@@ -147,6 +147,7 @@ export class NoteEditor {
     this._localUpdateTimer = null;
     // True when the user has made changes that haven't been persisted to the server yet
     this._isDirty = false;
+    this._edits = 0;
     // Warm cache of asset name → data URL for the current note, so selection-copy (synchronous
     // clipboard event) doesn't need to await IPC. Cleared per loadNote() — content-addressed
     // names never go stale, this is purely to bound memory across note switches.
@@ -280,6 +281,7 @@ export class NoteEditor {
       if (!this.currentNote) return;
       colorPicker.show(this.colorBtn, this.currentNote.color ?? null, async (color) => {
         this.currentNote.color = color;
+        this._markDirty();
         this._updateColorBtn();
         this.updateSyncStatus('Saving...');
         await this.save();
@@ -1282,14 +1284,11 @@ export class NoteEditor {
 
   loadNote(note) {
     this._conflictDismissed = false;
-    // Flush any pending autosave for the previous note before switching
-    if (this.saveTimeout) {
-      clearTimeout(this.saveTimeout);
-      this.saveTimeout = null;
-      if (this.currentNote) {
-        this.saveNoteImmediate(this.currentNote);
-      }
-    }
+    // Ungespeichertes der vorigen Notiz sichern, auch ohne laufenden Timer: Autosave aus, leerer
+    // Eintrag, oder das letzte Speichern ist fehlgeschlagen.
+    clearTimeout(this.saveTimeout);
+    this.saveTimeout = null;
+    if (this.currentNote && this._isDirty) this.saveNoteImmediate(this.currentNote);
 
     // Reset previous state completely
     if (this.editorView) {
@@ -1402,6 +1401,13 @@ export class NoteEditor {
       this.editorView.destroy();
       this.editorView = null;
     }
+  }
+
+  /** Farbe aus der Liste gesetzt: sonst schriebe das nächste Speichern die alte zurück. */
+  applyListColor(ids, color) {
+    if (!ids.includes(this.currentNote?.id)) return;
+    this.currentNote.color = color;
+    this._updateColorBtn();
   }
 
   /** Setzt den Color-Button-Zustand basierend auf der aktuellen Notizfarbe. */
@@ -1544,7 +1550,6 @@ export class NoteEditor {
     if (this.currentNote?.id !== id) return;
     // Abgebrochen: Konflikt bleibt stehen (Autosave hält ihn, lädt nichts hoch), lösbar über das
     // Badge in der Notizliste. Nicht bei jedem Sync erneut fragen, erst nach neuem Laden.
-    // Den Autosave-Timer hier NICHT löschen — loadNote speichert beim Wechsel nur mit Timer nach.
     if (resolution === null) {
       this._conflictDismissed = true;
       return;
@@ -1554,6 +1559,8 @@ export class NoteEditor {
       this.saveTimeout = null;
     }
     if (resolution === 'keep_mine' && this._isDirty) await this.save();
+    // Verworfen: sonst sicherte loadNote den eigenen Text über die Server-Fassung.
+    if (resolution === 'use_server') this._isDirty = false;
     await noteService.resolveConflict(id, resolution);
     // notes enthält NoteMetadata (kein deviceId) — volles Note-Objekt holen.
     const resolved = await noteService.getNote(id);
@@ -1573,11 +1580,16 @@ export class NoteEditor {
     });
   }
 
+  _markDirty() {
+    this._isDirty = true;
+    this._edits++;
+  }
+
   scheduleSave() {
     if (!this.currentNote) {
       return;
     }
-    this._isDirty = true;
+    this._markDirty();
 
     if (!this.autosave) {
       return;
@@ -1627,6 +1639,12 @@ export class NoteEditor {
     if (!this.currentNote) {
       return;
     }
+    // Ohne Änderung nichts schreiben: `save_note` stempelt immer `updatedAt` und lädt hoch (Android #124).
+    if (!this._isDirty) {
+      this.updateSyncStatus('Saved');
+      return;
+    }
+    const edits = this._edits;
     const noteToSave = this._sanitizeForSave(this.currentNote);
 
     try {
@@ -1637,11 +1655,15 @@ export class NoteEditor {
       // would overwrite this.currentNote with the old note, leaving the editor pointing
       // at stale data and causing ghost saves of unintended notes.
       if (this.currentNote?.id === noteToSave.id) {
-        // Keep the live client checklistItems — they may contain unsaved empty items that
-        // _sanitizeForSave stripped and that are still on screen.
-        this.currentNote = { ...updatedNote, checklistItems: this.currentNote.checklistItems };
-        this._isDirty = false;
-        this.updateSyncStatus('Saved');
+        // Keep the live note — it may contain unsaved empty items that _sanitizeForSave stripped,
+        // and text typed while the save was running. Only the backend's own fields are new.
+        const { updatedAt, contentUpdatedAt, syncStatus } = updatedNote;
+        this.currentNote = { ...this.currentNote, updatedAt, contentUpdatedAt, syncStatus };
+        // Währenddessen weitergetippt: bleibt dirty, der nächste Autosave speichert es.
+        if (edits === this._edits) {
+          this._isDirty = false;
+          this.updateSyncStatus('Saved');
+        }
       }
     } catch (error) {
       console.error('Failed to save note:', error);

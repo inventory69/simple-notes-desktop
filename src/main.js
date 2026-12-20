@@ -74,8 +74,8 @@ class App {
     listen('notes-synced', async () => {
       noteService.firstSyncPending = false;
       this.refreshSyncBlocked();
-      const openNote = this.noteEditor.currentNote;
       await noteService.reload();
+      const openNote = this.noteEditor.currentNote;
       if (!openNote) return;
       const updated = noteService.notes.find((n) => n.id === openNote.id);
       if (!updated) return;
@@ -87,7 +87,8 @@ class App {
         // Konfliktfreies Update von einem anderen Gerät, keine lokalen ungespeicherten Edits.
         // noteService.notes enthält NoteMetadata (kein deviceId) — volles Note-Objekt holen.
         const fullNote = await noteService.getNote(updated.id);
-        this.noteEditor.loadNote(fullNote);
+        // Inzwischen gewechselt, weitergetippt oder gespeichert: Editor in Ruhe lassen.
+        if (this.noteEditor.currentNote === openNote && !this.noteEditor.isDirty()) this.noteEditor.loadNote(fullNote);
       }
     });
 
@@ -272,7 +273,11 @@ class App {
         this.notesList.enterSelectionMode();
       }
     });
-    this.settingsBtn.addEventListener('click', () => this.settingsDialog.show());
+    this.settingsBtn.addEventListener('click', () => {
+      // Speichern der Einstellungen leert den Editor (handleConnected).
+      if (this.noteEditor.isDirty()) this.noteEditor.save();
+      this.settingsDialog.show();
+    });
 
     // F6: Batch action buttons
     this.batchDeleteBtn?.addEventListener('click', () => {
@@ -288,7 +293,7 @@ class App {
       this.notesList.pinSelected(false);
     });
     this.batchColorBtn?.addEventListener('click', () => {
-      this.notesList.colorSelected();
+      this.notesList.colorSelected((ids, color) => this.noteEditor.applyListColor(ids, color));
     });
     this.batchMoveBtn?.addEventListener('click', () => {
       this.notesList.moveSelected();
