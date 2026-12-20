@@ -46,8 +46,17 @@ pub enum AppError {
     #[error("Sync paused: this sync folder was end-to-end encrypted on another device. Simple Notes Desktop can't read encrypted folders yet, so nothing on the server is changed. Your notes stay on this computer. Turn encryption off on the other device to sync again.")]
     E2eeBlocked,
 
+    /// Dieses Gerät verschlüsselt den Ordner, aber `e2ee.json` ist weg: anderswo ausgeschaltet, oder
+    /// jemand hat die Datei gelöscht. Nie von selbst auf Klartext zurückfallen.
+    #[error("Sync paused: encryption was turned off for this sync folder on another device, or its e2ee.json was deleted. Nothing on the server is changed. Your notes stay on this computer.")]
+    E2eeMarkerGone,
+
     #[error("A folder named \"{0}\" already exists. Upper and lower case count as the same name.")]
     FolderExists(String),
+
+    /// Nicht zu entschlüsseln: falscher Schlüssel, vertauschte oder beschädigte Datei.
+    #[error("Encryption error: {0}")]
+    Crypto(#[from] crate::crypto::CryptoError),
 
     /// Ungültiges Timestamp-Format
     #[allow(dead_code)]

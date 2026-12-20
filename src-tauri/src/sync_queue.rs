@@ -249,6 +249,12 @@ pub async fn drain_sync_queue(
                     continue;
                 }
                 if let Some(local) = &local {
+                    // Verschlüsselt liegt die Notiz vor und nach dem Verschieben in derselben Datei:
+                    // ein DELETE träfe die gültige Fassung (E2EE-Plan, Gefahr 5).
+                    if client.encrypted() && !local_only {
+                        done.push(d);
+                        continue;
+                    }
                     let awaiting_upload = local.sync_status != SyncStatus::Synced && !local_only;
                     match move_cleanup(
                         d.folder.as_deref(),
@@ -322,7 +328,7 @@ pub async fn drain_sync_queue(
         {
             Ok(_) => {
                 remove_folder_tombstone(app, &name);
-                if only_known_notes(client, app, &name).await {
+                if !client.encrypted() && only_known_notes(client, app, &name).await {
                     client.delete_folder_dirs(&name).await;
                 }
             }

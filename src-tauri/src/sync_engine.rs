@@ -5,6 +5,7 @@ use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
 
 use crate::activity_log::{self, Op, Src};
+use crate::error::AppError;
 use crate::local_store;
 use crate::models::{Note, SyncStatus};
 use crate::sync_queue;
@@ -35,8 +36,8 @@ pub struct SyncSummary {
     pub conflicts_detected: usize,
     pub notes_deleted_on_server: usize,
     pub notes_healed: usize,
-    /// Ordner ist auf einem anderen Gerät Ende-zu-Ende verschlüsselt, der Lauf hat nichts getan.
-    pub e2ee_blocked: bool,
+    /// E2EE-Sperre (`E2eeBlocked`, `E2eeMarkerGone`) oder Prüffehler: der Lauf hat nichts getan.
+    pub gate_error: Option<AppError>,
 }
 
 // ── Cache-Zugriff (für Migration) ───────────────────────────────────────────
@@ -153,7 +154,7 @@ async fn get_asset_with_retry(client: &WebDavClient, name: &str) -> crate::error
     Err(last_err.expect("loop runs at least once"))
 }
 
-// ── E2EE-Gate (Slice 1) ─────────────────────────────────────────────────────
+// ── E2EE-Gate ───────────────────────────────────────────────────────────────
 
 pub fn e2ee_blocked_marker(app: &AppHandle<impl Runtime>) -> Option<String> {
     app.store(SYNC_STORE)
@@ -174,7 +175,8 @@ fn e2ee_gate_log_op(stored: Option<&str>, marker_url: &str, active: bool) -> Opt
 
 /// Zustand nach einer Prüfung. **Nur** `run_sync` ruft das: Direktpfade und der Ziel-Wechsel
 /// prüfen Konfigurationen, die gleich wieder verworfen werden können.
-fn record_e2ee_gate(app: &AppHandle<impl Runtime>, marker_url: &str, active: bool) {
+fn record_e2ee_gate(app: &AppHandle<impl Runtime>, marker_url: &str, blocked: Option<&AppError>) {
+    let active = blocked.is_some();
     let stored = e2ee_blocked_marker(app);
     if let Ok(store) = app.store(SYNC_STORE) {
         if active && stored.as_deref() != Some(marker_url) {
@@ -186,7 +188,10 @@ fn record_e2ee_gate(app: &AppHandle<impl Runtime>, marker_url: &str, active: boo
         }
     }
     if let Some(op) = e2ee_gate_log_op(stored.as_deref(), marker_url, active) {
-        let why = (op == Op::SyncBlocked).then_some("e2ee_active");
+        let why = blocked.map(|e| match e {
+            AppError::E2eeMarkerGone => "e2ee_marker_gone",
+            _ => "e2ee_active",
+        });
         activity_log::log(app, op, Src::Local, None, None, None, why, None);
     }
 }
@@ -200,34 +205,47 @@ fn save_last_sync_at(app: &AppHandle<impl Runtime>, ts: i64) {
 
 // ── Sync-Logik ───────────────────────────────────────────────────────────────
 
-/// Alle Server-Notizen abrufen (PROPFIND + GET je UUID).
-///
-/// Gibt neben den erfolgreich geladenen Notizen auch `server_ids` zurück — die Menge **aller**
-/// IDs aus dem Listing, unabhängig davon, ob der einzelne GET geklappt hat. Löscherkennung MUSS
-/// gegen `server_ids` prüfen, nicht gegen `notes`: ein einzelner GET-Timeout darf eine Notiz
-/// nicht als serverseitig gelöscht erscheinen lassen (das war die wahrscheinlichste Ursache für
-/// den Datenverlust in #128 — der Desktop GETtet bei jedem Sync jede Notiz einzeln).
-/// `complete` ist `false`, wenn das Ordner-Listing lückenhaft war oder mindestens ein GET
-/// fehlschlug — in dem Fall bricht `run_sync` die Löscherkennung für diesen Zyklus komplett ab.
-/// `etags` sind die Server-ETags aus demselben Listing (kein Extra-Request).
-#[allow(clippy::type_complexity)]
-async fn fetch_server_notes(
-    client: &WebDavClient,
-) -> crate::error::Result<(Vec<Note>, HashSet<String>, HashMap<String, String>, bool)> {
-    let (note_locations, server_etags, listing_complete) = client.list_notes_with_folders().await?;
-    let server_ids: HashSet<String> = note_locations.iter().map(|(id, _)| id.clone()).collect();
-    let mut complete = listing_complete;
-    let mut notes = Vec::new();
-    for (id, folder) in note_locations {
+/// Ergebnis von PROPFIND + GET je UUID.
+struct ServerNotes {
+    /// Nur die erfolgreich geladenen.
+    notes: Vec<Note>,
+    /// **Alle** IDs aus dem Listing, unabhängig davon, ob der einzelne GET geklappt hat.
+    /// Löscherkennung MUSS hiergegen prüfen, nicht gegen `notes`: ein einzelner GET-Timeout darf
+    /// eine Notiz nicht als serverseitig gelöscht erscheinen lassen (das war die wahrscheinlichste
+    /// Ursache für den Datenverlust in #128 — der Desktop GETtet bei jedem Sync jede Notiz einzeln).
+    ids: HashSet<String>,
+    /// Server-ETags aus demselben Listing (kein Extra-Request).
+    etags: HashMap<String, String>,
+    /// `false`, wenn das Ordner-Listing lückenhaft war oder ein GET am Netz oder Server scheiterte —
+    /// in dem Fall bricht `run_sync` die Löscherkennung für diesen Zyklus komplett ab.
+    complete: bool,
+    /// Auch `false`, wenn eine Datei da ist, sich aber nicht entschlüsseln oder lesen lässt. Das
+    /// bleibt so, bis jemand sie ersetzt, deshalb hält es die Löscherkennung nicht auf (Android).
+    all_read: bool,
+}
+
+async fn fetch_server_notes(client: &WebDavClient) -> crate::error::Result<ServerNotes> {
+    let (locations, etags, complete) = client.list_notes_with_folders().await?;
+    let mut server = ServerNotes {
+        notes: Vec::new(),
+        ids: locations.iter().map(|(id, _)| id.clone()).collect(),
+        etags,
+        complete,
+        all_read: complete,
+    };
+    for (id, folder) in locations {
         match client.get_note(&id, folder.as_deref()).await {
-            Ok(note) => notes.push(note),
+            Ok(note) => server.notes.push(note),
             Err(e) => {
                 eprintln!("[sync] get_note {} fehlgeschlagen: {}", id, e);
-                complete = false;
+                server.all_read = false;
+                if !matches!(e, AppError::Crypto(_) | AppError::ParseError(_)) {
+                    server.complete = false;
+                }
             }
         }
     }
-    Ok((notes, server_ids, server_etags, complete))
+    Ok(server)
 }
 
 /// Menge aller Ordnernamen, die auf dem Server existieren (lowercased).
@@ -324,18 +342,25 @@ struct ServerSnapshot {
     /// Ordner, deren PROPFIND **erfolgreich** war (`None` = Root). Nur für diese darf aus
     /// „ID fehlt im Snapshot" auf „existiert serverseitig nicht" geschlossen werden.
     listed_folders: HashSet<Option<String>>,
+    /// Verschlüsseltes Layout: alle Notizen liegen in der Wurzel, ihr Ordner ist kein Pfad.
+    flat: bool,
 }
 
 impl ServerSnapshot {
+    /// Server-Verzeichnis der Notiz (`None` = Root).
+    fn dir_of(&self, note: &Note) -> Option<String> {
+        note.folder_name.clone().filter(|_| !self.flat)
+    }
+
     /// Server-ETag der Datei am aktuellen Pfad der Notiz.
     fn etag_of(&self, note: &Note) -> Option<&String> {
-        self.etags.get(&(note.folder_name.clone(), note.id.clone()))
+        self.etags.get(&(self.dir_of(note), note.id.clone()))
     }
 
     /// Sicher bekannt, dass die Datei am aktuellen Pfad der Notiz fehlt (Ordner gelistet,
     /// Datei nicht drin) — z.B. nach Verschieben oder Ordner-Umbenennung.
     fn lacks(&self, note: &Note) -> bool {
-        self.listed_folders.contains(&note.folder_name) && self.etag_of(note).is_none()
+        self.listed_folders.contains(&self.dir_of(note)) && self.etag_of(note).is_none()
     }
 }
 
@@ -353,13 +378,16 @@ async fn fetch_server_snapshot(
     to_upload: &[Note],
     etags: &HashMap<String, String>,
 ) -> ServerSnapshot {
+    let mut snapshot = ServerSnapshot {
+        flat: client.encrypted(),
+        ..Default::default()
+    };
     let folders: HashSet<Option<String>> = to_upload
         .iter()
         .filter(|n| etags.get(&n.id).is_some_and(|e| !e.trim().is_empty()))
-        .map(|n| n.folder_name.clone())
+        .map(|n| snapshot.dir_of(n))
         .collect();
 
-    let mut snapshot = ServerSnapshot::default();
     for folder in folders {
         match client.list_note_etags(folder.as_deref()).await {
             Ok(m) => {
@@ -394,7 +422,7 @@ fn is_stale_against_server(
         return false;
     };
     // Ordner nicht (erfolgreich) gelistet → kein Urteil.
-    if !snapshot.listed_folders.contains(&note.folder_name) {
+    if !snapshot.listed_folders.contains(&snapshot.dir_of(note)) {
         return false;
     }
     // Datei serverseitig nicht vorhanden → es gibt nichts zu überschreiben.
@@ -445,17 +473,21 @@ pub async fn run_sync(
     // Einstellungen ohne Reconnect beim nächsten Sync greift.
     let write_markdown = crate::markdown_export_enabled(app);
 
-    // 0. E2EE-Gate: allererster Server-Zugriff, vor Queue, MKCOL, PROPFIND und PUT. Ein
-    // verschlüsselter Ordner wird nicht mehr angefasst; ein Prüffehler beendet nur diesen Lauf.
+    // 0. E2EE-Gate: allererster Server-Zugriff, vor Queue, MKCOL, PROPFIND und PUT. Ohne passenden
+    // Schlüssel wird ein verschlüsselter Ordner nicht angefasst; ein Prüffehler beendet nur diesen
+    // Lauf. Ab hier gilt nur noch der Client aus `open_target`, er kennt das Layout.
     let marker_url = client.e2ee_marker_url();
-    match client.e2ee_active().await {
-        Ok(true) => {
-            eprintln!("[sync] e2ee gate: active, sync paused");
-            record_e2ee_gate(app, &marker_url, true);
-            summary.e2ee_blocked = true;
+    let client = &match crate::e2ee::open_target(client, app).await {
+        Ok(opened) => {
+            record_e2ee_gate(app, &marker_url, None);
+            opened
+        }
+        Err(e @ (AppError::E2eeBlocked | AppError::E2eeMarkerGone)) => {
+            eprintln!("[sync] e2ee gate: {}", e);
+            record_e2ee_gate(app, &marker_url, Some(&e));
+            summary.gate_error = Some(e);
             return summary;
         }
-        Ok(false) => record_e2ee_gate(app, &marker_url, false),
         Err(e) => {
             eprintln!("[sync] e2ee gate check failed: {}", e);
             activity_log::log(
@@ -468,9 +500,10 @@ pub async fn run_sync(
                 None,
                 Some(&e.to_string()),
             );
+            summary.gate_error = Some(e);
             return summary;
         }
-    }
+    };
 
     // 1. Offline-Queue abarbeiten (ausstehende Löschungen + Move-Cleanups + Ordner-Tombstones)
     sync_queue::drain_sync_queue(client, app, device_id, retention_ms).await;
@@ -487,24 +520,29 @@ pub async fn run_sync(
     sync_folders(client, app, write_markdown).await;
 
     // 3. Server-Notizen abrufen
-    let (server_notes, server_ids, server_etags, listing_complete) =
-        match fetch_server_notes(client).await {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("[sync] fetch fehlgeschlagen: {}", e);
-                activity_log::log(
-                    app,
-                    Op::SyncFail,
-                    Src::Local,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(&e.to_string()),
-                );
-                return summary;
-            }
-        };
+    let ServerNotes {
+        notes: server_notes,
+        ids: server_ids,
+        etags: server_etags,
+        complete: listing_complete,
+        all_read,
+    } = match fetch_server_notes(client).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[sync] fetch fehlgeschlagen: {}", e);
+            activity_log::log(
+                app,
+                Op::SyncFail,
+                Src::Local,
+                None,
+                None,
+                None,
+                None,
+                Some(&e.to_string()),
+            );
+            return summary;
+        }
+    };
 
     // ETag-Basis dieses Laufs; am Ende einmal zurückgeschrieben.
     let mut etags = load_etags(app);
@@ -821,7 +859,7 @@ pub async fn run_sync(
                     }
                     None => {
                         etags.remove(&n.id);
-                        without_put_etag.push((n.id.clone(), n.folder_name.clone()));
+                        without_put_etag.push((n.id.clone(), snapshot.dir_of(&n)));
                     }
                 }
                 uploaded_ids.push(n.id.clone());
@@ -905,8 +943,9 @@ pub async fn run_sync(
     }
 
     // Guard (Android-Parität allowRemoteSweep): kein Remote-Sweep bei leerem Notizbestand oder
-    // wenn die Download-Phase Fehler hatte — sonst löscht ein kaputter Zyklus fremde Assets.
-    let allow_remote_sweep = !final_notes.is_empty() && !asset_download_had_errors;
+    // wenn die Download-Phase Fehler hatte — sonst löscht ein kaputter Zyklus fremde Assets. Auch
+    // nicht, wenn eine Notiz ungelesen blieb: sie kann auf ein Bild zeigen, das hier niemand kennt.
+    let allow_remote_sweep = all_read && !final_notes.is_empty() && !asset_download_had_errors;
     // Was nur die Server-Fassung zeigt, ist auch in Gebrauch: Notizen in einem hier nur-lokalen
     // Ordner und die andere Seite eines offenen Konflikts.
     let mut in_use = crate::assets::extract_all_referenced(&server_notes);

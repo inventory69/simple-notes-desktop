@@ -2,6 +2,7 @@ mod activity_log;
 mod assets;
 mod calendar;
 mod crypto;
+mod e2ee;
 mod error;
 mod folders;
 mod images;
@@ -107,25 +108,15 @@ async fn connect(
 ) -> Result<bool> {
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
-    let success = client
-        .test_connection(markdown_export_enabled(&app))
-        .await?;
+    e2ee::check_connection(&client, &app, markdown_export_enabled(&app)).await?;
 
-    if success {
-        let _ = get_or_create_device_id(&app, &device_id_state)?;
-        let mut client_lock = lock_recover(&state.0);
-        *client_lock = Some(client);
-        drop(client_lock);
-        // Sofort synchronisieren (nicht erst nach Debounce), damit die Liste gleich aktuell ist.
-        let app2 = app.clone();
-        tauri::async_runtime::spawn(async move {
-            scheduler::run_once(&app2).await;
-        });
-    } else {
-        let _ = get_or_create_device_id(&app, &device_id_state);
-    }
-
-    Ok(success)
+    let _ = get_or_create_device_id(&app, &device_id_state)?;
+    *lock_recover(&state.0) = Some(client);
+    // Sofort synchronisieren (nicht erst nach Debounce), damit die Liste gleich aktuell ist.
+    tauri::async_runtime::spawn(async move {
+        scheduler::run_once(&app).await;
+    });
+    Ok(true)
 }
 
 /// Abgelaufene getrashte Notiz lokal entfernen — und, falls sie eine Server-Kopie hatte,
@@ -346,13 +337,12 @@ async fn test_connection(
     username: String,
     password: String,
     sync_folder: Option<String>,
-    markdown_export: Option<bool>,
 ) -> Result<bool> {
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
-    client
-        .test_connection(markdown_export.unwrap_or(false))
-        .await
+    // Ein fehlender Sync-Ordner ist in Ordnung, den legt erst `connect` an.
+    client.folder_exists().await?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -1131,8 +1121,8 @@ async fn sync(
     let summary = sync_engine::run_sync(&client, &app, &device_id, TRASH_RETENTION_MS).await;
     let _ = app.emit("notes-synced", ());
     // Sonst meldete der Sync-Knopf grün „synchronisiert", obwohl nichts passiert ist.
-    if summary.e2ee_blocked {
-        return Err(AppError::E2eeBlocked);
+    if let Some(e) = summary.gate_error {
+        return Err(e);
     }
     Ok(())
 }
@@ -1164,9 +1154,7 @@ async fn resolve_conflict<R: Runtime>(
             };
             let client = client.ok_or(AppError::NotConnected)?;
             // Direktpfad: frisch prüfen, fail-closed (kein nächster Lauf fasst hier nach).
-            if client.e2ee_active().await? {
-                return Err(AppError::E2eeBlocked);
-            }
+            let client = e2ee::open_target(&client, &app).await?;
             let folder = local_store::get_note(&app, &id).and_then(|n| n.folder_name);
             let (mut note, etag) = match client.get_note_with_etag(&id, folder.as_deref()).await {
                 // Auf einem anderen Gerät verschoben: dort holen, wo sie jetzt liegt.
@@ -1257,17 +1245,11 @@ async fn replace_with_new_target(
 ) -> Result<()> {
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
-    if !client
-        .test_connection(markdown_export_enabled(&app))
-        .await?
-    {
-        return Err(AppError::NotConnected);
-    }
-    // Verschlüsseltes Ziel: ablehnen, bevor lokal etwas gelöscht wird. Danach käme sonst
-    // „keine Notizen auf dem Server" heraus, mit leerem lokalen Stand. Prüffehler ebenso.
-    if client.e2ee_active().await? {
-        return Err(AppError::E2eeBlocked);
-    }
+    e2ee::check_connection(&client, &app, markdown_export_enabled(&app)).await?;
+    // Verschlüsseltes Ziel ohne passenden Schlüssel: ablehnen, bevor lokal etwas gelöscht wird.
+    // Danach käme sonst „keine Notizen auf dem Server" heraus, mit leerem lokalen Stand.
+    // Prüffehler ebenso.
+    e2ee::open_target(&client, &app).await?;
 
     let _guard = sync_lock.0.lock().await;
 

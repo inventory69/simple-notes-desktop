@@ -5,11 +5,11 @@
 //! Container für alles: `"SNC1" · 0x01 · Nonce (12) · Ciphertext ‖ Tag (16)`, AES-256-GCM,
 //! AAD = `0x01 ‖ UTF-8(Kontext)`. Der Kontext bindet den Inhalt an Dateiname und Zweck.
 
-// ponytail: noch nicht verdrahtet, Slice 6 liest und schreibt damit. Zufällige Nonces (Feature
-// `getrandom` von aes-gcm) kommen erst dann dazu, Einrichten und Recovery-Code bleiben bei Android.
+// Entsperren per Passphrase oder Recovery-Code ruft erst der Beitritt auf (Slice 6, nächster Schritt).
+// Einrichten und Recovery-Code erzeugen bleiben bei Android.
 #![allow(dead_code)]
 
-use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
+use aes_gcm::aead::{Aead, Generate, KeyInit, Nonce, Payload};
 use aes_gcm::Aes256Gcm;
 use serde_json::{Map, Value};
 use sha2::Sha256;
@@ -57,9 +57,14 @@ fn aad(context: &str) -> Vec<u8> {
     [&[VERSION], context.as_bytes()].concat()
 }
 
-/// Mit fester Nonce, nur für die Testvektoren. Produktiv versiegelt erst Slice 6, mit Zufalls-Nonce.
-#[cfg(test)]
-pub fn seal_with_nonce(
+/// Versiegelt mit einer Zufalls-Nonce. Derselbe Text ergibt jedes Mal andere Bytes.
+pub fn seal(key: &[u8], context: &str, plain: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let nonce = Generate::try_generate().map_err(|e| error(format!("no random nonce: {e}")))?;
+    seal_with_nonce(key, context, plain, &nonce)
+}
+
+/// Mit fester Nonce direkt nur für die Testvektoren, sonst über [`seal`].
+fn seal_with_nonce(
     key: &[u8],
     context: &str,
     plain: &[u8],
@@ -309,6 +314,18 @@ mod tests {
                 h(v, "plaintext")
             );
         }
+    }
+
+    #[test]
+    fn seal_uses_a_fresh_nonce_every_time() {
+        let key = [7; KEY_BYTES];
+        let (a, b) = (
+            seal(&key, FOLDERS, b"[]").unwrap(),
+            seal(&key, FOLDERS, b"[]").unwrap(),
+        );
+        assert_ne!(a[5..HEADER_BYTES], b[5..HEADER_BYTES]);
+        assert_eq!(open(&key, FOLDERS, &a).unwrap(), b"[]");
+        assert_eq!(open(&key, FOLDERS, &b).unwrap(), b"[]");
     }
 
     #[test]

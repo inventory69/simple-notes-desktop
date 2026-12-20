@@ -291,7 +291,7 @@ export class SettingsDialog {
       // test_connection has no side effects (unlike connect, which stores the client
       // and uploads local notes) — so testing never silently changes the offline state.
       const markdownExport = this.markdownExportCheckbox.checked;
-      const ok = await tauri.testConnection(url, username, password, syncFolder, markdownExport);
+      const ok = await tauri.testConnection(url, username, password, syncFolder);
       if (ok) {
         this.connectionStatus.textContent = 'Status: Reachable';
         let mirrorMsg = '';

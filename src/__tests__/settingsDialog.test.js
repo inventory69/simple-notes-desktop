@@ -269,7 +269,7 @@ describe('SettingsDialog', () => {
       dialog.serverUsernameInput.value = 'admin';
       dialog.serverPasswordInput.value = 'pw';
       await dialog._testConnection();
-      expect(tauri.testConnection).toHaveBeenCalledWith('http://test.local', 'admin', 'pw', 'notes', false);
+      expect(tauri.testConnection).toHaveBeenCalledWith('http://test.local', 'admin', 'pw', 'notes');
       expect(dialogService.info).toHaveBeenCalled();
       expect(dialog.connectionStatus.textContent).toBe('Status: Reachable');
       // test_connection has no side effects: never stores a client, never disconnects

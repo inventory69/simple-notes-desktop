@@ -1,3 +1,4 @@
+use crate::crypto;
 use crate::error::{AppError, Result};
 use crate::folders::{parse_folders_json, sanitize_folder_name, FolderMeta};
 use crate::markdown;
@@ -111,6 +112,9 @@ pub struct WebDavClient {
     /// Merkt sich, dass dieser Server `If-Match` nicht auswerten kann (400/501). Geteilt über
     /// alle Clones des Clients, deshalb `Arc` — der Client wird pro Sync-Lauf geklont.
     preconditions_unsupported: Arc<AtomicBool>,
+    /// Masterkey eines verschlüsselten Sync-Ordners (E2EE). Gesetzt heißt: alle Notizen flach in
+    /// `{sync_folder}-e2ee/`, jeder Body versiegelt, kein Markdown. Setzt nur [`Self::with_key`].
+    master_key: Option<Vec<u8>>,
 }
 
 impl WebDavClient {
@@ -154,22 +158,59 @@ impl WebDavClient {
             auth_header,
             sync_folder,
             preconditions_unsupported: Arc::new(AtomicBool::new(false)),
+            master_key: None,
         })
+    }
+
+    // ── E2EE ────────────────────────────────────────────────────────────────────
+
+    /// Derselbe Client für das verschlüsselte Layout. Nur über `e2ee::open_target`.
+    pub fn with_key(&self, master_key: Vec<u8>) -> Self {
+        Self {
+            master_key: Some(master_key),
+            ..self.clone()
+        }
+    }
+
+    pub fn encrypted(&self) -> bool {
+        self.master_key.is_some()
+    }
+
+    /// Server-Verzeichnis einer Notiz aus `folder`, `None` = Wurzel. Verschlüsselt liegen alle dort,
+    /// der Ordner steht dann nur im Body.
+    pub fn server_folder<'a>(&self, folder: Option<&'a str>) -> Option<&'a str> {
+        folder.filter(|_| !self.encrypted())
+    }
+
+    fn seal(&self, context: &str, plain: Vec<u8>) -> Result<Vec<u8>> {
+        match &self.master_key {
+            Some(key) => Ok(crypto::seal(key, context, &plain)?),
+            None => Ok(plain),
+        }
+    }
+
+    fn open(&self, context: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+        match &self.master_key {
+            Some(key) => Ok(crypto::open(key, context, &body)?),
+            None => Ok(body),
+        }
     }
 
     // ── URL-Builder ─────────────────────────────────────────────────────────────
 
-    /// JSON-URL einer Notiz: `{base}/{sync_folder}/{enc(folder)/}{id}.json`
+    /// Wurzel der Notizen, `folders.json` und `deletions.json`: `{base}/{sync_folder}/`,
+    /// verschlüsselt `{base}/{sync_folder}-e2ee/`.
+    fn notes_root_url(&self) -> String {
+        let suffix = if self.encrypted() { "-e2ee" } else { "" };
+        format!("{}/{}{}/", self.base_url, self.sync_folder, suffix)
+    }
+
+    /// JSON-URL einer Notiz: `{notes_root}/{enc(folder)/}{id}.json`
     fn note_json_url(&self, folder: Option<&str>, id: &str) -> String {
-        match folder {
-            Some(f) => format!(
-                "{}/{}/{}/{}.json",
-                self.base_url,
-                self.sync_folder,
-                urlencoding::encode(f),
-                id
-            ),
-            None => format!("{}/{}/{}.json", self.base_url, self.sync_folder, id),
+        let root = self.notes_root_url();
+        match self.server_folder(folder) {
+            Some(f) => format!("{}{}/{}.json", root, urlencoding::encode(f), id),
+            None => format!("{}{}.json", root, id),
         }
     }
 
@@ -190,7 +231,8 @@ impl WebDavClient {
         }
     }
 
-    /// URL zum JSON-Unterverzeichnis eines Ordners: `{base}/{sync_folder}/{enc(folder)}/`
+    /// URL zum JSON-Unterverzeichnis eines Ordners: `{base}/{sync_folder}/{enc(folder)}/`. Nur im
+    /// Klartext-Layout. Nie auf die verschlüsselte Wurzel abbilden, hierauf läuft auch ein DELETE.
     fn folder_json_dir_url(&self, folder: &str) -> String {
         format!(
             "{}/{}/{}/",
@@ -210,21 +252,24 @@ impl WebDavClient {
         )
     }
 
-    /// URL zur zentralen `folders.json`: `{base}/{sync_folder}/folders.json`
+    /// URL zur zentralen `folders.json`: `{notes_root}/folders.json`
     fn folders_file_url(&self) -> String {
-        format!("{}/{}/folders.json", self.base_url, self.sync_folder)
+        format!("{}folders.json", self.notes_root_url())
     }
 
-    /// URL zum gemeinsamen Lösch-Ledger: `{base}/{sync_folder}/deletions.json`
+    /// URL zum gemeinsamen Lösch-Ledger: `{notes_root}/deletions.json`
     fn deletions_file_url(&self) -> String {
-        format!("{}/{}/deletions.json", self.base_url, self.sync_folder)
+        format!("{}deletions.json", self.notes_root_url())
     }
 
     /// URL zum Bild-Anhang-Verzeichnis: `{base}/{sync_folder}-assets/` — bewusst NICHT
     /// unter `{sync_folder}/`, da `extract_subdirs_from_propfind` jedes Unterverzeichnis
     /// des Notiz-Baums als Notiz-Ordner interpretiert (Alt-Client-Kompatibilität).
+    /// Verschlüsselt `{base}/{sync_folder}-e2ee-assets/`: gleiche Dateinamen, sonst gälte jedes
+    /// Klartextbild als schon hochgeladen.
     fn assets_dir_url(&self) -> String {
-        format!("{}/{}-assets/", self.base_url, self.sync_folder)
+        let suffix = if self.encrypted() { "-e2ee" } else { "" };
+        format!("{}/{}{}-assets/", self.base_url, self.sync_folder, suffix)
     }
 
     /// URL der E2EE-Markierungsdatei: `{base}/{sync_folder}-e2ee/e2ee.json`. Ein leerer
@@ -233,14 +278,9 @@ impl WebDavClient {
         format!("{}/{}-e2ee/e2ee.json", self.base_url, self.sync_folder)
     }
 
-    /// URL eines einzelnen Assets: `{base}/{sync_folder}-assets/{enc(name)}`
+    /// URL eines einzelnen Assets: `{assets_dir}/{enc(name)}`
     fn asset_url(&self, name: &str) -> String {
-        format!(
-            "{}/{}-assets/{}",
-            self.base_url,
-            self.sync_folder,
-            urlencoding::encode(name)
-        )
+        format!("{}{}", self.assets_dir_url(), urlencoding::encode(name))
     }
 
     // ── MKCOL-Helfer ────────────────────────────────────────────────────────────
@@ -249,6 +289,9 @@ impl WebDavClient {
     /// eines Ordners. Fehler (z.B. 405 Method Not Allowed wenn das Verzeichnis bereits existiert)
     /// werden ignoriert.
     pub async fn ensure_folder_dirs(&self, folder: &str, write_markdown: bool) {
+        if self.encrypted() {
+            return;
+        }
         let _ = self
             .client
             .request(MKCOL.clone(), self.folder_json_dir_url(folder))
@@ -268,6 +311,9 @@ impl WebDavClient {
     /// Löscht das JSON-Unterverzeichnis und das MD-Unterverzeichnis eines Ordners.
     /// Fehler werden ignoriert (404 = bereits gelöscht, 409 = nicht leer, etc.).
     pub async fn delete_folder_dirs(&self, folder: &str) {
+        if self.encrypted() {
+            return;
+        }
         let _ = self
             .client
             .delete(self.folder_json_dir_url(folder))
@@ -284,9 +330,9 @@ impl WebDavClient {
 
     // ── Verbindungstest & Verzeichnisse ─────────────────────────────────────────
 
-    /// Testet die Verbindung zum Server. `write_markdown` steuert, ob beim Anlegen fehlender
-    /// Verzeichnisse (404-Fall) auch `{sync_folder}-md/` erstellt wird.
-    pub async fn test_connection(&self, write_markdown: bool) -> Result<bool> {
+    /// Erreichbar und angemeldet? `false` = den Sync-Ordner gibt es (noch) nicht. Schreibt nichts,
+    /// Anlegen darf nur `e2ee::check_connection`.
+    pub async fn folder_exists(&self) -> Result<bool> {
         let url = format!("{}/{}/", self.base_url, self.sync_folder);
 
         let response = self
@@ -307,15 +353,7 @@ impl WebDavClient {
                 "403 Forbidden — server or a proxy/firewall in front of it rejected the request"
                     .to_string(),
             )),
-            StatusCode::NOT_FOUND => {
-                // Verschlüsselter Ordner: nichts anlegen, aber Erfolg melden. Scheiterte
-                // `connect`, käme der Client nie in den State und die Sperre höbe sich nie
-                // selbst auf. Ein Prüffehler bricht ohne MKCOL ab.
-                if !self.e2ee_active().await? {
-                    self.ensure_directories(write_markdown).await?;
-                }
-                Ok(true)
-            }
+            StatusCode::NOT_FOUND => Ok(false),
             status => Err(AppError::WebDav(format!(
                 "Connection test failed: {}",
                 status
@@ -323,11 +361,16 @@ impl WebDavClient {
         }
     }
 
-    /// Ein GET auf die E2EE-Markierungsdatei, ohne Cache. `Ok(true)` = ein anderes Gerät hat den
-    /// Ordner verschlüsselt, der Server darf nicht mehr angefasst werden. Prüffehler (401, 429,
-    /// 5xx, Timeout, …) kommen als `Err`: der Sync endet dann ohne Schreibzugriff, Direktpfade
-    /// lehnen ab (fail-closed).
+    /// Ist der Sync-Ordner verschlüsselt? Siehe [`Self::fetch_e2ee_marker`].
     pub async fn e2ee_active(&self) -> Result<bool> {
+        Ok(self.fetch_e2ee_marker().await?.is_some())
+    }
+
+    /// Ein GET auf die E2EE-Markierungsdatei, ohne Cache. `Some` = der Ordner ist verschlüsselt, ohne
+    /// passenden Schlüssel darf der Server nicht angefasst werden. Prüffehler (401, 429, 5xx,
+    /// Timeout, …) kommen als `Err`: der Sync endet dann ohne Schreibzugriff, Direktpfade lehnen ab
+    /// (fail-closed).
+    pub async fn fetch_e2ee_marker(&self) -> Result<Option<String>> {
         let mut response = self
             .client
             .get(self.e2ee_marker_url())
@@ -353,8 +396,8 @@ impl WebDavClient {
             None
         };
         match classify_e2ee_probe(status.as_u16(), body.as_deref()) {
-            E2eeProbe::Active => Ok(true),
-            E2eeProbe::Inactive => Ok(false),
+            E2eeProbe::Active => Ok(body),
+            E2eeProbe::Inactive => Ok(None),
             E2eeProbe::Error
                 if status == StatusCode::UNAUTHORIZED
                     || status == StatusCode::PROXY_AUTHENTICATION_REQUIRED =>
@@ -368,15 +411,18 @@ impl WebDavClient {
     /// Stellt sicher, dass `/{sync_folder}/` existiert; `/{sync_folder}-md/` nur wenn
     /// `write_markdown` (der Markdown-Spiegel ist ein opt-in Export, default aus).
     pub async fn ensure_directories(&self, write_markdown: bool) -> Result<()> {
-        let notes_url = format!("{}/{}/", self.base_url, self.sync_folder);
-        let _ = self
-            .client
-            .request(MKCOL.clone(), &notes_url)
-            .header("Authorization", &self.auth_header)
-            .send()
-            .await;
+        // `{sync_folder}-e2ee/` gibt es, solange der Marker darin liegt. Fehlt er, hat ein anderes
+        // Gerät gerade ausgeschaltet: neu angelegt nähme er Notizen auf, die niemand mehr liest.
+        if !self.encrypted() {
+            let _ = self
+                .client
+                .request(MKCOL.clone(), self.notes_root_url())
+                .header("Authorization", &self.auth_header)
+                .send()
+                .await;
+        }
 
-        if write_markdown {
+        if write_markdown && !self.encrypted() {
             let notes_md_url = format!("{}/{}-md/", self.base_url, self.sync_folder);
             let _ = self
                 .client
@@ -436,8 +482,7 @@ impl WebDavClient {
     pub async fn list_notes_with_folders(
         &self,
     ) -> Result<(Vec<(String, Option<String>)>, HashMap<String, String>, bool)> {
-        let root_url = format!("{}/{}/", self.base_url, self.sync_folder);
-        let text = self.propfind_text(&root_url, "1").await?;
+        let text = self.propfind_text(&self.notes_root_url(), "1").await?;
 
         let mut result: Vec<(String, Option<String>)> = Vec::new();
         let mut etags = parse_note_etags(&text);
@@ -494,9 +539,9 @@ impl WebDavClient {
     /// Server-ETags aller `{uuid}.json` in **einem** Ordner (`None` = Root).
     /// Für den Pre-Upload-Snapshot: ein PROPFIND je Ordner, in den etwas hochgeladen wird.
     pub async fn list_note_etags(&self, folder: Option<&str>) -> Result<HashMap<String, String>> {
-        let url = match folder {
+        let url = match self.server_folder(folder) {
             Some(f) => self.folder_json_dir_url(f),
-            None => format!("{}/{}/", self.base_url, self.sync_folder),
+            None => self.notes_root_url(),
         };
         match self.propfind_text(&url, "1").await {
             Ok(text) => Ok(parse_note_etags(&text)),
@@ -508,8 +553,12 @@ impl WebDavClient {
 
     /// Extrahiert direkte Unterordner-Namen aus einer PROPFIND-Antwort auf das Root-Verzeichnis.
     /// Je Response-Block zählt der erste `href`, Ordner erkennt `is_collection` (Android-Regel).
+    /// Das verschlüsselte Layout kennt keine Unterordner.
     fn extract_subdirs_from_propfind(&self, text: &str) -> Vec<String> {
         let mut subdirs: Vec<String> = Vec::new();
+        if self.encrypted() {
+            return subdirs;
+        }
 
         let collection_hrefs = RESPONSE_BLOCK_PATTERN.captures_iter(text).filter_map(|b| {
             let block = b.get(1)?.as_str();
@@ -547,8 +596,7 @@ impl WebDavClient {
     /// Gibt alle Ordner-Namen zurück, die als physische Verzeichnisse auf dem Server existieren.
     #[allow(dead_code)]
     pub async fn discover_folders(&self) -> Vec<String> {
-        let root_url = format!("{}/{}/", self.base_url, self.sync_folder);
-        match self.propfind_text(&root_url, "1").await {
+        match self.propfind_text(&self.notes_root_url(), "1").await {
             Ok(text) => self.extract_subdirs_from_propfind(&text),
             Err(_) => Vec::new(),
         }
@@ -588,17 +636,25 @@ impl WebDavClient {
                     .or_else(|| response.headers().get("oc-etag"))
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
-                let mut note: Note = response
-                    .json()
+                let body = response
+                    .bytes()
                     .await
+                    .map_err(|e| AppError::NetworkError(e.to_string()))?;
+                let body = self.open(&crypto::note_context(id), body.to_vec())?;
+                let mut note: Note = serde_json::from_slice(&body)
                     .map_err(|e| AppError::ParseError(e.to_string()))?;
 
                 // Fix noteType basierend auf checklistItems (für alte Notizen ohne noteType-Feld)
                 note.fix_note_type();
                 note.fill_content_updated_at();
 
-                // Pfad ist maßgebend — überschreibt was im JSON-Body steht
-                note.folder_name = folder.map(str::to_owned);
+                // Pfad ist maßgebend — überschreibt was im JSON-Body steht. Verschlüsselt sagt der
+                // Pfad nichts, dann gilt der Body, bereinigt wie ein Verzeichnisname (Android).
+                note.folder_name = if self.encrypted() {
+                    note.folder_name.as_deref().and_then(sanitize_folder_name)
+                } else {
+                    folder.map(str::to_owned)
+                };
 
                 Ok((note, etag))
             }
@@ -621,6 +677,8 @@ impl WebDavClient {
         if_match: Option<&str>,
     ) -> Result<Option<String>> {
         let folder = note.folder_name.as_deref();
+        // Der Spiegel wäre der Klartext neben dem verschlüsselten Ordner.
+        let write_markdown = write_markdown && !self.encrypted();
 
         // MKCOL Unterverzeichnisse, falls Notiz in einem Ordner liegt
         if let Some(f) = folder {
@@ -658,6 +716,7 @@ impl WebDavClient {
 
         let json_content =
             serde_json::to_string_pretty(note).map_err(|e| AppError::ParseError(e.to_string()))?;
+        let body = self.seal(&crypto::note_context(&note.id), json_content.into_bytes())?;
 
         // `If-Match` ist nur die zweite Reihe — der empfohlene Server (hacdias/webdav) wertet
         // Write-Preconditions gar nicht aus und antwortet mit 201. Der eigentliche Schutz ist
@@ -678,7 +737,7 @@ impl WebDavClient {
             }
 
             let response = req
-                .body(json_content.clone())
+                .body(body.clone())
                 .send()
                 .await
                 .map_err(|e| AppError::NetworkError(e.to_string()))?;
@@ -793,92 +852,20 @@ impl WebDavClient {
         Ok(())
     }
 
-    /// Löscht eine Notiz (JSON + Markdown) aus dem in `note.folder_name` angegebenen Ordner.
-    #[allow(dead_code)]
-    pub async fn delete_note(&self, note: &Note) -> Result<()> {
-        let folder = note.folder_name.as_deref();
-
-        let json_url = self.note_json_url(folder, &note.id);
-        let _ = self
-            .client
-            .delete(&json_url)
-            .header("Authorization", &self.auth_header)
-            .send()
-            .await;
-
-        let safe_title = sanitize_filename(&note.title, &note.id);
-        let md_url = self.note_md_url(folder, &safe_title);
-        let _ = self
-            .client
-            .delete(&md_url)
-            .header("Authorization", &self.auth_header)
-            .send()
-            .await;
-
-        Ok(())
-    }
-
-    /// Verschiebt eine Notiz von `from_folder` nach `to_folder` (Copy-then-Delete).
-    /// Toleriert 404 beim Löschen des alten Pfades.
-    #[allow(dead_code)]
-    pub async fn move_note_file(
-        &self,
-        id: &str,
-        from_folder: Option<&str>,
-        to_folder: Option<&str>,
-    ) -> Result<()> {
-        // Notiz am alten Pfad laden
-        let mut note = self.get_note(id, from_folder).await?;
-
-        // Ordner aktualisieren
-        note.folder_name = to_folder.map(str::to_owned);
-        // Timestamp aktualisieren, damit Android die neuere Server-Version zieht
-        // und nicht seine lokale Kopie (gleicher Timestamp) erneut hochlädt.
-        note.updated_at = chrono::Utc::now().timestamp_millis();
-
-        // Ziel-Verzeichnisse anlegen (falls Ordner)
-        if let Some(f) = to_folder {
-            self.ensure_folder_dirs(f, true).await;
-        }
-
-        // Am neuen Pfad speichern (JSON + MD). Ohne Precondition: das Ziel ist ein neuer Pfad,
-        // die ETag-Basis der Notiz gehört zum alten.
-        self.save_json(&note, None).await?;
-        self.save_markdown(&note).await?;
-
-        // Alten JSON-Pfad löschen (Fehler ignorieren)
-        let old_json = self.note_json_url(from_folder, id);
-        let _ = self
-            .client
-            .delete(&old_json)
-            .header("Authorization", &self.auth_header)
-            .send()
-            .await;
-
-        // Alten MD-Pfad löschen (Fehler ignorieren)
-        let safe_title = sanitize_filename(&note.title, id);
-        let old_md = self.note_md_url(from_folder, &safe_title);
-        let _ = self
-            .client
-            .delete(&old_md)
-            .header("Authorization", &self.auth_header)
-            .send()
-            .await;
-
-        Ok(())
-    }
-
     // ── Ordner-Metadaten ────────────────────────────────────────────────────────
 
     /// Lädt `folders.json` vom Server (404 → leere Liste).
     pub async fn read_folders_meta(&self) -> Result<Vec<FolderMeta>> {
-        let text = self.get_shared_file(&self.folders_file_url()).await?;
+        let text = self
+            .get_shared_file(&self.folders_file_url(), crypto::FOLDERS)
+            .await?;
         Ok(text.map(|t| parse_folders_json(&t)).unwrap_or_default())
     }
 
     /// Von allen Geräten geteilte Datei lesen, `None` bei 404. Jeder andere Fehler muss beim
     /// Aufrufer ankommen: wer ihn für „leer" hält, überschreibt die Einträge der anderen Geräte.
-    async fn get_shared_file(&self, url: &str) -> Result<Option<String>> {
+    /// Das gilt genauso für eine Datei, die sich nicht entschlüsseln lässt.
+    async fn get_shared_file(&self, url: &str, context: &str) -> Result<Option<String>> {
         let resp = self
             .client
             .get(url)
@@ -896,11 +883,20 @@ impl WebDavClient {
                 resp.status()
             )));
         }
-        let text = resp
-            .text()
+        if !self.encrypted() {
+            let text = resp.text().await;
+            return text
+                .map(Some)
+                .map_err(|e| AppError::NetworkError(e.to_string()));
+        }
+        let body = resp
+            .bytes()
             .await
             .map_err(|e| AppError::NetworkError(e.to_string()))?;
-        Ok(Some(text))
+        let plain = self.open(context, body.to_vec())?;
+        String::from_utf8(plain)
+            .map(Some)
+            .map_err(|e| AppError::ParseError(e.to_string()))
     }
 
     /// Read-Modify-Write für `folders.json`:
@@ -921,7 +917,7 @@ impl WebDavClient {
             .put(&url)
             .header("Authorization", &self.auth_header)
             .header("Content-Type", "application/json")
-            .body(json)
+            .body(self.seal(crypto::FOLDERS, json.into_bytes())?)
             .send()
             .await
             .map_err(|e| AppError::NetworkError(e.to_string()))?;
@@ -940,7 +936,9 @@ impl WebDavClient {
 
     /// Lädt `deletions.json` vom Server (404 oder Parse-Fehler → leeres Ledger).
     pub async fn read_deletions(&self) -> Result<DeletionLedger> {
-        let text = self.get_shared_file(&self.deletions_file_url()).await?;
+        let text = self
+            .get_shared_file(&self.deletions_file_url(), crypto::DELETIONS)
+            .await?;
         Ok(text
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default())
@@ -962,7 +960,7 @@ impl WebDavClient {
             .put(&url)
             .header("Authorization", &self.auth_header)
             .header("Content-Type", "application/json")
-            .body(json)
+            .body(self.seal(crypto::DELETIONS, json.into_bytes())?)
             .send()
             .await
             .map_err(|e| AppError::NetworkError(e.to_string()))?;
@@ -1067,11 +1065,14 @@ impl WebDavClient {
             .map_err(|e| AppError::NetworkError(e.to_string()))?;
 
         match response.status() {
-            StatusCode::OK => response
-                .bytes()
-                .await
-                .map(|b| b.to_vec())
-                .map_err(|e| AppError::NetworkError(e.to_string())),
+            StatusCode::OK => {
+                let body = response
+                    .bytes()
+                    .await
+                    .map_err(|e| AppError::NetworkError(e.to_string()))?;
+                // Vor dem Speichern: Ciphertext im lokalen Bilderordner bliebe dort für immer.
+                self.open(&crypto::asset_context(name), body.to_vec())
+            }
             StatusCode::NOT_FOUND => Err(AppError::WebDav(format!("Asset not found: {}", name))),
             status => Err(AppError::WebDav(format!(
                 "GET asset failed: {} for {}",
@@ -1089,7 +1090,7 @@ impl WebDavClient {
             .put(&url)
             .header("Authorization", &self.auth_header)
             .header("Content-Type", mime)
-            .body(bytes.to_vec())
+            .body(self.seal(&crypto::asset_context(name), bytes.to_vec())?)
             .send()
             .await
             .map_err(|e| AppError::NetworkError(e.to_string()))?;
@@ -1388,7 +1389,38 @@ mod tests {
             auth_header: "Basic dGVzdA==".to_string(),
             sync_folder: "notes".to_string(),
             preconditions_unsupported: Arc::new(AtomicBool::new(false)),
+            master_key: None,
         }
+    }
+
+    #[test]
+    fn test_encrypted_layout_is_flat_and_next_to_the_plain_folder() {
+        let c = make_client().with_key(vec![0; 32]);
+        assert_eq!(
+            c.note_json_url(Some("Work"), "abc-123"),
+            "http://server/notes-e2ee/abc-123.json"
+        );
+        assert_eq!(
+            c.folders_file_url(),
+            "http://server/notes-e2ee/folders.json"
+        );
+        assert_eq!(
+            c.deletions_file_url(),
+            "http://server/notes-e2ee/deletions.json"
+        );
+        assert_eq!(
+            c.asset_url("a.png"),
+            "http://server/notes-e2ee-assets/a.png"
+        );
+        // Marker und Klartext-Nachbarn hängen nie am Layout.
+        assert_eq!(c.e2ee_marker_url(), make_client().e2ee_marker_url());
+        assert_eq!(
+            c.folder_json_dir_url("Work"),
+            make_client().folder_json_dir_url("Work")
+        );
+        let listing = r#"<d:response><d:href>/notes-e2ee/</d:href><d:resourcetype><d:collection/></d:resourcetype></d:response>
+<d:response><d:href>/notes-e2ee/Work/</d:href><d:resourcetype><d:collection/></d:resourcetype></d:response>"#;
+        assert!(c.extract_subdirs_from_propfind(listing).is_empty());
     }
 
     #[test]
@@ -2217,34 +2249,5 @@ mod tests {
             unreachable.e2ee_active().await,
             Err(AppError::NetworkError(_))
         ));
-    }
-
-    async fn test_connection_missing_folder(marker: ResponseTemplate, mkcols: u64) {
-        let server = MockServer::start().await;
-        Mock::given(method("PROPFIND"))
-            .and(path("/notes/"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-        mock_marker(&server, marker).await;
-        Mock::given(method("MKCOL"))
-            .respond_with(ResponseTemplate::new(201))
-            .expect(mkcols)
-            .mount(&server)
-            .await;
-        let client = WebDavClient::new(&server.uri(), "u", "p", "notes").unwrap();
-        assert!(client.test_connection(false).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_connection_encrypted_folder_creates_nothing() {
-        let body = r#"{"format":"simple-notes-e2ee","version":1}"#;
-        test_connection_missing_folder(ResponseTemplate::new(200).set_body_string(body), 0).await;
-    }
-
-    #[tokio::test]
-    async fn test_connection_missing_folder_still_created_without_marker() {
-        // {sf}/ und {sf}-assets/ (Markdown-Spiegel aus)
-        test_connection_missing_folder(ResponseTemplate::new(404), 2).await;
     }
 }
