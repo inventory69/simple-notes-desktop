@@ -64,40 +64,40 @@ fn save_tombstones(app: &AppHandle<impl Runtime>, names: &[String]) {
 // ── Öffentliche API ──────────────────────────────────────────────────────────
 
 /// Hängt Notiz-IDs (mit Ordner-Zuordnung) in die Offline-Lösch-Queue ein.
-/// Dedupliziert nach ID — idempotent bei wiederholtem Aufruf.
 pub fn enqueue_deletions(app: &AppHandle<impl Runtime>, items: &[(String, Option<String>)]) {
-    if items.is_empty() {
-        return;
-    }
-    let mut existing = load_deletions(app);
-    for (id, folder) in items {
-        if !existing.iter().any(|d| d.id == *id) {
-            existing.push(PendingDeletion {
-                id: id.clone(),
-                folder: folder.clone(),
-                is_move: false,
-            });
-        }
-    }
-    save_deletions(app, &existing);
+    enqueue(app, items, false);
 }
 
 /// Hängt Move-Cleanup-Einträge in die Queue ein (löscht alte Server-Datei, kein Ledger-Eintrag).
 pub fn enqueue_move_deletions(app: &AppHandle<impl Runtime>, items: &[(String, Option<String>)]) {
+    enqueue(app, items, true);
+}
+
+/// Ein Eintrag je Server-Pfad (Android `PendingServerDeletions.add`): verschoben und dann endgültig
+/// gelöscht liegt die Notiz noch an beiden. Die Art gilt für die ganze Notiz, eine echte Löschung
+/// gewinnt, sonst käme die Kopie am anderen Pfad mit dem nächsten Sync zurück.
+fn enqueue(app: &AppHandle<impl Runtime>, items: &[(String, Option<String>)], is_move: bool) {
     if items.is_empty() {
         return;
     }
-    let mut existing = load_deletions(app);
+    let mut queue = load_deletions(app);
     for (id, folder) in items {
-        if !existing.iter().any(|d| d.id == *id) {
-            existing.push(PendingDeletion {
+        let is_move = is_move && !queue.iter().any(|d| d.id == *id && !d.is_move);
+        if !is_move {
+            queue
+                .iter_mut()
+                .filter(|d| d.id == *id)
+                .for_each(|d| d.is_move = false);
+        }
+        if !queue.iter().any(|d| d.id == *id && d.folder == *folder) {
+            queue.push(PendingDeletion {
                 id: id.clone(),
                 folder: folder.clone(),
-                is_move: true,
+                is_move,
             });
         }
     }
-    save_deletions(app, &existing);
+    save_deletions(app, &queue);
 }
 
 /// Alle ausstehenden Löschoperationen.
@@ -105,17 +105,14 @@ pub fn all_deletions(app: &AppHandle<impl Runtime>) -> Vec<PendingDeletion> {
     load_deletions(app)
 }
 
-/// Entfernt erfolgreich ausgeführte Löschungen aus der Queue.
-pub fn remove_deletions(app: &AppHandle<impl Runtime>, ids: &[String]) {
-    if ids.is_empty() {
+/// Entfernt erledigte Einträge. Inzwischen geänderte bleiben für den nächsten Lauf.
+fn remove_deletions(app: &AppHandle<impl Runtime>, done: &[PendingDeletion]) {
+    if done.is_empty() {
         return;
     }
-    let existing = load_deletions(app);
-    let updated: Vec<_> = existing
-        .into_iter()
-        .filter(|d| !ids.contains(&d.id))
-        .collect();
-    save_deletions(app, &updated);
+    let mut queue = load_deletions(app);
+    queue.retain(|d| !done.contains(d));
+    save_deletions(app, &queue);
 }
 
 /// Hängt einen Ordner-Tombstone in die Offline-Queue ein.
@@ -237,22 +234,29 @@ pub async fn drain_sync_queue(
     let deletions = all_deletions(app);
     if !deletions.is_empty() {
         let now = chrono::Utc::now().timestamp_millis();
-        let mut ledger_ids: Vec<String> = Vec::new(); // echte Löschungen → ins Ledger
-        let mut move_ids: Vec<String> = Vec::new(); // Move-Cleanup → kein Ledger
+        let mut purged: Vec<PendingDeletion> = Vec::new(); // echte Löschungen → ins Ledger
+        let mut done: Vec<PendingDeletion> = Vec::new(); // nur ein Pfad aufgeräumt → kein Ledger
 
-        for d in &deletions {
+        for d in deletions {
+            let local = local_store::get_note(app, &d.id);
+            // Local-only-Ordner laden nie hoch — dort darf die alte Kopie sofort weg.
+            let local_only = local
+                .as_ref()
+                .is_some_and(|n| local_store::is_local_only(app, n.folder_name.as_deref()));
             if d.is_move {
-                if let Some(local) = local_store::get_note(app, &d.id) {
-                    // Local-only-Ordner laden nie hoch — dort darf die alte Kopie sofort weg.
-                    let awaiting_upload = local.sync_status != SyncStatus::Synced
-                        && !local_store::is_local_only(app, local.folder_name.as_deref());
+                // Lokal vorhanden, aber unlesbar: nicht gelöscht, also auch auf dem Server lassen.
+                if local.is_none() && local_store::has_note(app, &d.id) {
+                    continue;
+                }
+                if let Some(local) = &local {
+                    let awaiting_upload = local.sync_status != SyncStatus::Synced && !local_only;
                     match move_cleanup(
                         d.folder.as_deref(),
                         local.folder_name.as_deref(),
                         awaiting_upload,
                     ) {
                         MoveCleanup::Drop => {
-                            move_ids.push(d.id.clone());
+                            done.push(d);
                             continue;
                         }
                         MoveCleanup::Wait => continue,
@@ -264,13 +268,10 @@ pub async fn drain_sync_queue(
                 .delete_note_by_id_folder(&d.id, d.folder.as_deref())
                 .await
             {
-                Ok(()) => {
-                    if d.is_move {
-                        move_ids.push(d.id.clone());
-                    } else {
-                        ledger_ids.push(d.id.clone());
-                    }
-                }
+                // Lebt die Notiz hier in einem nur-lokalen Ordner weiter, ist sie nicht gelöscht: im
+                // Ledger tilgten andere Geräte sie endgültig, so kommt sie dort in den Papierkorb.
+                Ok(()) if d.is_move || local_only => done.push(d),
+                Ok(()) => purged.push(d),
                 Err(e) => eprintln!(
                     "[drain_sync_queue] delete {} fehlgeschlagen, bleibt in Queue: {}",
                     d.id, e
@@ -278,21 +279,20 @@ pub async fn drain_sync_queue(
             }
         }
 
-        if !ledger_ids.is_empty() {
+        if !purged.is_empty() {
+            let ids: Vec<String> = purged.iter().map(|d| d.id.clone()).collect();
             if let Err(e) = client
-                .append_deletions(&ledger_ids, device_id, now, retention_ms)
+                .append_deletions(&ids, device_id, now, retention_ms)
                 .await
             {
                 // Ohne Ledger-Eintrag wüssten andere Geräte nicht, dass gelöscht werden sollte.
                 // In der Queue lassen, das DELETE darf beim nächsten Lauf ins Leere gehen.
                 eprintln!("[drain_sync_queue] Ledger nicht geschrieben: {}", e);
-                ledger_ids.clear();
+                purged.clear();
             }
         }
-        let all_done: Vec<String> = ledger_ids.into_iter().chain(move_ids).collect();
-        if !all_done.is_empty() {
-            remove_deletions(app, &all_done);
-        }
+        done.append(&mut purged);
+        remove_deletions(app, &done);
     }
 
     // Ausstehende Ordner-Tombstones

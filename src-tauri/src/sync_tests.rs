@@ -55,7 +55,13 @@ impl Dav {
         let children = self.dirs.iter().chain(self.files.keys());
         for p in children.filter(|p| *p == path || parent_of(p) == path) {
             let props = match self.files.get(p) {
-                Some((_, etag)) => format!("<d:resourcetype/><d:getetag>{etag}</d:getetag>"),
+                // Alt genug für die Bild-Aufräumung (72 h).
+                Some((_, etag)) => format!(
+                    "<d:resourcetype/><d:getetag>{etag}</d:getetag>\
+                     <d:getlastmodified>Mon, 01 Jan 2024 00:00:00 GMT</d:getlastmodified>",
+                    // Wie Nextcloud: hier als Entität, in der PUT-Antwort roh.
+                    etag = etag.replace('"', "&quot;")
+                ),
                 None => "<d:resourcetype><d:collection/></d:resourcetype>".to_string(),
             };
             xml += &format!(
@@ -820,6 +826,24 @@ async fn a_local_only_folder_never_reaches_the_server() {
     assert!(!server.dav().requests.iter().any(|r| r.contains("Private")));
 }
 
+#[tokio::test]
+async fn editing_a_note_again_right_after_its_upload_is_no_conflict() {
+    let (server, a, b, id) = shared_note(None).await;
+    for (device, other) in [(&a, &b), (&b, &a)] {
+        server.take_writes();
+        for text in ["one", "two"] {
+            device.edit(&id, text).await;
+            assert_eq!(device.sync().await.conflicts_detected, 0);
+            // Ein PUT: das `If-Match` passte beim ersten Versuch.
+            let path = format!("PUT /notes/{id}.json");
+            let puts = server.take_writes().iter().filter(|w| **w == path).count();
+            assert_eq!(puts, 1);
+        }
+        other.sync().await;
+    }
+    assert_eq!(a.get(&id).content, "two");
+}
+
 // ── Liste und Editor ─────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -839,6 +863,46 @@ async fn saving_the_open_note_does_not_undo_a_move_or_a_deletion() {
 }
 
 // ── Endgültig löschen und Umbenennen ─────────────────────────────────────────
+
+#[tokio::test]
+async fn a_note_moved_and_then_purged_is_gone_everywhere() {
+    let (server, a, b, id) = shared_note(None).await;
+    a.write("Other", None).await;
+    a.create_folder("Work", false).await;
+    a.sync().await;
+    b.sync().await;
+
+    a.move_to(&id, Some("Work")).await;
+    tick();
+    crate::delete_note(id.clone(), a.handle()).await.unwrap();
+    // Hochgeladen liegt sie am neuen Pfad.
+    a.sync().await;
+    crate::delete_note_permanent(id.clone(), a.handle())
+        .await
+        .unwrap();
+    for device in [&a, &b, &a, &b] {
+        device.sync().await;
+    }
+    assert!(a.find(&id).is_none() && b.find(&id).is_none());
+    assert_eq!(server.notes().len(), 1);
+}
+
+#[tokio::test]
+async fn a_note_purged_elsewhere_leaves_the_trash_here_too() {
+    let (_server, a, b, id) = shared_note(None).await;
+    a.write("Other", None).await;
+    tick();
+    crate::delete_note(id.clone(), a.handle()).await.unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert!(b.get(&id).trashed_at.is_some());
+    crate::delete_note_permanent(id.clone(), a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert!(b.find(&id).is_none());
+}
 
 #[tokio::test]
 async fn a_folder_cannot_be_renamed_onto_an_existing_name() {
@@ -866,4 +930,17 @@ async fn renaming_a_local_only_folder_leaves_kept_server_copies() {
         .unwrap();
     a.sync().await;
     assert_eq!(server.notes().len(), 1);
+}
+
+#[tokio::test]
+async fn a_folder_made_local_only_trashes_its_notes_elsewhere() {
+    let (_server, a, b, id) = shared_note(Some("Work")).await;
+    a.write("Other", None).await;
+    crate::set_folder_local_only("Work".into(), true, true, a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert!(a.get(&id).trashed_at.is_none());
+    assert!(b.get(&id).trashed_at.is_some());
 }

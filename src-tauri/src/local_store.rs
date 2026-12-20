@@ -301,7 +301,6 @@ fn decode_note(v: &serde_json::Value) -> Option<Note> {
 }
 
 /// Prüft ob eine Notiz im lokalen Store existiert (nach ID, unabhängig vom Ordner-Status).
-#[allow(dead_code)]
 pub fn has_note(app: &AppHandle<impl Runtime>, id: &str) -> bool {
     load_notes_map(app).contains_key(id)
 }

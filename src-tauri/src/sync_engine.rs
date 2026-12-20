@@ -696,6 +696,18 @@ pub async fn run_sync(
 
     // 5. Löscherkennung: SYNCED-Notizen, die nicht (mehr) am Server sind
     if !abort_deletion {
+        // Hier im Papierkorb, anderswo endgültig gelöscht. Nur mit Eintrag im Ledger: fehlt bloß die
+        // Datei, bleibt die Notiz im Papierkorb, sie ist dann die letzte Kopie.
+        for n in local_store::list_notes(app) {
+            if n.trashed_at.is_some()
+                && n.sync_status == SyncStatus::Synced
+                && !server_ids.contains(&n.id)
+                && deletion_map.get(&n.id).is_some_and(|&d| d >= n.updated_at)
+            {
+                local_store::remove_note(app, &n.id);
+                summary.notes_deleted_on_server += 1;
+            }
+        }
         let missing: Vec<&Note> = local_synced
             .iter()
             .filter(|n| !server_ids.contains(&n.id))
@@ -712,11 +724,7 @@ pub async fn run_sync(
             );
         } else {
             for n in missing {
-                let intentional = n.trashed_at.is_some()
-                    || deletion_map
-                        .get(&n.id)
-                        .map(|&d| d >= n.updated_at)
-                        .unwrap_or(false);
+                let intentional = deletion_map.get(&n.id).is_some_and(|&d| d >= n.updated_at);
                 if intentional {
                     local_store::remove_note(app, &n.id);
                 } else {
@@ -899,9 +907,13 @@ pub async fn run_sync(
     // Guard (Android-Parität allowRemoteSweep): kein Remote-Sweep bei leerem Notizbestand oder
     // wenn die Download-Phase Fehler hatte — sonst löscht ein kaputter Zyklus fremde Assets.
     let allow_remote_sweep = !final_notes.is_empty() && !asset_download_had_errors;
+    // Was nur die Server-Fassung zeigt, ist auch in Gebrauch: Notizen in einem hier nur-lokalen
+    // Ordner und die andere Seite eines offenen Konflikts.
+    let mut in_use = crate::assets::extract_all_referenced(&server_notes);
+    in_use.extend(referenced_final);
     let local_mtimes_final = crate::assets::list_local(app).unwrap_or_default();
     let (local_to_delete, remote_to_delete) = crate::assets::compute_gc_targets(
-        &referenced_final,
+        &in_use,
         &local_mtimes_final,
         &server_assets,
         now,

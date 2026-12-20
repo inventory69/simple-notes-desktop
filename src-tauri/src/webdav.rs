@@ -125,6 +125,9 @@ impl WebDavClient {
             // (sonst hängt "Test connection" bis zum 30s-Request-Timeout).
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(30))
+            // Apache schließt ruhende Verbindungen nach 5 s, so lange wartet auch der Scheduler bis
+            // zum nächsten Sync. Dessen erster Request träfe sonst eine gerade geschlossene.
+            .pool_idle_timeout(std::time::Duration::from_secs(2))
             .build()
             .map_err(|e| AppError::NetworkError(e.to_string()))?;
 
@@ -1223,10 +1226,13 @@ pub fn etags_match(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
+/// Nextcloud kodiert die Quotes im PROPFIND als `&quot;`, in der PUT-Antwort nicht.
 fn normalize_etag(etag: &str) -> &str {
     etag.trim()
         .trim_start_matches("W/")
         .trim_start_matches("w/")
+        .trim_start_matches("&quot;")
+        .trim_end_matches("&quot;")
         .trim_matches('"')
 }
 
@@ -1470,6 +1476,7 @@ mod tests {
         assert!(etags_match(Some("\"abc123\""), Some("abc123")));
         assert!(etags_match(Some(" \"abc\" "), Some("abc")));
         assert!(etags_match(Some("w/\"abc\""), Some("W/abc")));
+        assert!(etags_match(Some("&quot;abc&quot;"), Some("\"abc\"")));
     }
 
     #[test]
@@ -1489,6 +1496,7 @@ mod tests {
     fn test_to_if_match_value_always_strong_and_quoted() {
         assert_eq!(to_if_match_value("W/\"abc\""), "\"abc\"");
         assert_eq!(to_if_match_value("abc"), "\"abc\"");
+        assert_eq!(to_if_match_value("W/&quot;abc&quot;"), "\"abc\"");
         assert_eq!(to_if_match_value(" \"abc\" "), "\"abc\"");
     }
 
