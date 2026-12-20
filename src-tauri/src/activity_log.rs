@@ -43,9 +43,11 @@ pub enum Op {
     SyncOk,
     SyncFail,
     DeletionSkipped,
-    /// E2EE-Sperre beginnt (why `e2ee_active`), nur beim Übergang und statt `SyncFail`.
+    /// E2EE-Sperre beginnt (why siehe `AppError::e2ee_why`), nur beim Übergang und statt `SyncFail`.
     SyncBlocked,
     SyncUnblocked,
+    /// Eine Notiz auf dem Server lässt sich nicht entschlüsseln, einmal je neu betroffener ID.
+    DecryptFail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

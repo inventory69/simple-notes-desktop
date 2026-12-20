@@ -1,6 +1,7 @@
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { dialogService } from '../services/DialogService.js';
 import * as tauri from '../services/tauri.js';
+import { describeEncryption, encryptionWarning } from '../utils/encryption.js';
 import { MODE_BY_ID, THEME_IDS, THEMES } from '../utils/themes.js';
 
 /**
@@ -21,8 +22,9 @@ const ACTIVITY_OP_LABELS = {
   SYNC_OK: 'Sync completed',
   SYNC_FAIL: 'Sync failed',
   DELETION_SKIPPED: 'Deletion detection skipped',
-  SYNC_BLOCKED: 'Sync paused, folder encrypted',
+  SYNC_BLOCKED: 'Sync paused',
   SYNC_UNBLOCKED: 'Sync resumed',
+  DECRYPT_FAIL: "Couldn't decrypt",
 };
 
 export class SettingsDialog {
@@ -42,6 +44,9 @@ export class SettingsDialog {
     this.advancedDetails = document.getElementById('sync-folder-advanced');
     this.connectionStatus = document.getElementById('connection-status');
     this.testConnBtn = document.getElementById('test-connection-btn');
+    this.encryptionGroup = document.getElementById('encryption-group');
+    this.encryptionStatus = document.getElementById('encryption-status');
+    this.encryptionBtn = document.getElementById('encryption-btn');
     this.homeView = document.getElementById('settings-home');
     this.backBtn = document.getElementById('settings-back-btn');
     this.updatesCard = document.getElementById('updates-card');
@@ -67,6 +72,7 @@ export class SettingsDialog {
     this.onSaveCallback = null;
     this.onReconnectCallback = null;
     this.onViewChangelogCallback = null;
+    this.onEncryptionActionCallback = null;
     this.originalTheme = null;
     this._originalFontSize = null;
     this._currentFontSize = 'system';
@@ -305,16 +311,22 @@ export class SettingsDialog {
             /* informational only — ignore failures */
           }
         }
-        let encrypted = false;
+        let state = null;
         try {
-          encrypted = await tauri.e2eeActive(url, username, password, syncFolder);
+          state = await tauri.e2eeCheck(url, username, password, syncFolder);
         } catch (_e) {
           /* informational only, the sync checks again itself */
         }
-        const message = encrypted
-          ? 'Connected. This sync folder is end-to-end encrypted, sync is paused.'
-          : `Server reachable.${mirrorMsg}`;
-        await dialogService.info({ title: 'Connection OK', message });
+        let message = mirrorMsg;
+        if (state?.blocked === 'e2ee_active') {
+          message =
+            ' This sync folder is end-to-end encrypted. This computer needs the passphrase or the recovery code once.';
+        } else if (state?.blocked) {
+          message = ` ${encryptionWarning(state).text}`;
+        } else if (state?.encrypted) {
+          message = ' This sync folder is end-to-end encrypted and this computer is set up for it.';
+        }
+        await dialogService.info({ title: 'Connection OK', message: `Server reachable.${message}` });
       } else {
         this.connectionStatus.textContent = prevStatus;
         await dialogService.error({ title: 'Connection Failed', message: 'Could not connect to the server.' });
@@ -325,6 +337,25 @@ export class SettingsDialog {
     } finally {
       this.testConnBtn.disabled = false;
     }
+  }
+
+  /** Saved target, not what is being typed into the fields. */
+  async _refreshEncryption() {
+    let view = null;
+    try {
+      if (!this._previousOffline) view = describeEncryption(await tauri.e2eeStatus());
+    } catch (_e) {
+      /* informational only */
+    }
+    this.encryptionGroup.hidden = !view;
+    if (!view) return;
+    this.encryptionStatus.textContent = view.text;
+    this.encryptionBtn.hidden = !view.action;
+    this.encryptionBtn.textContent = view.label ?? '';
+    this.encryptionBtn.onclick = async () => {
+      await this.onEncryptionActionCallback?.(view.action);
+      await this._refreshEncryption();
+    };
   }
 
   async show() {
@@ -386,6 +417,7 @@ export class SettingsDialog {
 
       this._updateConnectionSubtitle(this._previousSyncFolder);
       this._applyOfflineState();
+      this._refreshEncryption();
 
       // Update-Status korrekt anzeigen (verhindert stale Zustand aus vorheriger Session)
       this._restoreUpdateState();
@@ -592,12 +624,12 @@ export class SettingsDialog {
       if (!ok) return false;
     }
 
-    const run = async () => {
+    const run = async (secret = null) => {
       // Stored first: a switch interrupted by a crash then continues with the new target.
       await this._persist(settings, creds);
       try {
         if (replace) {
-          await tauri.replaceWithNewTarget(...target);
+          await tauri.replaceWithNewTarget(...target, secret);
         } else {
           await tauri.migrateToNewTarget();
           if (!(await tauri.connect(...target))) throw new Error('Could not connect to the new target.');
@@ -612,6 +644,16 @@ export class SettingsDialog {
     try {
       // Throws if the server can't be reached. Without this, "take along" had already reset every note.
       await tauri.testConnection(...target);
+      if (replace && (await tauri.e2eeCheck(...target)).blocked === 'e2ee_active') {
+        return await dialogService.confirmAsync({
+          title: 'Unlock sync folder',
+          message:
+            'The new sync folder is end-to-end encrypted. Enter its passphrase or recovery code. The notes on this computer are then replaced.',
+          confirmText: 'Unlock & Switch',
+          secret: 'Passphrase or recovery code',
+          submit: run,
+        });
+      }
       await run();
       return true;
     } catch (e) {
@@ -759,5 +801,9 @@ export class SettingsDialog {
 
   onViewChangelog(callback) {
     this.onViewChangelogCallback = callback;
+  }
+
+  onEncryptionAction(callback) {
+    this.onEncryptionActionCallback = callback;
   }
 }

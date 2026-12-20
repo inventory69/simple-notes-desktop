@@ -212,7 +212,7 @@ async fn only_known_notes(
     app: &AppHandle<impl Runtime>,
     folder: &str,
 ) -> bool {
-    let known = crate::sync_engine::load_etags(app);
+    let known = crate::sync_engine::load_bases(app).etags;
     match client.list_note_etags(Some(folder)).await {
         Ok(listed) => listed.iter().all(|(id, etag)| {
             crate::webdav::etags_match(known.get(id).map(String::as_str), Some(etag))

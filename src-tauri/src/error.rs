@@ -41,15 +41,31 @@ pub enum AppError {
     #[error("Precondition failed: server copy has changed")]
     PreconditionFailed,
 
-    /// Sync-Ordner ist auf einem anderen Gerät Ende-zu-Ende verschlüsselt (E2EE-Slice 1). Kein
-    /// Update-Versprechen im Text: der Desktop liest verschlüsselte Ordner erst mit Slice 6.
-    #[error("Sync paused: this sync folder was end-to-end encrypted on another device. Simple Notes Desktop can't read encrypted folders yet, so nothing on the server is changed. Your notes stay on this computer. Turn encryption off on the other device to sync again.")]
+    /// Sync-Ordner ist verschlüsselt, hier fehlt der passende Schlüssel. Kein Fehler, sondern der
+    /// Normalfall auf einem weiteren Gerät: Passphrase eingeben ([`crate::e2ee::join`]).
+    #[error("Sync paused: this sync folder is end-to-end encrypted. Enter the passphrase or the recovery code to sync on this computer. Until then, nothing on the server is changed and your notes stay on this computer.")]
     E2eeBlocked,
 
     /// Dieses Gerät verschlüsselt den Ordner, aber `e2ee.json` ist weg: anderswo ausgeschaltet, oder
     /// jemand hat die Datei gelöscht. Nie von selbst auf Klartext zurückfallen.
-    #[error("Sync paused: encryption was turned off for this sync folder on another device, or its e2ee.json was deleted. Nothing on the server is changed. Your notes stay on this computer.")]
+    #[error("Sync paused: this computer encrypts this sync folder, but its encryption file e2ee.json is missing on the server. Nothing on the server is changed and your notes stay on this computer.")]
     E2eeMarkerGone,
+
+    #[error("Sync paused: this sync folder uses a newer encryption format. Update Simple Notes Desktop to sync. Until then, nothing on the server is changed and your notes stay on this computer.")]
+    E2eeNewerVersion,
+
+    #[error("Wrong passphrase or recovery code.")]
+    E2eeWrongSecret,
+
+    /// Die Löschliste schreibt das erste Gerät als letzte Datei. Ohne sie fehlen noch Notizen.
+    #[error("The other device hasn't finished encrypting yet. Try again later.")]
+    E2eeNotReady,
+
+    #[error("These notes on the server can't be decrypted: {0}. Nothing was changed.")]
+    E2eeUnreadable(String),
+
+    #[error("The encryption file is back on the server, so this sync folder is still encrypted. Nothing was changed.")]
+    E2eeStillOn,
 
     #[error("A folder named \"{0}\" already exists. Upper and lower case count as the same name.")]
     FolderExists(String),
@@ -70,6 +86,18 @@ pub enum AppError {
     /// Bild-Decode-/Encode-Fehler (Foto einfügen)
     #[error("Image error: {0}")]
     Image(String),
+}
+
+impl AppError {
+    /// Grund einer E2EE-Sperre, wie Android ihn speichert und protokolliert. `None` = andere Fehler.
+    pub fn e2ee_why(&self) -> Option<&'static str> {
+        match self {
+            Self::E2eeBlocked => Some("e2ee_active"),
+            Self::E2eeMarkerGone => Some("e2ee_marker_gone"),
+            Self::E2eeNewerVersion => Some("e2ee_newer_version"),
+            _ => None,
+        }
+    }
 }
 
 /// Serialisierung für Tauri (Fehler als String)

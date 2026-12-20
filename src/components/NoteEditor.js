@@ -1535,18 +1535,12 @@ export class NoteEditor {
    */
   /** Echter Server-Konflikt (Backend hat SyncStatus=CONFLICT gesetzt). */
   async handleServerConflict() {
-    // Ein weiterer Sync während des offenen Dialogs darf keinen zweiten darüberlegen.
-    if (!this.currentNote || this._conflictDialogOpen || this._conflictDismissed) return;
+    // Nicht über einen offenen Dialog legen (dieser hier, Passphrase): der nächste Sync fragt wieder.
+    if (!this.currentNote || dialogService.isOpen || this._conflictDismissed) return;
     const id = this.currentNote.id;
-    this._conflictDialogOpen = true;
     // „Keep mine" hat den Fokus: wer beim Erscheinen weitertippt und Enter drückt, behält
     // seinen Text. Vorher war „Load Server Version" der Standard und verwarf ihn (#12).
-    let resolution;
-    try {
-      resolution = await dialogService.confirmConflictResolve({ isDeleted: false });
-    } finally {
-      this._conflictDialogOpen = false;
-    }
+    const resolution = await dialogService.confirmConflictResolve({ isDeleted: false });
     if (this.currentNote?.id !== id) return;
     // Abgebrochen: Konflikt bleibt stehen (Autosave hält ihn, lädt nichts hoch), lösbar über das
     // Badge in der Notizliste. Nicht bei jedem Sync erneut fragen, erst nach neuem Laden.

@@ -13,6 +13,7 @@ vi.mock('../services/DialogService.js', () => ({
     alert: vi.fn().mockResolvedValue(undefined),
     success: vi.fn().mockResolvedValue(undefined),
     confirm: vi.fn().mockResolvedValue(true),
+    confirmAsync: vi.fn().mockResolvedValue(false),
     confirmRemoteTargetChange: vi.fn().mockResolvedValue(null),
   },
 }));
@@ -62,6 +63,10 @@ function setupDOM() {
           </details>
           <button id="test-connection-btn" class="btn-secondary" type="button">Test connection</button>
           <span id="connection-status"></span>
+          <div id="encryption-group" hidden>
+            <small id="encryption-status"></small>
+            <button id="encryption-btn" type="button" hidden></button>
+          </div>
         </div>
         <div class="settings-section hidden" data-section="markdown">
           <input type="checkbox" id="markdown-export-checkbox" />
@@ -135,6 +140,7 @@ describe('SettingsDialog', () => {
     tauri.countUnsynced.mockResolvedValue({ at_risk: 0, local_only: 0 });
     tauri.migrateToNewTarget.mockResolvedValue();
     tauri.replaceWithNewTarget.mockResolvedValue();
+    tauri.e2eeCheck.mockResolvedValue({ blocked: null, encrypted: false, undecryptable: 0 });
     tauri.mdMirrorExists.mockResolvedValue(false);
     tauri.listActivityLog.mockResolvedValue([]);
     tauri.clearActivityLog.mockResolvedValue();
@@ -277,17 +283,51 @@ describe('SettingsDialog', () => {
       expect(tauri.disconnect).not.toHaveBeenCalled();
     });
 
-    it('should say sync is paused when the folder is end-to-end encrypted', async () => {
-      tauri.e2eeActive.mockResolvedValueOnce(true);
+    it('should say what an encrypted folder means for this computer', async () => {
       const dialog = new SettingsDialog();
       dialog.serverUrlInput.value = 'http://test.local';
       dialog.serverUsernameInput.value = 'admin';
       dialog.serverPasswordInput.value = 'pw';
-      await dialog._testConnection();
-      expect(tauri.e2eeActive).toHaveBeenCalledWith('http://test.local', 'admin', 'pw', 'notes');
-      expect(dialogService.info).toHaveBeenCalledWith(
-        expect.objectContaining({ message: expect.stringContaining('end-to-end encrypted') }),
-      );
+      const cases = [
+        [{ blocked: 'e2ee_active', encrypted: false }, 'needs the passphrase'],
+        [{ blocked: 'e2ee_newer_version', encrypted: false }, 'Update the app'],
+        [{ blocked: null, encrypted: true }, 'set up for it'],
+      ];
+      for (const [state, text] of cases) {
+        tauri.e2eeCheck.mockResolvedValueOnce(state);
+        await dialog._testConnection();
+        expect(dialogService.info).toHaveBeenLastCalledWith(
+          expect.objectContaining({ message: expect.stringContaining(text) }),
+        );
+      }
+      expect(tauri.e2eeCheck).toHaveBeenCalledWith('http://test.local', 'admin', 'pw', 'notes');
+    });
+
+    it('should offer to unlock an encrypted folder and show the new state afterwards', async () => {
+      tauri.getSettings.mockResolvedValue({ offline_mode: false });
+      tauri.e2eeStatus
+        .mockResolvedValueOnce({ blocked: 'e2ee_active', encrypted: false, undecryptable: 0 })
+        .mockResolvedValueOnce({ blocked: null, encrypted: true, undecryptable: 0 });
+      const dialog = new SettingsDialog();
+      const onAction = vi.fn().mockResolvedValue(undefined);
+      dialog.onEncryptionAction(onAction);
+      await dialog.show();
+      await vi.waitFor(() => expect(dialog.encryptionGroup.hidden).toBe(false));
+      expect(dialog.encryptionBtn.textContent).toBe('Unlock');
+
+      dialog.encryptionBtn.click();
+      await vi.waitFor(() => expect(dialog.encryptionStatus.textContent).toMatch(/^On\./));
+      expect(onAction).toHaveBeenCalledWith('unlock');
+      expect(dialog.encryptionBtn.hidden).toBe(true);
+    });
+
+    it('should hide the encryption state in offline mode', async () => {
+      tauri.getSettings.mockResolvedValue({ offline_mode: true });
+      tauri.e2eeStatus.mockClear();
+      const dialog = new SettingsDialog();
+      await dialog.show();
+      expect(dialog.encryptionGroup.hidden).toBe(true);
+      expect(tauri.e2eeStatus).not.toHaveBeenCalled();
     });
 
     it('should show error dialog when test returns false', async () => {
@@ -555,7 +595,7 @@ describe('SettingsDialog', () => {
       await dialog.handleSave();
 
       expect(dialogService.confirm).not.toHaveBeenCalled();
-      expect(tauri.replaceWithNewTarget).toHaveBeenCalledWith('http://b.local', 'admin', 'pw', 'notes');
+      expect(tauri.replaceWithNewTarget).toHaveBeenCalledWith('http://b.local', 'admin', 'pw', 'notes', null);
       expect(dialog.dialog.classList.contains('hidden')).toBe(true);
     });
 
@@ -572,7 +612,7 @@ describe('SettingsDialog', () => {
       expect(dialogService.confirm).toHaveBeenCalledWith(
         expect.objectContaining({ message: expect.stringContaining('2') }),
       );
-      expect(tauri.replaceWithNewTarget).toHaveBeenCalledWith('http://b.local', 'admin', 'pw', 'notes');
+      expect(tauri.replaceWithNewTarget).toHaveBeenCalledWith('http://b.local', 'admin', 'pw', 'notes', null);
     });
 
     it('replace with local-only notes: declining the sub-confirm aborts and reverts', async () => {
@@ -625,6 +665,30 @@ describe('SettingsDialog', () => {
       expect(tauri.migrateToNewTarget).not.toHaveBeenCalled();
       expect(tauri.saveSettings).not.toHaveBeenCalled();
       expect(dialogService.error).toHaveBeenCalledWith(expect.objectContaining({ title: 'Switch Failed' }));
+    });
+
+    it('replace with an encrypted target: asks for the secret and passes it on', async () => {
+      const dialog = new SettingsDialog();
+      await showConfirmedOnline(dialog);
+      dialogService.confirmRemoteTargetChange.mockResolvedValue('replace');
+      tauri.e2eeCheck.mockResolvedValue({ blocked: 'e2ee_active', encrypted: false, undecryptable: 0 });
+
+      dialog.serverUrlInput.value = 'http://b.local';
+      dialogService.confirmAsync.mockResolvedValueOnce(false);
+      await dialog.handleSave();
+      expect(tauri.replaceWithNewTarget).not.toHaveBeenCalled();
+      expect(tauri.saveSettings).not.toHaveBeenCalled();
+      expect(dialog.serverUrlInput.value).toBe('http://a.local');
+
+      dialog.serverUrlInput.value = 'http://b.local';
+      tauri.replaceWithNewTarget.mockResolvedValue();
+      dialogService.confirmAsync.mockImplementationOnce(async ({ submit }) => {
+        await submit('secret');
+        return true;
+      });
+      await dialog.handleSave();
+      expect(tauri.replaceWithNewTarget).toHaveBeenCalledWith('http://b.local', 'admin', 'pw', 'notes', 'secret');
+      expect(dialog.dialog.classList.contains('hidden')).toBe(true);
     });
   });
 

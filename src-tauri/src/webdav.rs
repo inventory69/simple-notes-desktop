@@ -362,9 +362,15 @@ impl WebDavClient {
         }
     }
 
-    /// Ist der Sync-Ordner verschlüsselt? Siehe [`Self::fetch_e2ee_marker`].
-    pub async fn e2ee_active(&self) -> Result<bool> {
-        Ok(self.fetch_e2ee_marker().await?.is_some())
+    /// Liegen in `{sync_folder}-e2ee/` noch Notizen? Ausschalten löscht den ganzen Ordner. Fehlt nur
+    /// der Marker, hat ihn also vermutlich jemand anders entfernt.
+    pub async fn encrypted_notes_left(&self) -> Result<bool> {
+        let url = format!("{}/{}-e2ee/", self.base_url, self.sync_folder);
+        match self.propfind_text(&url, "1").await {
+            Ok(text) => Ok(UUID_PATTERN.is_match(&text)),
+            Err(AppError::FolderNotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Ein GET auf die E2EE-Markierungsdatei, ohne Cache. `Some` = der Ordner ist verschlüsselt, ohne
@@ -943,6 +949,15 @@ impl WebDavClient {
         Ok(text
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default())
+    }
+
+    /// Wie [`Self::read_deletions`], aber `None`, wenn die Datei fehlt, und ein Fehler, wenn sie
+    /// unlesbar ist.
+    pub async fn read_deletions_strict(&self) -> Result<Option<DeletionLedger>> {
+        self.get_shared_file(&self.deletions_file_url(), crypto::DELETIONS)
+            .await?
+            .map(|t| serde_json::from_str(&t).map_err(|e| AppError::ParseError(e.to_string())))
+            .transpose()
     }
 
     /// Read-Modify-Write für `deletions.json`: GET → `mutation` → PUT.
@@ -2197,12 +2212,12 @@ mod tests {
         let server = MockServer::start().await;
         mock_marker(&server, response).await;
         let client = WebDavClient::new(&server.uri(), "u", "p", "notes").unwrap();
-        client.e2ee_active().await
+        client.fetch_e2ee_marker().await.map(|m| m.is_some())
         // `expect(1)` wird beim Drop des Servers geprüft: genau ein Request, kein Retry.
     }
 
     #[tokio::test]
-    async fn test_e2ee_active_inactive_responses() {
+    async fn test_e2ee_marker_inactive_responses() {
         assert!(!probe(ResponseTemplate::new(404)).await.unwrap());
         assert!(!probe(ResponseTemplate::new(403)).await.unwrap());
         assert!(
@@ -2219,7 +2234,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_e2ee_active_marker_present() {
+    async fn test_e2ee_marker_present() {
         let body = r#"{"format":"simple-notes-e2ee","version":1}"#;
         assert!(probe(ResponseTemplate::new(200).set_body_string(body))
             .await
@@ -2231,7 +2246,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_e2ee_active_errors() {
+    async fn test_e2ee_marker_errors() {
         assert!(matches!(
             probe(ResponseTemplate::new(401)).await,
             Err(AppError::InvalidCredentials)
@@ -2247,7 +2262,7 @@ mod tests {
         // 15: keine Antwort (Port 1 nimmt nichts an)
         let unreachable = WebDavClient::new("http://127.0.0.1:1", "u", "p", "notes").unwrap();
         assert!(matches!(
-            unreachable.e2ee_active().await,
+            unreachable.fetch_e2ee_marker().await,
             Err(AppError::NetworkError(_))
         ));
     }

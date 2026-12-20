@@ -63,7 +63,7 @@ pub(crate) fn markdown_export_enabled(app: &AppHandle<impl Runtime>) -> bool {
 
 /// Generiert oder lädt Device ID
 pub(crate) fn get_or_create_device_id(
-    app: &AppHandle,
+    app: &AppHandle<impl Runtime>,
     state: &State<DeviceIdState>,
 ) -> Result<String> {
     let mut device_id_lock = lock_recover(&state.0);
@@ -745,7 +745,7 @@ async fn color_notes(ids: Vec<String>, color: Option<String>, app: AppHandle) ->
 }
 
 #[tauri::command]
-async fn pin_notes(ids: Vec<String>, pinned: bool, app: AppHandle) -> Result<()> {
+async fn pin_notes<R: Runtime>(ids: Vec<String>, pinned: bool, app: AppHandle<R>) -> Result<()> {
     for id in &ids {
         if let Some(mut note) = local_store::get_note(&app, id) {
             note.is_pinned = if pinned { Some(true) } else { None };
@@ -1123,9 +1123,9 @@ async fn resolve_conflict<R: Runtime>(
                 note.sync_status = SyncStatus::Pending;
                 note.updated_at = now;
                 local_store::put_note(&app, &note);
-                // ETag-Basis verwerfen: genau sie hat den Upload blockiert. Ohne das liefe der
+                // Gemeinsamen Stand verwerfen: genau er hat den Upload blockiert. Ohne das liefe der
                 // nächste Sync in denselben Konflikt (und das PUT in dieselbe Precondition).
-                sync_engine::forget_etag(&app, &id);
+                sync_engine::forget_base(&app, &id);
                 scheduler::trigger_sync(&app);
             }
         }
@@ -1152,13 +1152,10 @@ async fn resolve_conflict<R: Runtime>(
             };
             note.sync_status = SyncStatus::Synced;
             local_store::put_note(&app, &note);
-            // Die lokale Kopie ist jetzt exakt diese Server-Fassung — ihr ETag ist die neue Basis.
-            // Ohne ETag lieber gar keine Basis: dann läuft der nächste Upload ungeprüft durch,
-            // statt an einer veralteten Basis einen Konflikt zu erfinden.
-            match etag {
-                Some(e) => sync_engine::remember_etag(&app, &id, &e),
-                None => sync_engine::forget_etag(&app, &id),
-            }
+            // Die lokale Kopie ist jetzt exakt diese Server-Fassung — sie ist die neue Basis.
+            // Ohne ETag lieber keiner: dann läuft der nächste Upload ungeprüft durch, statt an einem
+            // veralteten einen Konflikt zu erfinden.
+            sync_engine::remember_base(&app, &note, etag);
         }
         other => {
             return Err(AppError::WebDav(format!(
@@ -1194,7 +1191,7 @@ async fn count_unsynced(app: AppHandle) -> Result<UnsyncedCounts> {
 async fn migrate_to_new_target<R: Runtime>(app: AppHandle<R>) -> Result<()> {
     local_store::queue_upload(&app, |_| true)?;
     local_store::reset_local_only_reconciled(&app);
-    sync_engine::clear_etags(&app);
+    sync_engine::clear_bases(&app);
     Ok(())
 }
 
@@ -1205,6 +1202,10 @@ async fn migrate_to_new_target<R: Runtime>(app: AppHandle<R>) -> Result<()> {
 // LAN-Server ein einmaliger, vernachlässigbarer Zusatz-Traffic; reuse statt Sonderlogik.
 #[tauri::command]
 async fn backfill_markdown<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    // Verschlüsselt gibt es keinen Spiegel, es lüde nur jede Notiz neu hoch.
+    if configured_target(&app)?.is_some_and(|c| e2ee::status(&app, &c).encrypted) {
+        return Ok(());
+    }
     local_store::queue_upload(&app, |status| status == SyncStatus::Synced)?;
     scheduler::trigger_sync(&app);
     Ok(())
@@ -1214,13 +1215,16 @@ async fn backfill_markdown<R: Runtime>(app: AppHandle<R>) -> Result<()> {
 /// durch den Inhalt des neuen Ziels ersetzen. Prüft zuerst die Erreichbarkeit (Guard); ein leeres
 /// neues Ziel ist kein Fehler. Läuft exklusiv zum Scheduler-Sync und kehrt erst nach dem
 /// vollständigen Download zurück (Race-Fix: das Frontend darf erst danach schließen/neu laden).
+///
+/// `secret`: Passphrase oder Recovery-Code, wenn das neue Ziel verschlüsselt ist ([`e2ee_check`]).
 #[tauri::command]
-async fn replace_with_new_target(
+async fn replace_with_new_target<R: Runtime>(
     url: String,
     username: String,
     password: String,
     sync_folder: Option<String>,
-    app: AppHandle,
+    secret: Option<String>,
+    app: AppHandle<R>,
     device_id_state: State<'_, DeviceIdState>,
     state: State<'_, WebDavState>,
     sync_lock: State<'_, SyncLockState>,
@@ -1231,7 +1235,13 @@ async fn replace_with_new_target(
     // Verschlüsseltes Ziel ohne passenden Schlüssel: ablehnen, bevor lokal etwas gelöscht wird.
     // Danach käme sonst „keine Notizen auf dem Server" heraus, mit leerem lokalen Stand.
     // Prüffehler ebenso.
-    e2ee::open_target(&client, &app).await?;
+    let unlocked = match secret {
+        Some(secret) => e2ee::unlock(&client, secret).await?,
+        None => None,
+    };
+    if unlocked.is_none() {
+        e2ee::open_target(&client, &app).await?;
+    }
 
     let _guard = sync_lock.0.lock().await;
 
@@ -1239,7 +1249,10 @@ async fn replace_with_new_target(
     local_store::clear_all_folders(&app);
     local_store::reset_local_only_reconciled(&app);
     sync_queue::clear_all(&app);
-    sync_engine::clear_etags(&app);
+    sync_engine::clear_bases(&app);
+    if let Some(unlocked) = unlocked {
+        unlocked.adopt(&app, &sync_engine::Bases::default())?;
+    }
 
     {
         let mut lock = lock_recover(&state.0);
@@ -1264,34 +1277,79 @@ async fn md_mirror_exists(
     client.md_mirror_exists().await
 }
 
-/// Banner-Zustand ohne Request (auch offline nach Neustart): gesperrt, solange die vom Sync
-/// gespeicherte Marker-URL zur aktuellen Konfiguration passt.
-#[tauri::command]
-async fn sync_blocked(app: AppHandle) -> Result<bool> {
-    let Some(stored) = sync_engine::e2ee_blocked_marker(&app) else {
-        return Ok(false);
-    };
+/// Client für das gespeicherte Ziel, nur für seine URLs. Geht auch ohne Verbindung.
+fn configured_target(app: &AppHandle<impl Runtime>) -> Result<Option<WebDavClient>> {
     let store = app.store("settings.json")?;
     let get = |key: &str| store.get(key).and_then(|v| v.as_str().map(String::from));
     let Some(url) = get("server_url") else {
-        return Ok(false);
+        return Ok(None);
     };
     let folder = get("sync_folder").unwrap_or_else(|| "notes".to_string());
-    let current = WebDavClient::new(&url, "", "", &folder)?.e2ee_marker_url();
-    Ok(stored == current)
+    WebDavClient::new(&url, "", "", &folder).map(Some)
 }
 
-/// Für die Verbindungstest-Meldung: ist der Zielordner Ende-zu-Ende verschlüsselt?
+/// Verschlüsselung des gespeicherten Ziels, Stand des letzten Syncs. Ohne Request.
 #[tauri::command]
-async fn e2ee_active(
+async fn e2ee_status(app: AppHandle) -> Result<e2ee::Status> {
+    Ok(configured_target(&app)?.map_or_else(e2ee::Status::default, |c| e2ee::status(&app, &c)))
+}
+
+/// Mit Passphrase oder Recovery-Code entsperren. Danach lädt das Frontend neu und synchronisiert.
+#[tauri::command]
+async fn join_encryption(
+    secret: String,
+    app: AppHandle,
+    state: State<'_, WebDavState>,
+    sync_lock: State<'_, SyncLockState>,
+) -> Result<()> {
+    let client = lock_recover(&state.0).clone();
+    let client = client.ok_or(AppError::NotConnected)?;
+    let _guard = sync_lock.0.lock().await;
+    e2ee::join(&client, &app, secret).await
+}
+
+/// Für die Rückfrage vor [`leave_encryption`]: liegen noch verschlüsselte Notizen auf dem Server?
+#[tauri::command]
+async fn encrypted_notes_left(state: State<'_, WebDavState>) -> Result<bool> {
+    let client = lock_recover(&state.0).clone();
+    let client = client.ok_or(AppError::NotConnected)?;
+    client.encrypted_notes_left().await
+}
+
+/// Unverschlüsselt weiter, nachdem anderswo ausgeschaltet wurde. Nur nach Rückfrage.
+#[tauri::command]
+async fn leave_encryption(
+    app: AppHandle,
+    state: State<'_, WebDavState>,
+    sync_lock: State<'_, SyncLockState>,
+) -> Result<()> {
+    let client = lock_recover(&state.0).clone();
+    let client = client.ok_or(AppError::NotConnected)?;
+    let _guard = sync_lock.0.lock().await;
+    e2ee::leave(&client, &app, markdown_export_enabled(&app)).await
+}
+
+/// Wie [`e2ee_status`] für ein noch nicht gespeichertes Ziel, frisch vom Server: für Verbindungstest
+/// und Zielwechsel.
+#[tauri::command]
+async fn e2ee_check<R: Runtime>(
     url: String,
     username: String,
     password: String,
     sync_folder: Option<String>,
-) -> Result<bool> {
+    app: AppHandle<R>,
+) -> Result<e2ee::Status> {
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
-    client.e2ee_active().await
+    let (encrypted, blocked) = match e2ee::open_target(&client, &app).await {
+        Ok(target) => (target.encrypted(), None),
+        Err(e) => (false, Some(e.e2ee_why().ok_or(e)?.to_string())),
+    };
+    Ok(e2ee::Status {
+        blocked,
+        encrypted,
+        undecryptable: 0,
+    })
 }
 
 /// Letzte lokale Aktivitätsprotokoll-Einträge, neueste zuerst (Tail-Read, kein Voll-Laden).
@@ -1699,8 +1757,11 @@ pub fn run() {
             replace_with_new_target,
             backfill_markdown,
             md_mirror_exists,
-            sync_blocked,
-            e2ee_active,
+            e2ee_status,
+            join_encryption,
+            encrypted_notes_left,
+            leave_encryption,
+            e2ee_check,
             list_activity_log,
             clear_activity_log,
             show_main_window,
