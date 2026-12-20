@@ -299,8 +299,8 @@ export async function disconnect() {
   return await invoke('disconnect');
 }
 
-export async function testConnection(url, username, password, syncFolder = null, markdownExport = false) {
-  return await invoke('test_connection', { url, username, password, syncFolder, markdownExport });
+export async function testConnection(url, username, password, syncFolder = null) {
+  return await invoke('test_connection', { url, username, password, syncFolder });
 }
 
 export async function isConnected() {
@@ -327,10 +327,11 @@ export async function migrateToNewTarget() {
 /**
  * "Don't take along": discard local notes/folders and replace them with the new target's
  * content. Rejects if the new target is unreachable. Resolves only after the download completes.
+ * `secret`: passphrase or recovery code if {@link e2eeCheck} says that the target is locked.
  * @returns {Promise<void>}
  */
-export async function replaceWithNewTarget(url, username, password, syncFolder = null) {
-  return await invoke('replace_with_new_target', { url, username, password, syncFolder });
+export async function replaceWithNewTarget(url, username, password, syncFolder = null, secret = null) {
+  return await invoke('replace_with_new_target', { url, username, password, syncFolder, secret });
 }
 
 /**
@@ -342,19 +343,44 @@ export async function mdMirrorExists(url, username, password, syncFolder = null)
 }
 
 /**
- * Whether the last sync found the configured sync folder end-to-end encrypted. No request.
- * @returns {Promise<boolean>}
+ * Encryption of the configured sync folder as of the last sync. No request.
+ * @returns {Promise<{blocked: string|null, encrypted: boolean, undecryptable: number}>}
  */
-export async function syncBlocked() {
-  return await invoke('sync_blocked');
+export async function e2eeStatus() {
+  return await invoke('e2ee_status');
 }
 
 /**
- * Check whether the sync folder is end-to-end encrypted on the server ({syncFolder}-e2ee/e2ee.json).
+ * Unlock the encrypted sync folder with its passphrase or recovery code and merge the local notes
+ * with it. Reads from the server only, sync afterwards.
+ * @returns {Promise<void>}
+ */
+export async function joinEncryption(secret) {
+  return await invoke('join_encryption', { secret });
+}
+
+/**
+ * Whether encrypted notes are still on the server although the encryption file is missing.
  * @returns {Promise<boolean>}
  */
-export async function e2eeActive(url, username, password, syncFolder = null) {
-  return await invoke('e2ee_active', { url, username, password, syncFolder });
+export async function encryptedNotesLeft() {
+  return await invoke('encrypted_notes_left');
+}
+
+/**
+ * Continue without encryption after it was turned off on another device. Ask the user first.
+ * @returns {Promise<void>}
+ */
+export async function leaveEncryption() {
+  return await invoke('leave_encryption');
+}
+
+/**
+ * The same state as {@link e2eeStatus} for a target that is not saved yet, asked from the server.
+ * @returns {Promise<{blocked: ?string, encrypted: boolean, undecryptable: number}>}
+ */
+export async function e2eeCheck(url, username, password, syncFolder = null) {
+  return await invoke('e2ee_check', { url, username, password, syncFolder });
 }
 
 /**

@@ -51,6 +51,11 @@ class DialogService {
     this.actionsContainer = document.getElementById('dialog-actions');
   }
 
+  /** One element for all dialogs: opening a second one would replace the first. */
+  get isOpen() {
+    return !this.dialog.classList.contains('hidden');
+  }
+
   createDialogElement() {
     const html = `
       <div id="universal-dialog" class="dialog hidden" role="dialog" aria-modal="true">
@@ -83,6 +88,16 @@ class DialogService {
       type,
       showCancel: true,
     });
+  }
+
+  /**
+   * Confirm dialog that stays open until `submit` is done. If it throws, the message is shown and
+   * the user can try again.
+   * @param {string} [secret] - label of a password field, its value goes to `submit` untrimmed
+   * @returns {Promise<boolean>} true once `submit` succeeded, false if cancelled
+   */
+  confirmAsync({ title, message, confirmText, cancelText = 'Cancel', type = 'info', secret, submit }) {
+    return this._show({ title, message, confirmText, cancelText, type, showCancel: true, secret, submit });
   }
 
   /**
@@ -230,7 +245,7 @@ class DialogService {
     });
   }
 
-  _show({ title, message, confirmText, cancelText, type, showCancel }) {
+  _show({ title, message, confirmText, cancelText, type, showCancel, secret, submit }) {
     return new Promise((resolve) => {
       this.resolvePromise = resolve;
 
@@ -257,25 +272,60 @@ class DialogService {
       // Show dialog
       this.dialog.classList.remove('hidden');
 
+      const input = secret ? this._addSecretInput(secret) : null;
+      const errorEl = document.createElement('span');
+      errorEl.className = 'dialog-error';
+      errorEl.setAttribute('role', 'alert');
+      if (submit) this.messageEl.append(errorEl);
+
       // Focus confirm button for accessibility
-      setTimeout(() => this.confirmBtn.focus(), 100);
+      setTimeout(() => (input ?? this.confirmBtn).focus(), 100);
+
+      let busy = false;
+      const setBusy = (value) => {
+        busy = value;
+        this.confirmBtn.disabled = value;
+        this.cancelBtn.disabled = value;
+        this.confirmBtn.textContent = value ? 'Please wait…' : confirmText;
+      };
+      const close = (result) => {
+        if (input) input.value = '';
+        this._cleanup();
+        resolve(result);
+      };
 
       // Event handlers
-      const handleConfirm = () => {
-        this._cleanup();
-        resolve(true);
+      const handleConfirm = async () => {
+        if (submit) {
+          if (busy || input?.value === '') return;
+          setBusy(true);
+          errorEl.textContent = '';
+          let error = null;
+          try {
+            await submit(input?.value);
+          } catch (e) {
+            error = e;
+          }
+          setBusy(false);
+          if (error !== null) {
+            errorEl.textContent = error?.message || String(error);
+            // Disabling the button took the focus away.
+            (input ?? this.confirmBtn).focus();
+            return;
+          }
+        }
+        close(true);
       };
 
       const handleCancel = () => {
-        this._cleanup();
-        resolve(false);
+        if (!busy) close(false);
       };
 
       const handleKeydown = (e) => {
         if (e.key === 'Escape' && showCancel) {
           e.preventDefault();
           handleCancel();
-        } else if (e.key === 'Enter' && !e.shiftKey) {
+        } else if (e.key === 'Enter' && !e.shiftKey && e.target !== this.cancelBtn) {
           e.preventDefault();
           handleConfirm();
         }
@@ -290,6 +340,26 @@ class DialogService {
       // Store for cleanup
       this.keydownHandler = handleKeydown;
     });
+  }
+
+  _addSecretInput(label) {
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.id = 'dialog-input';
+    input.className = 'dialog-input';
+    input.placeholder = label;
+    input.setAttribute('aria-label', label);
+    input.autocomplete = 'off';
+    const show = document.createElement('input');
+    show.type = 'checkbox';
+    show.addEventListener('change', () => {
+      input.type = show.checked ? 'text' : 'password';
+    });
+    const showLabel = document.createElement('label');
+    showLabel.className = 'dialog-show-secret';
+    showLabel.append(show, ' Show');
+    this.messageEl.append(input, showLabel);
+    return input;
   }
 
   _attachBackdropHandler(handleCancel) {

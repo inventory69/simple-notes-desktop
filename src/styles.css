@@ -1112,7 +1112,21 @@ body {
   display: none;
 }
 
-/* E2EE-Sperre (Slice 1) */
+/* E2EE: Sperre oder nicht entschlüsselbare Notizen */
+.sync-blocked-banner:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.sync-blocked-banner span {
+  flex: 1;
+}
+
+.sync-blocked-banner button {
+  flex-shrink: 0;
+}
+
 .sync-blocked-banner {
   padding: 0.5rem 0.75rem;
   font-size: 0.85rem;
@@ -2147,6 +2161,17 @@ body {
   outline: none;
   border-color: var(--color-primary);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 25%, transparent);
+}
+
+.dialog-show-secret {
+  display: block;
+  margin-top: 0.5rem;
+}
+
+.dialog-error:not(:empty) {
+  display: block;
+  margin-top: 0.75rem;
+  color: var(--color-danger);
 }
 
 select.dialog-input {

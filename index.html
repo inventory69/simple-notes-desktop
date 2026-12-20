@@ -135,11 +135,10 @@
           </div>
         </div>
 
-        <!-- E2EE-Sperre: sichtbar, solange der Sync pausiert (sync_blocked) -->
+        <!-- E2EE: Sperre oder nicht entschlüsselbare Notizen, Texte in utils/encryption.js -->
         <div id="sync-blocked-banner" class="sync-blocked-banner" role="status" hidden>
-          Sync paused: this sync folder was end-to-end encrypted on another device. Simple Notes Desktop can't read
-          encrypted folders yet, so nothing on the server is changed. Your notes stay on this computer. Turn encryption
-          off on the other device to sync again.
+          <span id="sync-blocked-text"></span>
+          <button id="sync-blocked-btn" class="btn-secondary" type="button" hidden></button>
         </div>
 
         <!-- Main Layout -->
@@ -499,6 +498,11 @@
               <div class="form-group">
                 <button id="test-connection-btn" class="btn-secondary" type="button">Test connection</button>
                 <span id="connection-status" class="form-hint">Status: Offline</span>
+              </div>
+              <div class="form-group" id="encryption-group" hidden>
+                <label>End-to-end encryption</label>
+                <small class="form-hint" id="encryption-status"></small>
+                <button id="encryption-btn" class="btn-secondary" type="button" hidden></button>
               </div>
             </div>
 

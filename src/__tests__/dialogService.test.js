@@ -297,4 +297,58 @@ describe('DialogService', () => {
       expect(iconContainer.classList.contains('dialog-icon-warning')).toBe(true);
     });
   });
+
+  describe('confirmAsync()', () => {
+    const input = () => document.getElementById('dialog-input');
+    const confirmBtn = () => document.getElementById('dialog-confirm-btn');
+    const hidden = () => document.getElementById('universal-dialog').classList.contains('hidden');
+
+    it('should keep the dialog open on an error and pass the secret untrimmed', async () => {
+      const submit = vi.fn().mockRejectedValueOnce('Wrong passphrase').mockResolvedValueOnce(undefined);
+      const promise = dialogService.confirmAsync({ title: 'T', message: 'M', secret: 'Passphrase', submit });
+      expect(input().type).toBe('password');
+      confirmBtn().click();
+      expect(submit).not.toHaveBeenCalled();
+
+      input().value = ' wrong ';
+      confirmBtn().click();
+      await vi.waitFor(() => expect(document.querySelector('.dialog-error').textContent).toBe('Wrong passphrase'));
+      expect(submit).toHaveBeenCalledWith(' wrong ');
+      expect(hidden()).toBe(false);
+      expect(dialogService.isOpen).toBe(true);
+      expect(document.activeElement).toBe(input());
+      expect(confirmBtn().disabled).toBe(false);
+
+      const field = input();
+      confirmBtn().click();
+      await expect(promise).resolves.toBe(true);
+      expect(hidden()).toBe(true);
+      expect(field.value).toBe('');
+    });
+
+    it('should ignore cancelling and a second confirm while submit is running', async () => {
+      let finish;
+      const submit = vi.fn(() => new Promise((resolve) => (finish = resolve)));
+      const promise = dialogService.confirmAsync({ title: 'T', message: 'M', submit });
+      confirmBtn().click();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+      expect(hidden()).toBe(false);
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(confirmBtn().disabled).toBe(true);
+      finish();
+      await expect(promise).resolves.toBe(true);
+      expect(confirmBtn().disabled).toBe(false);
+    });
+
+    it('should not confirm with Enter on the cancel button', async () => {
+      const submit = vi.fn();
+      const promise = dialogService.confirmAsync({ title: 'T', message: 'M', submit });
+      const cancel = document.getElementById('dialog-cancel-btn');
+      cancel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      expect(submit).not.toHaveBeenCalled();
+      cancel.click();
+      await expect(promise).resolves.toBe(false);
+    });
+  });
 });

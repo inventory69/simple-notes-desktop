@@ -8,11 +8,12 @@ import { UpdateToast } from './components/UpdateToast.js';
 import { dialogService } from './services/DialogService.js';
 import noteService from './services/noteService.js';
 import * as tauri from './services/tauri.js';
+import { encryptionWarning } from './utils/encryption.js';
 
 /**
  * Main Application
  */
-class App {
+export class App {
   constructor() {
     this.notesList = new NotesList();
     this.noteEditor = new NoteEditor();
@@ -26,6 +27,8 @@ class App {
     this.newChecklistBtn = document.getElementById('new-checklist-btn');
     this.syncBtn = document.getElementById('sync-btn');
     this.syncBlockedBanner = document.getElementById('sync-blocked-banner');
+    this.syncBlockedText = document.getElementById('sync-blocked-text');
+    this.syncBlockedBtn = document.getElementById('sync-blocked-btn');
     this.selectModeBtn = document.getElementById('select-mode-btn');
     this.settingsBtn = document.getElementById('settings-btn');
 
@@ -74,8 +77,8 @@ class App {
     listen('notes-synced', async () => {
       noteService.firstSyncPending = false;
       this.refreshSyncBlocked();
-      const openNote = this.noteEditor.currentNote;
       await noteService.reload();
+      const openNote = this.noteEditor.currentNote;
       if (!openNote) return;
       const updated = noteService.notes.find((n) => n.id === openNote.id);
       if (!updated) return;
@@ -87,7 +90,8 @@ class App {
         // Konfliktfreies Update von einem anderen Gerät, keine lokalen ungespeicherten Edits.
         // noteService.notes enthält NoteMetadata (kein deviceId) — volles Note-Objekt holen.
         const fullNote = await noteService.getNote(updated.id);
-        this.noteEditor.loadNote(fullNote);
+        // Inzwischen gewechselt, weitergetippt oder gespeichert: Editor in Ruhe lassen.
+        if (this.noteEditor.currentNote === openNote && !this.noteEditor.isDirty()) this.noteEditor.loadNote(fullNote);
       }
     });
 
@@ -250,6 +254,8 @@ class App {
     // Settings "View changelog" callback
     this.settingsDialog.onViewChangelog(() => this.changelogDialog.showFull());
 
+    this.settingsDialog.onEncryptionAction((action) => this.handleEncryption(action));
+
     // Settings reconnect callback (offline toggle or sync folder changed)
     this.settingsDialog.onReconnect(async () => {
       try {
@@ -272,7 +278,11 @@ class App {
         this.notesList.enterSelectionMode();
       }
     });
-    this.settingsBtn.addEventListener('click', () => this.settingsDialog.show());
+    this.settingsBtn.addEventListener('click', () => {
+      // Speichern der Einstellungen leert den Editor (handleConnected).
+      if (this.noteEditor.isDirty()) this.noteEditor.save();
+      this.settingsDialog.show();
+    });
 
     // F6: Batch action buttons
     this.batchDeleteBtn?.addEventListener('click', () => {
@@ -288,7 +298,7 @@ class App {
       this.notesList.pinSelected(false);
     });
     this.batchColorBtn?.addEventListener('click', () => {
-      this.notesList.colorSelected();
+      this.notesList.colorSelected((ids, color) => this.noteEditor.applyListColor(ids, color));
     });
     this.batchMoveBtn?.addEventListener('click', () => {
       this.notesList.moveSelected();
@@ -436,13 +446,70 @@ class App {
 
   // Banner from the state the last sync stored, so it also shows after a restart without server.
   async refreshSyncBlocked() {
-    let blocked = false;
+    let warning = null;
     try {
-      blocked = this.online && (await tauri.syncBlocked());
+      warning = this.online ? encryptionWarning(await tauri.e2eeStatus()) : null;
     } catch (_e) {
       /* keep hidden */
     }
-    this.syncBlockedBanner.hidden = !blocked;
+    this.syncBlockedBanner.hidden = !warning;
+    if (!warning) return;
+    this.syncBlockedText.textContent = warning.text;
+    this.syncBlockedBtn.hidden = !warning.action;
+    this.syncBlockedBtn.textContent = warning.label ?? '';
+    this.syncBlockedBtn.onclick = () => this.handleEncryption(warning.action);
+  }
+
+  /** Button in the banner and in the settings. `action`: see encryptionWarning. */
+  async handleEncryption(action) {
+    const done = action === 'unlock' ? await this._unlock() : await this._leaveEncryption();
+    if (done) await this.handleSync();
+    await this.refreshSyncBlocked();
+  }
+
+  _unlock() {
+    return dialogService.confirmAsync({
+      title: 'Unlock sync folder',
+      message:
+        'Enter the passphrase or the recovery code. Changes made on this computer and on your other devices are merged. If the same note was changed on both sides, you decide.',
+      confirmText: 'Unlock',
+      secret: 'Passphrase or recovery code',
+      submit: (secret) => this._switchEncryption(() => tauri.joinEncryption(secret)),
+    });
+  }
+
+  async _leaveEncryption() {
+    let left;
+    try {
+      await this._ensureConnected();
+      left = await tauri.encryptedNotesLeft();
+    } catch (error) {
+      await dialogService.error({ title: 'Server not reachable', message: error.message || String(error) });
+      return false;
+    }
+    const warning = left
+      ? ' Encrypted notes are still on the server, so the file was probably deleted by mistake. Restore it to keep the encryption.'
+      : '';
+    return dialogService.confirmAsync({
+      title: 'Was encryption turned off on another device?',
+      message: `If yes, your notes, folders and images will be stored readable on the server again. If not, cancel and check the server. Syncing then stays paused and nothing on the server is changed.${warning}`,
+      confirmText: 'Yes, sync without encryption',
+      type: 'danger',
+      submit: () => this._switchEncryption(() => tauri.leaveEncryption()),
+    });
+  }
+
+  // Runs while the dialog is open, so nobody types in the meantime: the open note is saved before
+  // and reloaded after, otherwise the editor would write its old text over a merged one.
+  async _switchEncryption(run) {
+    await this._ensureConnected();
+    await this.noteEditor.save();
+    if (this.noteEditor.isDirty()) throw new Error('The open note could not be saved. Try again.');
+    await run();
+    await noteService.reload();
+    const open = this.noteEditor.currentNote;
+    const note = open && (await noteService.getNote(open.id).catch(() => null));
+    if (note && note.updatedAt !== open.updatedAt) this.noteEditor.loadNote(note);
   }
 
   async handleConnected() {

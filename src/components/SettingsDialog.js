@@ -1,6 +1,7 @@
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { dialogService } from '../services/DialogService.js';
 import * as tauri from '../services/tauri.js';
+import { describeEncryption, encryptionWarning } from '../utils/encryption.js';
 import { MODE_BY_ID, THEME_IDS, THEMES } from '../utils/themes.js';
 
 /**
@@ -21,8 +22,9 @@ const ACTIVITY_OP_LABELS = {
   SYNC_OK: 'Sync completed',
   SYNC_FAIL: 'Sync failed',
   DELETION_SKIPPED: 'Deletion detection skipped',
-  SYNC_BLOCKED: 'Sync paused, folder encrypted',
+  SYNC_BLOCKED: 'Sync paused',
   SYNC_UNBLOCKED: 'Sync resumed',
+  DECRYPT_FAIL: "Couldn't decrypt",
 };
 
 export class SettingsDialog {
@@ -42,6 +44,9 @@ export class SettingsDialog {
     this.advancedDetails = document.getElementById('sync-folder-advanced');
     this.connectionStatus = document.getElementById('connection-status');
     this.testConnBtn = document.getElementById('test-connection-btn');
+    this.encryptionGroup = document.getElementById('encryption-group');
+    this.encryptionStatus = document.getElementById('encryption-status');
+    this.encryptionBtn = document.getElementById('encryption-btn');
     this.homeView = document.getElementById('settings-home');
     this.backBtn = document.getElementById('settings-back-btn');
     this.updatesCard = document.getElementById('updates-card');
@@ -67,6 +72,7 @@ export class SettingsDialog {
     this.onSaveCallback = null;
     this.onReconnectCallback = null;
     this.onViewChangelogCallback = null;
+    this.onEncryptionActionCallback = null;
     this.originalTheme = null;
     this._originalFontSize = null;
     this._currentFontSize = 'system';
@@ -291,7 +297,7 @@ export class SettingsDialog {
       // test_connection has no side effects (unlike connect, which stores the client
       // and uploads local notes) — so testing never silently changes the offline state.
       const markdownExport = this.markdownExportCheckbox.checked;
-      const ok = await tauri.testConnection(url, username, password, syncFolder, markdownExport);
+      const ok = await tauri.testConnection(url, username, password, syncFolder);
       if (ok) {
         this.connectionStatus.textContent = 'Status: Reachable';
         let mirrorMsg = '';
@@ -305,16 +311,22 @@ export class SettingsDialog {
             /* informational only — ignore failures */
           }
         }
-        let encrypted = false;
+        let state = null;
         try {
-          encrypted = await tauri.e2eeActive(url, username, password, syncFolder);
+          state = await tauri.e2eeCheck(url, username, password, syncFolder);
         } catch (_e) {
           /* informational only, the sync checks again itself */
         }
-        const message = encrypted
-          ? 'Connected. This sync folder is end-to-end encrypted, sync is paused.'
-          : `Server reachable.${mirrorMsg}`;
-        await dialogService.info({ title: 'Connection OK', message });
+        let message = mirrorMsg;
+        if (state?.blocked === 'e2ee_active') {
+          message =
+            ' This sync folder is end-to-end encrypted. This computer needs the passphrase or the recovery code once.';
+        } else if (state?.blocked) {
+          message = ` ${encryptionWarning(state).text}`;
+        } else if (state?.encrypted) {
+          message = ' This sync folder is end-to-end encrypted and this computer is set up for it.';
+        }
+        await dialogService.info({ title: 'Connection OK', message: `Server reachable.${message}` });
       } else {
         this.connectionStatus.textContent = prevStatus;
         await dialogService.error({ title: 'Connection Failed', message: 'Could not connect to the server.' });
@@ -327,12 +339,33 @@ export class SettingsDialog {
     }
   }
 
+  /** Saved target, not what is being typed into the fields. */
+  async _refreshEncryption() {
+    let view = null;
+    try {
+      if (!this._previousOffline) view = describeEncryption(await tauri.e2eeStatus());
+    } catch (_e) {
+      /* informational only */
+    }
+    this.encryptionGroup.hidden = !view;
+    if (!view) return;
+    this.encryptionStatus.textContent = view.text;
+    this.encryptionBtn.hidden = !view.action;
+    this.encryptionBtn.textContent = view.label ?? '';
+    this.encryptionBtn.onclick = async () => {
+      await this.onEncryptionActionCallback?.(view.action);
+      await this._refreshEncryption();
+    };
+  }
+
   async show() {
     // Load current settings
     try {
       const settings = await tauri.getSettings();
       const deviceId = await tauri.getDeviceId();
 
+      // What is stored, to put it back when switching the target fails
+      this._loadedSettings = settings;
       // Store original theme for cancel
       this.originalTheme = settings.theme;
       // Store original font size for cancel
@@ -384,6 +417,7 @@ export class SettingsDialog {
 
       this._updateConnectionSubtitle(this._previousSyncFolder);
       this._applyOfflineState();
+      this._refreshEncryption();
 
       // Update-Status korrekt anzeigen (verhindert stale Zustand aus vorheriger Session)
       this._restoreUpdateState();
@@ -515,6 +549,8 @@ export class SettingsDialog {
 
   _revertTargetFields() {
     this.serverUrlInput.value = this._confirmedServerUrl;
+    this.serverUsernameInput.value = this._loadedCreds.username;
+    this.serverPasswordInput.value = this._loadedCreds.password;
     this.syncFolderInput.value = this._confirmedSyncFolder;
   }
 
@@ -545,11 +581,87 @@ export class SettingsDialog {
     el.textContent = hints[mode] || hints.compressed;
   }
 
-  _finishSave(settings) {
+  async _persist(settings, creds) {
+    await tauri.saveSettings(settings);
+    // Update tray runtime state immediately (no restart needed)
+    await tauri.updateTraySetting(settings.minimize_to_tray);
+    if (creds.url && creds.username && creds.password) await tauri.saveCredentials(creds);
+  }
+
+  async _finishSave(settings) {
+    // false → true transition: backfill the mirror for all existing notes (only matters
+    // online — offline mode never syncs).
+    if (!settings.offline_mode && settings.markdown_export && !this._previousMarkdownExport) {
+      await tauri.backfillMarkdown();
+    }
+    this.applyTheme(settings.theme);
+    if (this.onReconnectCallback) await this.onReconnectCallback();
     this._updateConnectionSubtitle(settings.sync_folder);
     this._updateMarkdownSubtitle(settings.markdown_export);
     if (this.onSaveCallback) this.onSaveCallback(settings);
     this.hide();
+  }
+
+  /**
+   * The server or the folder of a working connection changed. Ask everything first: until the user
+   * has decided, nothing is stored.
+   * @returns {Promise<boolean>} false if the old target stays
+   */
+  async _switchTarget(kind, settings, creds) {
+    const target = [creds.url, creds.username, creds.password, settings.sync_folder];
+    const { at_risk, local_only } = await tauri.countUnsynced();
+    const choice = await dialogService.confirmRemoteTargetChange({ kind, atRisk: at_risk });
+    if (choice === null) return false;
+    const replace = choice === 'replace';
+    if (replace && local_only > 0) {
+      const ok = await dialogService.confirm({
+        title: 'Delete local-only notes?',
+        type: 'danger',
+        confirmText: 'Switch & Delete',
+        cancelText: 'Cancel',
+        message: `${local_only} note(s) exist only on this device and were never uploaded. They will be permanently deleted when switching to the new target.`,
+      });
+      if (!ok) return false;
+    }
+
+    const run = async (secret = null) => {
+      // Stored first: a switch interrupted by a crash then continues with the new target.
+      await this._persist(settings, creds);
+      try {
+        if (replace) {
+          await tauri.replaceWithNewTarget(...target, secret);
+        } else {
+          await tauri.migrateToNewTarget();
+          if (!(await tauri.connect(...target))) throw new Error('Could not connect to the new target.');
+        }
+      } catch (e) {
+        await this._persist(this._loadedSettings, this._loadedCreds);
+        throw e;
+      }
+    };
+
+    this._setSaveBusy(true);
+    try {
+      // Throws if the server can't be reached. Without this, "take along" had already reset every note.
+      await tauri.testConnection(...target);
+      if (replace && (await tauri.e2eeCheck(...target)).blocked === 'e2ee_active') {
+        return await dialogService.confirmAsync({
+          title: 'Unlock sync folder',
+          message:
+            'The new sync folder is end-to-end encrypted. Enter its passphrase or recovery code. The notes on this computer are then replaced.',
+          confirmText: 'Unlock & Switch',
+          secret: 'Passphrase or recovery code',
+          submit: run,
+        });
+      }
+      await run();
+      return true;
+    } catch (e) {
+      await dialogService.error({ title: 'Switch Failed', message: `${e.message || e}` });
+      return false;
+    } finally {
+      this._setSaveBusy(false);
+    }
   }
 
   async handleSave() {
@@ -571,100 +683,37 @@ export class SettingsDialog {
         default_image_size_percent: Number(this.defaultImageSizeSelect.value),
       };
 
-      await tauri.saveSettings(settings);
-      // Update tray runtime state immediately (no restart needed)
-      await tauri.updateTraySetting(settings.minimize_to_tray);
-      this.applyTheme(settings.theme);
-
-      // false → true transition: backfill the mirror for all existing notes (only matters
-      // online — offline mode never syncs).
-      if (!offline && settings.markdown_export && !this._previousMarkdownExport) {
-        await tauri.backfillMarkdown();
-      }
-
       const url = this.serverUrlInput.value.trim();
       const username = this.serverUsernameInput.value.trim();
       const password = this.serverPasswordInput.value;
-      if (url && username && password) {
-        await tauri.saveCredentials({ url, username, password });
-      }
+      const creds = { url, username, password };
 
-      if (offline) {
-        // Going offline never needs the remote-target gate.
-        if (!this._previousOffline) {
-          await tauri.disconnect();
+      // Gate: server and/or folder actually changed on an already-confirmed connection. Going
+      // offline never needs it, nor does first-time setup, a credential-only edit or offline→online
+      // with the same target: none of these move notes between different remote destinations.
+      const serverChanged = !offline && this._isServerReallyChanged(this._confirmedServerUrl, url);
+      const folderChanged =
+        !offline && this._hadConfirmedConnection && settings.sync_folder !== this._confirmedSyncFolder;
+      if (serverChanged || folderChanged) {
+        const kind = serverChanged && folderChanged ? 'both' : serverChanged ? 'server' : 'folder';
+        if (!(await this._switchTarget(kind, settings, creds))) {
+          this._revertTargetFields();
+          return; // stay open, nothing changed
         }
-        if (this.onReconnectCallback) await this.onReconnectCallback();
-        this._finishSave(settings);
-        return;
-      }
-
-      const serverChanged = this._isServerReallyChanged(this._confirmedServerUrl, url);
-      const folderChanged = this._hadConfirmedConnection && settings.sync_folder !== this._confirmedSyncFolder;
-      const pending = serverChanged || folderChanged;
-
-      if (!pending) {
-        // Silent path: first-time setup, credential-only edits, or offline→online with the
-        // same target — none of these move notes between different remote destinations.
-        if (url && username && password) {
+      } else {
+        await this._persist(settings, creds);
+        if (offline && !this._previousOffline) await tauri.disconnect();
+        if (!offline && url && username && password) {
           const ok = await tauri.connect(url, username, password, settings.sync_folder);
           if (!ok) {
             await dialogService.error({
               title: 'Connection Failed',
               message: 'Could not connect. Saved offline; check server details.',
             });
-          } else {
-            this._confirmedServerUrl = this._normalizeUrl(url);
-            this._confirmedSyncFolder = settings.sync_folder;
           }
         }
-        if (this.onReconnectCallback) await this.onReconnectCallback();
-        this._finishSave(settings);
-        return;
       }
-
-      // Gate: server and/or folder actually changed on an already-confirmed connection.
-      const kind = serverChanged && folderChanged ? 'both' : serverChanged ? 'server' : 'folder';
-      const { at_risk } = await tauri.countUnsynced();
-      const choice = await dialogService.confirmRemoteTargetChange({ kind, atRisk: at_risk });
-      if (choice === null) {
-        this._revertTargetFields();
-        return; // stay open, nothing changed
-      }
-
-      this._setSaveBusy(true);
-      try {
-        if (choice === 'migrate') {
-          await tauri.migrateToNewTarget();
-          const ok = await tauri.connect(url, username, password, settings.sync_folder);
-          if (!ok) throw new Error('Could not connect to the new target.');
-        } else {
-          const { local_only } = await tauri.countUnsynced();
-          if (local_only > 0) {
-            const ok = await dialogService.confirm({
-              title: 'Delete local-only notes?',
-              type: 'danger',
-              confirmText: 'Switch & Delete',
-              cancelText: 'Cancel',
-              message: `${local_only} note(s) exist only on this device and were never uploaded. They will be permanently deleted when switching to the new target.`,
-            });
-            if (!ok) {
-              this._revertTargetFields();
-              return;
-            }
-          }
-          await tauri.replaceWithNewTarget(url, username, password, settings.sync_folder);
-        }
-        this._confirmedServerUrl = this._normalizeUrl(url);
-        this._confirmedSyncFolder = settings.sync_folder;
-        if (this.onReconnectCallback) await this.onReconnectCallback();
-        this._finishSave(settings);
-      } catch (e) {
-        this._revertTargetFields();
-        await dialogService.error({ title: 'Switch Failed', message: `${e.message || e}` });
-      } finally {
-        this._setSaveBusy(false);
-      }
+      await this._finishSave(settings);
     } catch (error) {
       console.error('Failed to save settings:', error);
       await dialogService.error({
@@ -752,5 +801,9 @@ export class SettingsDialog {
 
   onViewChangelog(callback) {
     this.onViewChangelogCallback = callback;
+  }
+
+  onEncryptionAction(callback) {
+    this.onEncryptionActionCallback = callback;
   }
 }

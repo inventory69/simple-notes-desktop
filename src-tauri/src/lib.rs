@@ -2,6 +2,7 @@ mod activity_log;
 mod assets;
 mod calendar;
 mod crypto;
+mod e2ee;
 mod error;
 mod folders;
 mod images;
@@ -10,6 +11,7 @@ mod markdown;
 mod models;
 mod scheduler;
 mod storage;
+mod store;
 mod sync_engine;
 mod sync_queue;
 // Nicht unter Windows: Test-Binaries mit Tauri-App brauchen dort ein eigenes Manifest. Die Logik ist
@@ -19,17 +21,17 @@ mod sync_tests;
 mod webdav;
 
 use error::{AppError, Result};
-use folders::{validate_folder_name, Folder};
+use folders::{same_name, validate_folder_name, Folder};
 use models::{Note, NoteMetadata, SyncStatus};
 use std::sync::{Arc, Mutex};
 use storage::{Credentials, Settings};
+use store::StoreExt;
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, Runtime, State,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
-use tauri_plugin_store::StoreExt;
 use uuid::Uuid;
 use webdav::WebDavClient;
 
@@ -61,7 +63,7 @@ pub(crate) fn markdown_export_enabled(app: &AppHandle<impl Runtime>) -> bool {
 
 /// Generiert oder lädt Device ID
 pub(crate) fn get_or_create_device_id(
-    app: &AppHandle,
+    app: &AppHandle<impl Runtime>,
     state: &State<DeviceIdState>,
 ) -> Result<String> {
     let mut device_id_lock = lock_recover(&state.0);
@@ -70,9 +72,7 @@ pub(crate) fn get_or_create_device_id(
         return Ok(id.clone());
     }
 
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     if let Some(stored_id) = store.get("device_id") {
         if let Some(id_str) = stored_id.as_str() {
@@ -85,9 +85,7 @@ pub(crate) fn get_or_create_device_id(
     let new_id = format!("tauri-{}", &uuid[..16]);
 
     store.set("device_id", serde_json::json!(new_id.clone()));
-    store
-        .save()
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    store.save()?;
 
     *device_id_lock = Some(new_id.clone());
     Ok(new_id)
@@ -107,25 +105,15 @@ async fn connect(
 ) -> Result<bool> {
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
-    let success = client
-        .test_connection(markdown_export_enabled(&app))
-        .await?;
+    e2ee::check_connection(&client, &app, markdown_export_enabled(&app)).await?;
 
-    if success {
-        let _ = get_or_create_device_id(&app, &device_id_state)?;
-        let mut client_lock = lock_recover(&state.0);
-        *client_lock = Some(client);
-        drop(client_lock);
-        // Sofort synchronisieren (nicht erst nach Debounce), damit die Liste gleich aktuell ist.
-        let app2 = app.clone();
-        tauri::async_runtime::spawn(async move {
-            scheduler::run_once(&app2).await;
-        });
-    } else {
-        let _ = get_or_create_device_id(&app, &device_id_state);
-    }
-
-    Ok(success)
+    let _ = get_or_create_device_id(&app, &device_id_state)?;
+    *lock_recover(&state.0) = Some(client);
+    // Sofort synchronisieren (nicht erst nach Debounce), damit die Liste gleich aktuell ist.
+    tauri::async_runtime::spawn(async move {
+        scheduler::run_once(&app).await;
+    });
+    Ok(true)
 }
 
 /// Abgelaufene getrashte Notiz lokal entfernen — und, falls sie eine Server-Kopie hatte,
@@ -199,6 +187,14 @@ async fn save_note<R: Runtime>(mut note: Note, app: AppHandle<R>) -> Result<Note
     let outdated = stored
         .as_ref()
         .is_some_and(|s| editor_base_outdated(&note, s));
+    // Ordner, Anheften, Archiv und Papierkorb ändern nur die Listen-Commands. Die offene Notiz im
+    // Editor kennt davon nichts, ihr alter Stand machte ein Verschieben oder Löschen rückgängig.
+    if let Some(s) = &stored {
+        note.folder_name = s.folder_name.clone();
+        note.is_pinned = s.is_pinned;
+        note.archived_at = s.archived_at;
+        note.trashed_at = s.trashed_at;
+    }
     note.updated_at = chrono::Utc::now().timestamp_millis();
     note.content_updated_at = Some(content_time(&note, stored.as_ref()));
     local_store::mark_dirty(&app, &mut note);
@@ -207,7 +203,8 @@ async fn save_note<R: Runtime>(mut note: Note, app: AppHandle<R>) -> Result<Note
     if outdated || stored.is_some_and(|s| s.sync_status == SyncStatus::Conflict) {
         note.sync_status = SyncStatus::Conflict;
     }
-    local_store::put_note(&app, &note);
+    // Voller Datenträger: der Editor zeigt „Save error" und versucht es wieder, statt „Saved".
+    local_store::try_put_note(&app, &note)?;
     if outdated {
         eprintln!(
             "[save_note] {} während der Bearbeitung vom Sync aktualisiert → CONFLICT",
@@ -338,13 +335,12 @@ async fn test_connection(
     username: String,
     password: String,
     sync_folder: Option<String>,
-    markdown_export: Option<bool>,
 ) -> Result<bool> {
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
-    client
-        .test_connection(markdown_export.unwrap_or(false))
-        .await
+    // Ein fehlender Sync-Ordner ist in Ordnung, den legt erst `connect` an.
+    client.folder_exists().await?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -506,9 +502,7 @@ async fn empty_trash(app: AppHandle) -> Result<()> {
 
 #[tauri::command]
 async fn get_credentials(app: AppHandle) -> Result<Option<Credentials>> {
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     let url = store
         .get("server_url")
@@ -532,34 +526,26 @@ async fn get_credentials(app: AppHandle) -> Result<Option<Credentials>> {
 
 #[tauri::command]
 async fn save_credentials(credentials: Credentials, app: AppHandle) -> Result<()> {
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     store.set("server_url", serde_json::json!(credentials.url));
     store.set("username", serde_json::json!(credentials.username));
     store.set("password", serde_json::json!(credentials.password));
 
-    store
-        .save()
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    store.save()?;
 
     Ok(())
 }
 
 #[tauri::command]
 async fn clear_credentials(app: AppHandle) -> Result<()> {
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     store.delete("server_url");
     store.delete("username");
     store.delete("password");
 
-    store
-        .save()
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    store.save()?;
 
     Ok(())
 }
@@ -571,9 +557,7 @@ async fn get_device_id(app: AppHandle, state: State<'_, DeviceIdState>) -> Resul
 
 #[tauri::command]
 async fn get_settings(app: AppHandle) -> Result<Settings> {
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     let mut map = serde_json::Map::new();
     for key in [
@@ -600,9 +584,7 @@ async fn get_settings(app: AppHandle) -> Result<Settings> {
 
 #[tauri::command]
 async fn save_settings(settings: Settings, app: AppHandle) -> Result<()> {
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    let store = app.store("settings.json")?;
 
     let value = serde_json::to_value(&settings).map_err(|e| AppError::ParseError(e.to_string()))?;
     if let serde_json::Value::Object(map) = value {
@@ -617,9 +599,7 @@ async fn save_settings(settings: Settings, app: AppHandle) -> Result<()> {
         let _ = app.autolaunch().disable();
     }
 
-    store
-        .save()
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+    store.save()?;
 
     Ok(())
 }
@@ -765,7 +745,7 @@ async fn color_notes(ids: Vec<String>, color: Option<String>, app: AppHandle) ->
 }
 
 #[tauri::command]
-async fn pin_notes(ids: Vec<String>, pinned: bool, app: AppHandle) -> Result<()> {
+async fn pin_notes<R: Runtime>(ids: Vec<String>, pinned: bool, app: AppHandle<R>) -> Result<()> {
     for id in &ids {
         if let Some(mut note) = local_store::get_note(&app, id) {
             note.is_pinned = if pinned { Some(true) } else { None };
@@ -874,15 +854,28 @@ async fn rename_folder<R: Runtime>(
             new_name
         )));
     }
+    // Wie Android: kein Umbenennen auf einen vorhandenen Ordner, auch nicht nur in Groß-/Klein-
+    // schreibung. Das eine mischte einen nur-lokalen Ordner in einen gesyncten, beim anderen sind
+    // alter und neuer Server-Pfad je nach Server dasselbe oder zwei verschiedene Verzeichnisse.
+    if same_name(&old_name, &new_name)
+        || local_store::active_folders(&app)
+            .iter()
+            .any(|f| same_name(&f.name, &new_name))
+    {
+        return Err(AppError::FolderExists(new_name));
+    }
     let now = chrono::Utc::now().timestamp_millis();
-    // Notizen mit Server-Kopie sammeln — für Move-Cleanup der alten Server-Pfade
+    // Notizen mit Server-Kopie sammeln — für Move-Cleanup der alten Server-Pfade. Nicht bei einem
+    // nur-lokalen Ordner: dort behaltene Server-Kopien gehen dieses Gerät nichts mehr an.
+    let is_local = local_store::is_local_only(&app, Some(&old_name));
     let to_move: Vec<(String, Option<String>)> = local_store::list_notes(&app)
         .into_iter()
         .filter(|n| {
-            n.folder_name
-                .as_deref()
-                .map(|f| f.eq_ignore_ascii_case(&old_name))
-                .unwrap_or(false)
+            !is_local
+                && n.folder_name
+                    .as_deref()
+                    .map(|f| same_name(f, &old_name))
+                    .unwrap_or(false)
                 && matches!(
                     n.sync_status,
                     SyncStatus::Synced | SyncStatus::Pending | SyncStatus::Conflict
@@ -899,7 +892,7 @@ async fn rename_folder<R: Runtime>(
         if note
             .folder_name
             .as_deref()
-            .map(|f| f.eq_ignore_ascii_case(&new_name))
+            .map(|f| same_name(f, &new_name))
             .unwrap_or(false)
         {
             let mut n = note;
@@ -1028,11 +1021,11 @@ async fn move_notes<R: Runtime>(
 }
 
 #[tauri::command]
-async fn set_folder_local_only(
+async fn set_folder_local_only<R: Runtime>(
     name: String,
     local_only: bool,
     remove_from_server: bool,
-    app: AppHandle,
+    app: AppHandle<R>,
 ) -> Result<Vec<Folder>> {
     if local_only {
         // Ordner als local-only markieren — Sync-Engine überspringt ihn künftig
@@ -1110,8 +1103,8 @@ async fn sync(
     let summary = sync_engine::run_sync(&client, &app, &device_id, TRASH_RETENTION_MS).await;
     let _ = app.emit("notes-synced", ());
     // Sonst meldete der Sync-Knopf grün „synchronisiert", obwohl nichts passiert ist.
-    if summary.e2ee_blocked {
-        return Err(AppError::E2eeBlocked);
+    if let Some(e) = summary.gate_error {
+        return Err(e);
     }
     Ok(())
 }
@@ -1130,9 +1123,9 @@ async fn resolve_conflict<R: Runtime>(
                 note.sync_status = SyncStatus::Pending;
                 note.updated_at = now;
                 local_store::put_note(&app, &note);
-                // ETag-Basis verwerfen: genau sie hat den Upload blockiert. Ohne das liefe der
+                // Gemeinsamen Stand verwerfen: genau er hat den Upload blockiert. Ohne das liefe der
                 // nächste Sync in denselben Konflikt (und das PUT in dieselbe Precondition).
-                sync_engine::forget_etag(&app, &id);
+                sync_engine::forget_base(&app, &id);
                 scheduler::trigger_sync(&app);
             }
         }
@@ -1143,9 +1136,7 @@ async fn resolve_conflict<R: Runtime>(
             };
             let client = client.ok_or(AppError::NotConnected)?;
             // Direktpfad: frisch prüfen, fail-closed (kein nächster Lauf fasst hier nach).
-            if client.e2ee_active().await? {
-                return Err(AppError::E2eeBlocked);
-            }
+            let client = e2ee::open_target(&client, &app).await?;
             let folder = local_store::get_note(&app, &id).and_then(|n| n.folder_name);
             let (mut note, etag) = match client.get_note_with_etag(&id, folder.as_deref()).await {
                 // Auf einem anderen Gerät verschoben: dort holen, wo sie jetzt liegt.
@@ -1161,13 +1152,10 @@ async fn resolve_conflict<R: Runtime>(
             };
             note.sync_status = SyncStatus::Synced;
             local_store::put_note(&app, &note);
-            // Die lokale Kopie ist jetzt exakt diese Server-Fassung — ihr ETag ist die neue Basis.
-            // Ohne ETag lieber gar keine Basis: dann läuft der nächste Upload ungeprüft durch,
-            // statt an einer veralteten Basis einen Konflikt zu erfinden.
-            match etag {
-                Some(e) => sync_engine::remember_etag(&app, &id, &e),
-                None => sync_engine::forget_etag(&app, &id),
-            }
+            // Die lokale Kopie ist jetzt exakt diese Server-Fassung — sie ist die neue Basis.
+            // Ohne ETag lieber keiner: dann läuft der nächste Upload ungeprüft durch, statt an einem
+            // veralteten einen Konflikt zu erfinden.
+            sync_engine::remember_base(&app, &note, etag);
         }
         other => {
             return Err(AppError::WebDav(format!(
@@ -1196,25 +1184,29 @@ async fn count_unsynced(app: AppHandle) -> Result<UnsyncedCounts> {
     })
 }
 
-/// "Notizen mitnehmen": alle Notizen auf PENDING zurücksetzen und den local_only-Reconcile-
-/// Marker löschen. Der Frontend-Aufrufer verbindet danach mit dem neuen Ziel (`connect`), was
-/// einen normalen Merge-Sync anstößt — nichts wird hier gelöscht oder heruntergeladen.
+/// "Notizen mitnehmen": alle Notizen außer offenen Konflikten auf PENDING zurücksetzen und den
+/// local_only-Reconcile-Marker löschen. Der Frontend-Aufrufer verbindet danach mit dem neuen Ziel
+/// (`connect`), was einen normalen Merge-Sync anstößt — nichts wird hier gelöscht oder heruntergeladen.
 #[tauri::command]
-async fn migrate_to_new_target(app: AppHandle) -> Result<()> {
-    local_store::mark_all_dirty(&app);
+async fn migrate_to_new_target<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    local_store::queue_upload(&app, |_| true)?;
     local_store::reset_local_only_reconciled(&app);
-    sync_engine::clear_etags(&app);
+    sync_engine::clear_bases(&app);
     Ok(())
 }
 
 /// Wird aufgerufen wenn der Nutzer den Markdown-Export in den Einstellungen einschaltet (false →
-/// true). Setzt alle Notizen auf PENDING, damit der nächste Sync den `.md`-Spiegel für den
+/// true). Setzt alle synchronen Notizen auf PENDING, damit der nächste Sync den `.md`-Spiegel für den
 /// gesamten Bestand nachträgt — sonst hätten nur künftig bearbeitete Notizen eine `.md`-Datei.
 // ponytail: re-uploadet dabei auch die unveränderte JSON (kein md-only Export-Pass) — auf einem
 // LAN-Server ein einmaliger, vernachlässigbarer Zusatz-Traffic; reuse statt Sonderlogik.
 #[tauri::command]
-async fn backfill_markdown(app: AppHandle) -> Result<()> {
-    local_store::mark_all_dirty(&app);
+async fn backfill_markdown<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    // Verschlüsselt gibt es keinen Spiegel, es lüde nur jede Notiz neu hoch.
+    if configured_target(&app)?.is_some_and(|c| e2ee::status(&app, &c).encrypted) {
+        return Ok(());
+    }
+    local_store::queue_upload(&app, |status| status == SyncStatus::Synced)?;
     scheduler::trigger_sync(&app);
     Ok(())
 }
@@ -1223,29 +1215,32 @@ async fn backfill_markdown(app: AppHandle) -> Result<()> {
 /// durch den Inhalt des neuen Ziels ersetzen. Prüft zuerst die Erreichbarkeit (Guard); ein leeres
 /// neues Ziel ist kein Fehler. Läuft exklusiv zum Scheduler-Sync und kehrt erst nach dem
 /// vollständigen Download zurück (Race-Fix: das Frontend darf erst danach schließen/neu laden).
+///
+/// `secret`: Passphrase oder Recovery-Code, wenn das neue Ziel verschlüsselt ist ([`e2ee_check`]).
 #[tauri::command]
-async fn replace_with_new_target(
+async fn replace_with_new_target<R: Runtime>(
     url: String,
     username: String,
     password: String,
     sync_folder: Option<String>,
-    app: AppHandle,
+    secret: Option<String>,
+    app: AppHandle<R>,
     device_id_state: State<'_, DeviceIdState>,
     state: State<'_, WebDavState>,
     sync_lock: State<'_, SyncLockState>,
 ) -> Result<()> {
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
-    if !client
-        .test_connection(markdown_export_enabled(&app))
-        .await?
-    {
-        return Err(AppError::NotConnected);
-    }
-    // Verschlüsseltes Ziel: ablehnen, bevor lokal etwas gelöscht wird. Danach käme sonst
-    // „keine Notizen auf dem Server" heraus, mit leerem lokalen Stand. Prüffehler ebenso.
-    if client.e2ee_active().await? {
-        return Err(AppError::E2eeBlocked);
+    e2ee::check_connection(&client, &app, markdown_export_enabled(&app)).await?;
+    // Verschlüsseltes Ziel ohne passenden Schlüssel: ablehnen, bevor lokal etwas gelöscht wird.
+    // Danach käme sonst „keine Notizen auf dem Server" heraus, mit leerem lokalen Stand.
+    // Prüffehler ebenso.
+    let unlocked = match secret {
+        Some(secret) => e2ee::unlock(&client, secret).await?,
+        None => None,
+    };
+    if unlocked.is_none() {
+        e2ee::open_target(&client, &app).await?;
     }
 
     let _guard = sync_lock.0.lock().await;
@@ -1254,7 +1249,10 @@ async fn replace_with_new_target(
     local_store::clear_all_folders(&app);
     local_store::reset_local_only_reconciled(&app);
     sync_queue::clear_all(&app);
-    sync_engine::clear_etags(&app);
+    sync_engine::clear_bases(&app);
+    if let Some(unlocked) = unlocked {
+        unlocked.adopt(&app, &sync_engine::Bases::default())?;
+    }
 
     {
         let mut lock = lock_recover(&state.0);
@@ -1279,36 +1277,79 @@ async fn md_mirror_exists(
     client.md_mirror_exists().await
 }
 
-/// Banner-Zustand ohne Request (auch offline nach Neustart): gesperrt, solange die vom Sync
-/// gespeicherte Marker-URL zur aktuellen Konfiguration passt.
-#[tauri::command]
-async fn sync_blocked(app: AppHandle) -> Result<bool> {
-    let Some(stored) = sync_engine::e2ee_blocked_marker(&app) else {
-        return Ok(false);
-    };
-    let store = app
-        .store("settings.json")
-        .map_err(|e| AppError::StorageError(e.to_string()))?;
+/// Client für das gespeicherte Ziel, nur für seine URLs. Geht auch ohne Verbindung.
+fn configured_target(app: &AppHandle<impl Runtime>) -> Result<Option<WebDavClient>> {
+    let store = app.store("settings.json")?;
     let get = |key: &str| store.get(key).and_then(|v| v.as_str().map(String::from));
     let Some(url) = get("server_url") else {
-        return Ok(false);
+        return Ok(None);
     };
     let folder = get("sync_folder").unwrap_or_else(|| "notes".to_string());
-    let current = WebDavClient::new(&url, "", "", &folder)?.e2ee_marker_url();
-    Ok(stored == current)
+    WebDavClient::new(&url, "", "", &folder).map(Some)
 }
 
-/// Für die Verbindungstest-Meldung: ist der Zielordner Ende-zu-Ende verschlüsselt?
+/// Verschlüsselung des gespeicherten Ziels, Stand des letzten Syncs. Ohne Request.
 #[tauri::command]
-async fn e2ee_active(
+async fn e2ee_status(app: AppHandle) -> Result<e2ee::Status> {
+    Ok(configured_target(&app)?.map_or_else(e2ee::Status::default, |c| e2ee::status(&app, &c)))
+}
+
+/// Mit Passphrase oder Recovery-Code entsperren. Danach lädt das Frontend neu und synchronisiert.
+#[tauri::command]
+async fn join_encryption(
+    secret: String,
+    app: AppHandle,
+    state: State<'_, WebDavState>,
+    sync_lock: State<'_, SyncLockState>,
+) -> Result<()> {
+    let client = lock_recover(&state.0).clone();
+    let client = client.ok_or(AppError::NotConnected)?;
+    let _guard = sync_lock.0.lock().await;
+    e2ee::join(&client, &app, secret).await
+}
+
+/// Für die Rückfrage vor [`leave_encryption`]: liegen noch verschlüsselte Notizen auf dem Server?
+#[tauri::command]
+async fn encrypted_notes_left(state: State<'_, WebDavState>) -> Result<bool> {
+    let client = lock_recover(&state.0).clone();
+    let client = client.ok_or(AppError::NotConnected)?;
+    client.encrypted_notes_left().await
+}
+
+/// Unverschlüsselt weiter, nachdem anderswo ausgeschaltet wurde. Nur nach Rückfrage.
+#[tauri::command]
+async fn leave_encryption(
+    app: AppHandle,
+    state: State<'_, WebDavState>,
+    sync_lock: State<'_, SyncLockState>,
+) -> Result<()> {
+    let client = lock_recover(&state.0).clone();
+    let client = client.ok_or(AppError::NotConnected)?;
+    let _guard = sync_lock.0.lock().await;
+    e2ee::leave(&client, &app, markdown_export_enabled(&app)).await
+}
+
+/// Wie [`e2ee_status`] für ein noch nicht gespeichertes Ziel, frisch vom Server: für Verbindungstest
+/// und Zielwechsel.
+#[tauri::command]
+async fn e2ee_check<R: Runtime>(
     url: String,
     username: String,
     password: String,
     sync_folder: Option<String>,
-) -> Result<bool> {
+    app: AppHandle<R>,
+) -> Result<e2ee::Status> {
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
-    client.e2ee_active().await
+    let (encrypted, blocked) = match e2ee::open_target(&client, &app).await {
+        Ok(target) => (target.encrypted(), None),
+        Err(e) => (false, Some(e.e2ee_why().ok_or(e)?.to_string())),
+    };
+    Ok(e2ee::Status {
+        blocked,
+        encrypted,
+        undecryptable: 0,
+    })
 }
 
 /// Letzte lokale Aktivitätsprotokoll-Einträge, neueste zuerst (Tail-Read, kein Voll-Laden).
@@ -1452,7 +1493,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -1519,7 +1559,7 @@ pub fn run() {
             // Einmalige Migration: Upgrade von einer Version ohne Offline-Modus.
             // Fehlt der offline_mode-Key, aber Credentials sind vorhanden, war der Nutzer
             // vorher online → online lassen (sonst erscheint die Notizliste nach dem Update leer).
-            if let Ok(store) = app.store("settings.json") {
+            if let Ok(store) = app.handle().store("settings.json") {
                 let has_offline_key = store.get("offline_mode").is_some();
                 let has_credentials = store.get("server_url").is_some();
                 if !has_offline_key && has_credentials {
@@ -1532,7 +1572,7 @@ pub fn run() {
             scheduler::spawn(app.handle().clone(), notify.clone());
 
             // Minimize-to-tray und Autostart aus gespeicherten Settings laden
-            if let Ok(store) = app.store("settings.json") {
+            if let Ok(store) = app.handle().store("settings.json") {
                 let minimize = store
                     .get("minimize_to_tray")
                     .and_then(|v| v.as_bool())
@@ -1717,8 +1757,11 @@ pub fn run() {
             replace_with_new_target,
             backfill_markdown,
             md_mirror_exists,
-            sync_blocked,
-            e2ee_active,
+            e2ee_status,
+            join_encryption,
+            encrypted_notes_left,
+            leave_encryption,
+            e2ee_check,
             list_activity_log,
             clear_activity_log,
             show_main_window,

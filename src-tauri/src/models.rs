@@ -217,6 +217,28 @@ impl Note {
         sorted(self) != sorted(other)
     }
 
+    /// Fingerabdruck von Titel und Inhalt, dieselbe Formel wie Androids `Note.textHash`. Ohne alles, was
+    /// Verschieben, Anheften und Papierkorb ändern. Bleibt auf dem Gerät.
+    pub fn text_hash(&self) -> String {
+        use sha2::Digest;
+        let (kind, body) = if self.note_type == NoteType::Checklist {
+            let mut items: Vec<&ChecklistItem> = self.checklist_items.iter().flatten().collect();
+            items.sort_by_key(|i| i.order);
+            let line = |i: &&ChecklistItem| {
+                let level = i.extra.get("indentationLevel").and_then(|v| v.as_i64());
+                format!("{} {} {}", i.is_checked, level.unwrap_or(0), i.text)
+            };
+            let lines: Vec<String> = items.iter().map(line).collect();
+            ("CHECKLIST", lines.join("\n"))
+        } else {
+            ("TEXT", self.content.trim().to_string())
+        };
+        hex::encode(sha2::Sha256::digest(format!(
+            "{kind}\n{}\n{body}",
+            self.title
+        )))
+    }
+
     /// Erstellt eine neue Checklisten-Notiz
     pub fn new_checklist(title: String, device_id: String) -> Self {
         let mut note = Self::new(title, device_id);
@@ -816,5 +838,29 @@ mod tests {
         assert!(!a.content_differs(&b));
         b.content = "neu".into();
         assert!(a.content_differs(&b));
+    }
+
+    /// Werte unabhängig in Python gerechnet, aus der Formel von Androids `Note.textHash`.
+    #[test]
+    fn test_text_hash_matches_the_android_formula() {
+        let mut text = Note::new("Titel ü".into(), "d".into());
+        text.content = "  Zeile 1\nZeile 2\n".into();
+        text.folder_name = Some("Work".into());
+        assert_eq!(
+            text.text_hash(),
+            "e00807dbb4d7579651dda169ffa17a1790d69c943f88fe5a5623b57f911fb7a9"
+        );
+        let list: Note = serde_json::from_value(serde_json::json!({
+            "id": "x", "title": "Einkauf", "content": "egal", "createdAt": 1, "updatedAt": 1,
+            "deviceId": "d", "noteType": "CHECKLIST", "checklistItems": [
+                { "id": "b", "text": "Brot", "isChecked": true, "order": 1, "indentationLevel": 1 },
+                { "id": "a", "text": "Milch", "isChecked": false, "order": 0 }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            list.text_hash(),
+            "8dbf11183dc28f7b7f4f3151e4a71eb7d916841df08fa1f7b3ca8c71ddfb7d11"
+        );
     }
 }

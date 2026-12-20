@@ -1,10 +1,16 @@
 //! Ganze Sync-Zyklen: der echte `run_sync` und die echten Tauri-Commands gegen einen WebDAV im
 //! Speicher. Gegenstück zu Androids `SyncHarness.kt`/`FakeWebDav`, die Szenarien sind von dort.
 
+use crate::activity_log::{self, Op};
+use crate::error::AppError;
 use crate::models::{Note, SyncStatus};
-use crate::sync_engine::{run_sync, SyncSummary};
+use crate::store::StoreExt;
+use crate::sync_engine::{load_bases, run_sync, save_bases, SyncSummary};
 use crate::webdav::WebDavClient;
-use crate::{local_store, WebDavState, TRASH_RETENTION_MS};
+use crate::{
+    assets, crypto, e2ee, local_store, DeviceIdState, SyncLockState, WebDavState,
+    TRASH_RETENTION_MS,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,6 +33,8 @@ struct Dav {
     forced: HashMap<String, u16>,
     /// Läuft einmalig, während das nächste PUT einer Notiz unterwegs ist.
     during_put: Option<Hook>,
+    /// Ebenso beim nächsten GET einer Notiz.
+    during_get: Option<Hook>,
     requests: Vec<String>,
     etag_counter: u32,
 }
@@ -54,7 +62,13 @@ impl Dav {
         let children = self.dirs.iter().chain(self.files.keys());
         for p in children.filter(|p| *p == path || parent_of(p) == path) {
             let props = match self.files.get(p) {
-                Some((_, etag)) => format!("<d:resourcetype/><d:getetag>{etag}</d:getetag>"),
+                // Alt genug für die Bild-Aufräumung (72 h).
+                Some((_, etag)) => format!(
+                    "<d:resourcetype/><d:getetag>{etag}</d:getetag>\
+                     <d:getlastmodified>Mon, 01 Jan 2024 00:00:00 GMT</d:getlastmodified>",
+                    // Wie Nextcloud: hier als Entität, in der PUT-Antwort roh.
+                    etag = etag.replace('"', "&quot;")
+                ),
                 None => "<d:resourcetype><d:collection/></d:resourcetype>".to_string(),
             };
             xml += &format!(
@@ -79,12 +93,19 @@ impl Respond for FakeDav {
             return ResponseTemplate::new(*code);
         }
         match req.method.as_str() {
-            "GET" => match dav.files.get(path) {
-                Some((body, etag)) => ResponseTemplate::new(200)
-                    .set_body_bytes(body.clone())
-                    .insert_header("ETag", etag.as_str()),
-                None => ResponseTemplate::new(404),
-            },
+            "GET" => {
+                if is_note_path(path) {
+                    if let Some(hook) = dav.during_get.take() {
+                        hook();
+                    }
+                }
+                match dav.files.get(path) {
+                    Some((body, etag)) => ResponseTemplate::new(200)
+                        .set_body_bytes(body.clone())
+                        .insert_header("ETag", etag.as_str()),
+                    None => ResponseTemplate::new(404),
+                }
+            }
             "PUT" => {
                 if is_note_path(path) {
                     if let Some(hook) = dav.during_put.take() {
@@ -129,12 +150,14 @@ impl Respond for FakeDav {
     }
 }
 
-/// `/notes/….json` einer Notiz, nicht `folders.json` oder `deletions.json`.
+/// `….json` einer Notiz in `/notes/` oder `/notes-e2ee/`, nicht `folders.json`, `deletions.json`
+/// oder `e2ee.json`.
 fn is_note_path(path: &str) -> bool {
-    path.starts_with("/notes/")
+    (path.starts_with("/notes/") || path.starts_with("/notes-e2ee/"))
         && path.ends_with(".json")
         && !path.ends_with("/folders.json")
         && !path.ends_with("/deletions.json")
+        && path != MARKER
 }
 
 struct Server {
@@ -208,21 +231,30 @@ impl Device {
     /// Verbunden wie nach `connect`: Verzeichnisse angelegt, erster Sync gelaufen. Der ist
     /// Voraussetzung für Ordner-Tests, `reconcile_local_only` läuft nur dort.
     async fn connected_to(server: &Server) -> Self {
+        Self::connected_with(server, None).await
+    }
+
+    /// `key`: Masterkey, den dieses Gerät für den verschlüsselten Ordner schon gespeichert hat.
+    async fn connected_with(server: &Server, key: Option<&[u8]>) -> Self {
         let dir = std::env::temp_dir().join(format!("simple-notes-test-{}", uuid::Uuid::new_v4()));
         let mut ctx = mock_context(noop_assets());
         // Tauri hängt den Identifier an den Datenordner des Nutzers. `Path::join` mit einem
         // absoluten Pfad ersetzt den Anfang: so landet alles im Temp-Ordner.
         ctx.config_mut().identifier = dir.to_string_lossy().into_owned();
-        let app = mock_builder()
-            .plugin(tauri_plugin_store::Builder::default().build())
-            .build(ctx)
-            .unwrap();
+        let app = mock_builder().build(ctx).unwrap();
         // Vor dem ersten Schreiben: niemals in echte Nutzerdaten.
         assert_eq!(app.path().app_data_dir().unwrap(), dir);
 
         let client = WebDavClient::new(&server.http.uri(), "u", "p", "notes").unwrap();
-        assert!(client.test_connection(false).await.unwrap());
         app.manage(WebDavState(Mutex::new(Some(client.clone()))));
+        app.manage(DeviceIdState(Mutex::new(None)));
+        app.manage(SyncLockState(tokio::sync::Mutex::new(())));
+        if let Some(key) = key {
+            e2ee::save_key(app.handle(), &client.e2ee_marker_url(), key).unwrap();
+        }
+        e2ee::check_connection(&client, app.handle(), false)
+            .await
+            .unwrap();
         let device = Self { app, client, dir };
         device.sync().await;
         device
@@ -274,6 +306,39 @@ impl Device {
         tick();
         let state = self.app.state::<WebDavState>();
         crate::resolve_conflict(id.to_string(), resolution.to_string(), self.handle(), state).await
+    }
+
+    async fn join(&self, secret: &str) -> crate::error::Result<()> {
+        e2ee::join(&self.client, self.app.handle(), secret.to_string()).await
+    }
+
+    async fn leave(&self) -> crate::error::Result<()> {
+        e2ee::leave(&self.client, self.app.handle(), false).await
+    }
+
+    /// „Nicht mitnehmen" beim Wechsel zu diesem Server.
+    async fn replace_with(&self, to: &Server, secret: Option<&str>) -> crate::error::Result<()> {
+        crate::replace_with_new_target(
+            to.http.uri(),
+            "u".to_string(),
+            "p".to_string(),
+            None,
+            secret.map(str::to_string),
+            self.handle(),
+            self.app.state(),
+            self.app.state(),
+            self.app.state(),
+        )
+        .await
+    }
+
+    fn set_setting(&self, key: &str, value: impl Into<serde_json::Value>) {
+        let settings = self.app.handle().store("settings.json").unwrap();
+        settings.set(key, value);
+    }
+
+    fn e2ee_status(&self) -> e2ee::Status {
+        e2ee::status(self.app.handle(), &self.client)
     }
 
     fn find(&self, id: &str) -> Option<Note> {
@@ -540,13 +605,1205 @@ async fn failing_shared_files_are_not_overwritten() {
 async fn an_encrypted_folder_is_never_touched() {
     let (server, a, _b, id) = shared_note(None).await;
     let marker = br#"{"format":"simple-notes-e2ee","version":1}"#;
-    server.dav().put("/notes-e2ee/e2ee.json", marker.to_vec());
+    server.dav().put(MARKER, marker.to_vec());
     a.edit(&id, "must not leave this device").await;
     server.dav().requests.clear();
 
-    assert!(a.sync().await.e2ee_blocked);
+    let blocked = a.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeBlocked)));
     assert_eq!(server.dav().requests, ["GET /notes-e2ee/e2ee.json"]);
     assert_eq!(a.get(&id).sync_status, SyncStatus::Pending);
+}
+
+// ── Verschlüsselter Ordner ───────────────────────────────────────────────────
+
+const MARKER: &str = "/notes-e2ee/e2ee.json";
+const IMAGE: &str = "0123456789abcdef.png";
+
+/// Marker und Masterkey aus den Testvektoren, die auch Android prüft.
+fn vector_marker() -> (Vec<u8>, Vec<u8>) {
+    let all: serde_json::Value =
+        serde_json::from_str(include_str!("../testdata/e2ee-vectors.json")).unwrap();
+    let case = &all["marker"];
+    let key = hex::decode(case["masterKey"].as_str().unwrap()).unwrap();
+    (case["json"].to_string().into_bytes(), key)
+}
+
+/// Ordner, den Android schon verschlüsselt hat, und zwei Geräte mit Schlüssel.
+async fn two_encrypted_devices() -> (Server, Device, Device, Vec<u8>) {
+    let server = Server::start().await;
+    let (marker, key) = vector_marker();
+    for dir in ["/notes/", "/notes-e2ee/", "/notes-e2ee-assets/"] {
+        server.dav().dirs.insert(dir.to_string());
+    }
+    server.dav().put(MARKER, marker);
+    let a = Device::connected_with(&server, Some(&key)).await;
+    let b = Device::connected_with(&server, Some(&key)).await;
+    (server, a, b, key)
+}
+
+async fn shared_encrypted_note(
+    folder: Option<&str>,
+) -> (Server, Device, Device, String, String, Vec<u8>) {
+    let (server, a, b, key) = two_encrypted_devices().await;
+    if let Some(f) = folder {
+        a.create_folder(f, false).await;
+    }
+    let id = a.write("Note", folder).await;
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(b.get(&id).sync_status, SyncStatus::Synced);
+    assert_eq!(b.get(&id).folder_name.as_deref(), folder);
+    server.take_writes();
+    let path = format!("/notes-e2ee/{id}.json");
+    assert_eq!(server.notes(), [path.clone()]);
+    (server, a, b, id, path, key)
+}
+
+#[tokio::test]
+async fn an_encrypted_folder_round_trips_without_any_plaintext() {
+    let (server, a, b, _key) = two_encrypted_devices().await;
+    // Auch mit eingeschaltetem Markdown-Export verlässt kein Klartext das Gerät.
+    let settings = a.app.handle().store("settings.json").unwrap();
+    settings.set("markdown_export", true);
+    a.create_folder("Secret folder", false).await;
+    assets::save_asset(a.app.handle(), IMAGE, b"secret pixels").unwrap();
+    let id = a.write("Secret title", Some("Secret folder")).await;
+    a.edit(&id, &format!("secret text ![x](.assets/{IMAGE})"))
+        .await;
+    let gone = a.write("Secret and short-lived", None).await;
+    a.sync().await;
+    crate::delete_note_permanent(gone, a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+
+    let note = b.get(&id);
+    assert_eq!(note.title, "Secret title");
+    assert_eq!(note.folder_name.as_deref(), Some("Secret folder"));
+    assert_eq!(b.folders().await, ["Secret folder"]);
+    let image = assets::asset_path(b.app.handle(), IMAGE).unwrap();
+    assert_eq!(std::fs::read(image).unwrap(), b"secret pixels");
+
+    let dav = server.dav();
+    let files: Vec<&str> = dav.files.keys().map(String::as_str).collect();
+    let image_path = format!("/notes-e2ee-assets/{IMAGE}");
+    let note_path = format!("/notes-e2ee/{id}.json");
+    let mut expected = vec![
+        image_path.as_str(),
+        "/notes-e2ee/deletions.json",
+        MARKER,
+        "/notes-e2ee/folders.json",
+        note_path.as_str(),
+    ];
+    expected.sort_unstable();
+    assert_eq!(files, expected);
+    for (path, (body, _)) in dav.files.iter().filter(|(p, _)| *p != MARKER) {
+        assert!(body.starts_with(b"SNC1"), "{path} is not encrypted");
+    }
+    assert!(
+        dav.requests
+            .iter()
+            .all(|r| !r.contains("ecret") && !r.contains("/notes-md")),
+        "{:?}",
+        dav.requests
+    );
+    drop(dav);
+
+    server.take_writes();
+    for device in [&a, &b] {
+        device.sync().await;
+    }
+    assert_eq!(server.take_writes(), [""; 0]);
+}
+
+/// Gefahr 5: alter und neuer Platz sind dieselbe Datei, das Aufräumen darf sie nicht löschen.
+#[tokio::test]
+async fn moving_and_renaming_never_deletes_the_encrypted_file() {
+    let (server, a, b, id, path, _key) = shared_encrypted_note(None).await;
+    a.create_folder("Work", false).await;
+    a.move_to(&id, Some("Work")).await;
+    a.sync().await;
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(b.get(&id).folder_name.as_deref(), Some("Work"));
+
+    tick();
+    crate::rename_folder("Work".into(), "Job".into(), a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(b.get(&id).folder_name.as_deref(), Some("Job"));
+    assert_eq!(b.folders().await, ["Job"]);
+
+    a.delete_folder("Job", true).await;
+    a.sync().await;
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(b.get(&id).folder_name, None);
+    assert!(b.get(&id).trashed_at.is_none());
+    assert_eq!(b.folders().await, [""; 0]);
+
+    assert_eq!(server.notes(), [path]);
+    let writes = server.take_writes();
+    assert!(
+        writes.iter().all(|w| w.starts_with("PUT /notes-e2ee/")),
+        "{writes:?}"
+    );
+}
+
+/// Alle Ordner sind dort dieselbe Wurzel: ein Listing je Lauf und eins vor dem Hochladen.
+#[tokio::test]
+async fn encrypted_uploads_from_many_folders_list_the_server_once() {
+    let (server, a, _b, id, _path, _key) = shared_encrypted_note(None).await;
+    let mut ids = vec![id];
+    for folder in ["Work", "Home", "Trips"] {
+        a.create_folder(folder, false).await;
+        ids.push(a.write(folder, Some(folder)).await);
+    }
+    a.sync().await;
+    for id in &ids {
+        a.edit(id, "changed").await;
+    }
+    server.dav().requests.clear();
+    assert_eq!(a.sync().await.notes_uploaded, 4);
+    let requests = std::mem::take(&mut server.dav().requests);
+    let listings = requests
+        .iter()
+        .filter(|r| *r == "PROPFIND /notes-e2ee/")
+        .count();
+    assert_eq!(listings, 2, "{requests:?}");
+}
+
+#[tokio::test]
+async fn a_local_only_folder_takes_the_note_off_the_encrypted_server() {
+    let (server, a, b, id, path, _key) = shared_encrypted_note(None).await;
+    let other = a.write("Other", None).await;
+    a.sync().await;
+    a.create_folder("Private", true).await;
+    a.move_to(&id, Some("Private")).await;
+    a.sync().await;
+    assert_eq!(server.notes(), [format!("/notes-e2ee/{other}.json")]);
+    assert!(a.get(&id).trashed_at.is_none());
+
+    a.move_to(&id, None).await;
+    a.sync().await;
+    a.sync().await;
+    assert!(server.notes().contains(&path));
+    b.sync().await;
+    assert!(b.get(&id).trashed_at.is_none());
+}
+
+#[tokio::test]
+async fn encrypted_edits_on_both_devices_are_one_conflict_and_lose_nothing() {
+    let (server, a, b, id, path, _key) = shared_encrypted_note(Some("Work")).await;
+    a.edit(&id, "from A").await;
+    b.edit(&id, "from B").await;
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(b.get(&id).sync_status, SyncStatus::Conflict);
+    assert_eq!(b.get(&id).content, "from B");
+    let note_writes = server
+        .take_writes()
+        .into_iter()
+        .filter(|w| w.contains(&path));
+    assert_eq!(note_writes.count(), 1);
+
+    b.resolve(&id, "use_server").await.unwrap();
+    let resolved = b.get(&id);
+    assert_eq!(resolved.content, "from A");
+    assert_eq!(resolved.folder_name.as_deref(), Some("Work"));
+    assert_eq!(resolved.sync_status, SyncStatus::Synced);
+}
+
+#[tokio::test]
+async fn files_that_do_not_decrypt_are_left_alone() {
+    let (server, a, b, id, path, key) = shared_encrypted_note(Some("Work")).await;
+    assets::save_asset(a.app.handle(), IMAGE, b"pixels").unwrap();
+    let with_image = a.write("Image", None).await;
+    a.edit(&with_image, &format!("![x](.assets/{IMAGE})")).await;
+    let gone = a.write("Short-lived", None).await;
+    a.sync().await;
+    crate::delete_note_permanent(gone, a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+
+    // Vertauscht, abgeschnitten, Klartext: nichts davon gehört zu diesem Dateinamen.
+    let swapped = crypto::seal(&key, "note:other", b"{}").unwrap();
+    let broken = [
+        (path.clone(), swapped.clone()),
+        (format!("/notes-e2ee/{with_image}.json"), b"SNC1".to_vec()),
+        ("/notes-e2ee/folders.json".to_string(), b"[]".to_vec()),
+        ("/notes-e2ee/deletions.json".to_string(), swapped),
+    ];
+    for (path, body) in &broken {
+        server.dav().put(path, body.clone());
+    }
+    b.create_folder("Only B", false).await;
+    let new = b.write("New", None).await;
+    b.sync().await;
+    b.sync().await;
+
+    for (path, body) in &broken {
+        assert_eq!(&server.dav().files[path].0, body, "{path} was overwritten");
+    }
+    assert!(b.get(&id).trashed_at.is_none());
+    assert_eq!(b.get(&id).content, "Note text");
+    assert!(b.find(&with_image).is_none());
+    assert!(server.notes().contains(&format!("/notes-e2ee/{new}.json")));
+    // B kennt die Notiz mit dem Bild nicht, also darf B das Bild nicht für verwaist halten.
+    let image_path = format!("/notes-e2ee-assets/{IMAGE}");
+    assert!(server.dav().files.contains_key(&image_path));
+}
+
+#[tokio::test]
+async fn an_image_that_does_not_decrypt_is_not_saved() {
+    let (server, a, b, _key) = two_encrypted_devices().await;
+    let image_path = format!("/notes-e2ee-assets/{IMAGE}");
+    server.dav().put(&image_path, b"not a container".to_vec());
+    let id = a.write("Image", None).await;
+    a.edit(&id, &format!("![x](.assets/{IMAGE})")).await;
+    a.sync().await;
+    b.sync().await;
+    assert!(b.find(&id).is_some());
+    for device in [&a, &b] {
+        assert!(!assets::is_cached(device.app.handle(), IMAGE));
+    }
+    assert!(server.dav().files.contains_key(&image_path));
+}
+
+#[tokio::test]
+async fn a_device_with_a_key_never_falls_back_to_plaintext() {
+    let (server, a, b, id, _path, key) = shared_encrypted_note(None).await;
+    let (marker, _) = vector_marker();
+
+    // Marker weg: anderswo ausgeschaltet oder vom Serverbetreiber gelöscht.
+    server.dav().files.remove(MARKER);
+    a.edit(&id, "must stay here").await;
+    let blocked = a.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeMarkerGone)));
+    assert!(matches!(
+        a.resolve(&id, "use_server").await,
+        Err(AppError::E2eeMarkerGone)
+    ));
+    assert_eq!(server.take_writes(), [""; 0]);
+
+    // Marker zurück: es geht von selbst weiter.
+    server.dav().put(MARKER, marker);
+    assert!(a.sync().await.gate_error.is_none());
+    b.sync().await;
+    assert_eq!(b.get(&id).content, "must stay here");
+    server.take_writes();
+
+    // Schlüssel passt nicht mehr, weil anderswo neu eingerichtet wurde.
+    let target = a.client.e2ee_marker_url();
+    e2ee::save_key(a.app.handle(), &target, &[1; 32]).unwrap();
+    a.edit(&id, "sealed with the wrong key").await;
+    let blocked = a.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeBlocked)));
+
+    // Schlüsseldatei kaputt: Mit Marker hilft die Passphrase, ohne ist es nicht „kein Schlüssel".
+    std::fs::write(a.dir.join("e2ee_key.json"), "{").unwrap();
+    let blocked = a.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeBlocked)));
+    server.dav().files.remove(MARKER);
+    let blocked = a.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeMarkerGone)));
+    assert_eq!(server.take_writes(), [""; 0]);
+
+    // Schlüssel eines anderen Ziels zählt hier nicht.
+    e2ee::save_key(a.app.handle(), "http://other/notes-e2ee/e2ee.json", &key).unwrap();
+    server.dav().put(MARKER, vector_marker().0);
+    let blocked = a.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeBlocked)));
+    assert_eq!(server.take_writes(), [""; 0]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_key_file_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_server, a, _b, _key) = two_encrypted_devices().await;
+    let file = a.dir.join("e2ee_key.json");
+    // Auch beim Überschreiben einer zu offenen Datei.
+    std::fs::set_permissions(&file, PermissionsExt::from_mode(0o644)).unwrap();
+    e2ee::save_key(a.app.handle(), "target", &[1; 32]).unwrap();
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+// ── Beitritt ─────────────────────────────────────────────────────────────────
+
+const PASSPHRASE: &str = "Grüße aus Köln 🔐";
+const RECOVERY_CODE: &str = "7gtv 1s18 3vk6 4qge ktsy 6wdc";
+const LEDGER: &str = "/notes-e2ee/deletions.json";
+
+/// Wie Androids Migration: jede Notiz versiegelt in den neuen Ordner, die Löschliste zuletzt. Der
+/// Klartext bleibt liegen. Gibt das Handy zurück, das jetzt verschlüsselt synct.
+async fn phone_encrypts(server: &Server) -> Device {
+    let (marker, key) = vector_marker();
+    {
+        let mut dav = server.dav();
+        for dir in ["/notes-e2ee/", "/notes-e2ee-assets/"] {
+            dav.dirs.insert(dir.to_string());
+        }
+        dav.put(MARKER, marker);
+        let plain: Vec<(String, Vec<u8>)> = dav
+            .files
+            .iter()
+            .filter(|(p, _)| p.starts_with("/notes/"))
+            .map(|(p, (body, _))| (p["/notes/".len()..].to_string(), body.clone()))
+            .collect();
+        for (path, body) in plain
+            .iter()
+            .filter(|(p, _)| is_note_path(&format!("/notes/{p}")))
+        {
+            let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
+            let mut note: serde_json::Value = serde_json::from_slice(body).unwrap();
+            if !folder.is_empty() {
+                note["folderName"] = folder.into();
+            }
+            let context = crypto::note_context(file.trim_end_matches(".json"));
+            let sealed = crypto::seal(&key, &context, note.to_string().as_bytes()).unwrap();
+            dav.put(&format!("/notes-e2ee/{file}"), sealed);
+        }
+        let shared = |name: &str| {
+            plain
+                .iter()
+                .find(|(p, _)| p == name)
+                .map(|(_, b)| b.clone())
+        };
+        if let Some(folders) = shared("folders.json") {
+            let sealed = crypto::seal(&key, crypto::FOLDERS, &folders).unwrap();
+            dav.put("/notes-e2ee/folders.json", sealed);
+        }
+        let ledger = shared("deletions.json")
+            .unwrap_or_else(|| br#"{"version":1,"deletedNotes":[]}"#.to_vec());
+        let sealed = crypto::seal(&key, crypto::DELETIONS, &ledger).unwrap();
+        dav.put(LEDGER, sealed);
+    }
+    Device::connected_with(server, Some(&key)).await
+}
+
+/// Und wieder aus: Klartext frisch vom Handy, der verschlüsselte Ordner ist weg.
+fn phone_decrypts(server: &Server, phone: &Device) {
+    let mut dav = server.dav();
+    dav.files
+        .retain(|p, _| p.starts_with("/notes/") && !is_note_path(p));
+    dav.dirs.retain(|d| !d.starts_with("/notes-e2ee"));
+    for note in local_store::list_notes(phone.app.handle()) {
+        let dir = note.folder_name.as_ref().map(|f| format!("{f}/"));
+        let path = format!("/notes/{}{}.json", dir.unwrap_or_default(), note.id);
+        dav.dirs.insert(parent_of(&path));
+        dav.put(&path, serde_json::to_vec(&note).unwrap());
+    }
+}
+
+/// Alles, was ein abgebrochener Wechsel nicht verändern darf.
+fn local_state(device: &Device) -> (Vec<String>, usize, bool) {
+    let mut notes: Vec<String> = local_store::list_notes(device.app.handle())
+        .iter()
+        .map(|n| serde_json::to_string(n).unwrap())
+        .collect();
+    notes.sort();
+    let etags = load_bases(device.app.handle()).etags.len();
+    (notes, etags, device.dir.join("e2ee_key.json").exists())
+}
+
+fn conflicts(device: &Device) -> Vec<String> {
+    let notes = local_store::list_notes(device.app.handle());
+    let open = notes
+        .into_iter()
+        .filter(|n| n.sync_status == SyncStatus::Conflict);
+    open.map(|n| n.title).collect()
+}
+
+#[tokio::test]
+async fn joining_keeps_the_changes_of_both_sides() {
+    let server = Server::start().await;
+    let desktop = Device::connected_to(&server).await;
+    for folder in ["Work", "Home"] {
+        desktop.create_folder(folder, false).await;
+    }
+    let same = desktop.write("Same", Some("Work")).await;
+    let mine = desktop.write("Mine", None).await;
+    let theirs = desktop.write("Theirs", Some("Work")).await;
+    let both = desktop.write("Both", None).await;
+    let moved_there = desktop.write("Moved there", None).await;
+    let moved_here = desktop.write("Moved here", None).await;
+    let purged = desktop.write("Purged", None).await;
+    desktop.sync().await;
+
+    let phone = phone_encrypts(&server).await;
+    assert_eq!(phone.get(&same).folder_name.as_deref(), Some("Work"));
+    // Diese beiden ändert der Desktop zuerst, die Fassung auf dem Server ist also jünger.
+    desktop.edit(&moved_there, "desktop").await;
+    desktop.move_to(&moved_here, Some("Work")).await;
+    phone.edit(&theirs, "phone").await;
+    phone.edit(&both, "phone").await;
+    phone.move_to(&moved_there, Some("Home")).await;
+    phone.edit(&moved_here, "phone").await;
+    let only_phone = phone.write("Only phone", Some("Home")).await;
+    crate::delete_note_permanent(purged.clone(), phone.handle())
+        .await
+        .unwrap();
+    phone.sync().await;
+
+    desktop.edit(&mine, "desktop").await;
+    desktop.edit(&both, "desktop").await;
+    let only_desktop = desktop.write("Only desktop", Some("Work")).await;
+    let blocked = desktop.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeBlocked)));
+    assert_eq!(
+        desktop.e2ee_status().blocked.as_deref(),
+        Some("e2ee_active")
+    );
+
+    server.take_writes();
+    desktop.join(PASSPHRASE).await.unwrap();
+    assert_eq!(server.take_writes(), [""; 0], "joining only reads");
+    let status = desktop.e2ee_status();
+    assert!(status.encrypted && status.blocked.is_none());
+
+    for device in [&desktop, &phone, &desktop] {
+        assert!(device.sync().await.gate_error.is_none());
+    }
+    assert_eq!(conflicts(&desktop), ["Both"]);
+    assert_eq!(conflicts(&phone), [""; 0]);
+    assert_eq!(desktop.get(&both).content, "desktop");
+    assert_eq!(phone.get(&both).content, "phone");
+    let expected = [
+        (&same, "Same text", Some("Work")),
+        (&mine, "desktop", None),
+        (&theirs, "phone", Some("Work")),
+        (&moved_there, "desktop", Some("Home")),
+        (&moved_here, "phone", Some("Work")),
+        (&only_phone, "Only phone text", Some("Home")),
+        (&only_desktop, "Only desktop text", Some("Work")),
+    ];
+    for device in [&desktop, &phone] {
+        for (id, content, folder) in expected {
+            let note = device.get(id);
+            assert_eq!(note.content, content, "{}", note.title);
+            assert_eq!(note.folder_name.as_deref(), folder, "{}", note.title);
+            assert_eq!(note.sync_status, SyncStatus::Synced, "{}", note.title);
+            assert!(note.trashed_at.is_none(), "{}", note.title);
+        }
+    }
+    // Auf dem Handy endgültig gelöscht: wie bei jedem Sync, nicht wieder hochgeladen.
+    assert!(!server
+        .notes()
+        .contains(&format!("/notes-e2ee/{purged}.json")));
+    assert!(phone.find(&purged).is_none());
+    assert!(desktop
+        .find(&purged)
+        .is_none_or(|n| n.trashed_at.is_some() || n.sync_status == SyncStatus::DeletedOnServer));
+}
+
+/// Ein Desktop mit eigener Notiz, dazu eine vom Handy geänderte im verschlüsselten Ordner.
+async fn locked_desktop() -> (Server, Device, String) {
+    let (server, desktop, _b, id) = shared_note(None).await;
+    let phone = phone_encrypts(&server).await;
+    phone.edit(&id, "phone").await;
+    phone.sync().await;
+    desktop.write("Only desktop", None).await;
+    desktop.sync().await;
+    server.take_writes();
+    (server, desktop, id)
+}
+
+#[tokio::test]
+async fn a_wrong_secret_changes_nothing() {
+    let (server, desktop, _id) = locked_desktop().await;
+    let before = local_state(&desktop);
+    for secret in ["", "Grüße aus Köln", "0000 0000 0000 0000 0000 0000"] {
+        let result = desktop.join(secret).await;
+        assert!(matches!(result, Err(AppError::E2eeWrongSecret)), "{secret}");
+    }
+    assert_eq!(local_state(&desktop), before);
+    assert_eq!(server.take_writes(), [""; 0]);
+    let blocked = desktop.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeBlocked)));
+}
+
+#[tokio::test]
+async fn a_failed_join_changes_nothing() {
+    let (server, desktop, id) = locked_desktop().await;
+    let before = local_state(&desktop);
+    let path = format!("/notes-e2ee/{id}.json");
+    // Das andere Gerät ist noch nicht fertig.
+    let ledger = server.dav().files.remove(LEDGER).unwrap();
+    let result = desktop.join(PASSPHRASE).await;
+    assert!(matches!(result, Err(AppError::E2eeNotReady)), "{result:?}");
+    server.dav().files.insert(LEDGER.to_string(), ledger);
+    // Serverfehler mitten im Lesen.
+    for request in [
+        format!("GET {LEDGER}"),
+        format!("GET {path}"),
+        "PROPFIND /notes-e2ee/".into(),
+    ] {
+        server.fail(&request, 500);
+        assert!(desktop.join(PASSPHRASE).await.is_err(), "{request}");
+        server.recover();
+    }
+    // Eine Notiz, die sich nicht entschlüsseln lässt.
+    let good = server.dav().files[&path].clone();
+    server.dav().put(&path, b"SNC1 broken".to_vec());
+    let result = desktop.join(PASSPHRASE).await;
+    assert!(matches!(&result, Err(AppError::E2eeUnreadable(ids)) if *ids == id));
+    server.dav().files.insert(path, good);
+
+    assert_eq!(local_state(&desktop), before);
+    assert_eq!(server.take_writes(), [""; 0]);
+    let blocked = desktop.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeBlocked)));
+
+    desktop.join(RECOVERY_CODE).await.unwrap();
+    desktop.sync().await;
+    assert_eq!(desktop.get(&id).content, "phone");
+    assert_eq!(
+        server
+            .notes()
+            .iter()
+            .filter(|p| p.contains("-e2ee"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn joining_again_after_a_crash_keeps_conflicts_open() {
+    let (server, desktop, _b, both) = shared_note(None).await;
+    let mine = desktop.write("Mine", None).await;
+    let theirs = desktop.write("Theirs", None).await;
+    desktop.sync().await;
+    let phone = phone_encrypts(&server).await;
+    phone.edit(&both, "phone").await;
+    phone.edit(&theirs, "phone").await;
+    phone.sync().await;
+    desktop.edit(&both, "desktop").await;
+    desktop.edit(&mine, "desktop").await;
+    desktop.join(PASSPHRASE).await.unwrap();
+
+    // Alles außer dem Schlüssel war schon geschrieben.
+    std::fs::remove_file(desktop.dir.join("e2ee_key.json")).unwrap();
+    let blocked = desktop.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeBlocked)));
+    desktop.edit(&theirs, "desktop after phone").await;
+    desktop.join(PASSPHRASE).await.unwrap();
+    desktop.sync().await;
+    phone.sync().await;
+
+    assert_eq!(conflicts(&desktop), ["Note"]);
+    assert_eq!(desktop.get(&both).content, "desktop");
+    assert_eq!(phone.get(&both).content, "phone");
+    assert_eq!(phone.get(&mine).content, "desktop");
+    assert_eq!(phone.get(&theirs).content, "desktop after phone");
+}
+
+/// Kein Platz bei einer der drei Dateien: die alten bleiben heil, und ein neuer Versuch gelingt.
+#[tokio::test]
+async fn a_full_disk_while_joining_loses_nothing() {
+    for file in ["local", "sync_state", "e2ee_key"] {
+        let (server, desktop, _b, both) = shared_note(None).await;
+        let theirs = desktop.write("Theirs", None).await;
+        desktop.sync().await;
+        let phone = phone_encrypts(&server).await;
+        phone.edit(&both, "phone").await;
+        phone.edit(&theirs, "phone").await;
+        phone.sync().await;
+        desktop.edit(&both, "desktop").await;
+        let only_desktop = desktop.write("Only desktop", None).await;
+        desktop.sync().await;
+
+        let path = desktop.dir.join(file).with_extension("json");
+        let before = std::fs::read(&path).ok();
+        // Steht der neuen Datei im Weg.
+        let tmp = path.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let result = desktop.join(PASSPHRASE).await;
+        assert!(matches!(result, Err(AppError::StorageError(_))), "{file}");
+        assert_eq!(std::fs::read(&path).ok(), before, "{file}");
+        server.take_writes();
+        let blocked = desktop.sync().await.gate_error;
+        assert!(matches!(blocked, Some(AppError::E2eeBlocked)), "{file}");
+        assert_eq!(server.take_writes(), [""; 0], "{file}");
+
+        std::fs::remove_dir(&tmp).unwrap();
+        desktop.join(PASSPHRASE).await.unwrap();
+        desktop.sync().await;
+        phone.sync().await;
+        assert_eq!(conflicts(&desktop), ["Note"], "{file}");
+        assert_eq!(desktop.get(&both).content, "desktop", "{file}");
+        assert_eq!(phone.get(&both).content, "phone", "{file}");
+        assert_eq!(desktop.get(&theirs).content, "phone", "{file}");
+        assert_eq!(phone.get(&only_desktop).title, "Only desktop", "{file}");
+    }
+}
+
+#[tokio::test]
+async fn saving_to_a_full_disk_is_an_error() {
+    let server = Server::start().await;
+    let a = Device::connected_to(&server).await;
+    let id = a.write("Note", None).await;
+    let file = a.dir.join("local.json");
+    let before = std::fs::read(&file).unwrap();
+    std::fs::create_dir(a.dir.join("local.tmp")).unwrap();
+    let mut note = a.get(&id);
+    note.content = "does not fit".to_string();
+    let result = crate::save_note(note, a.handle()).await;
+    assert!(matches!(result, Err(AppError::StorageError(_))));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+#[tokio::test]
+async fn replacing_the_local_notes_with_an_encrypted_folder_asks_for_the_secret_first() {
+    let (encrypted, _a, _b, id) = shared_note(Some("Work")).await;
+    let _phone = phone_encrypts(&encrypted).await;
+    let (_plain, desktop, _c, old) = shared_note(None).await;
+    let before = local_state(&desktop);
+
+    let uri = encrypted.http.uri();
+    let args = || (uri.clone(), "u".to_string(), "p".to_string(), None);
+    let (url, user, password, folder) = args();
+    let state = crate::e2ee_check(url, user, password, folder, desktop.handle()).await;
+    assert_eq!(state.unwrap().blocked.as_deref(), Some("e2ee_active"));
+    let result = desktop.replace_with(&encrypted, None).await;
+    assert!(matches!(result, Err(AppError::E2eeBlocked)));
+    let result = desktop.replace_with(&encrypted, Some("wrong")).await;
+    assert!(matches!(result, Err(AppError::E2eeWrongSecret)));
+    let ledger = encrypted.dav().files.remove(LEDGER).unwrap();
+    let result = desktop.replace_with(&encrypted, Some(PASSPHRASE)).await;
+    assert!(matches!(result, Err(AppError::E2eeNotReady)));
+    encrypted.dav().files.insert(LEDGER.to_string(), ledger);
+    assert_eq!(local_state(&desktop), before);
+
+    encrypted.take_writes();
+    desktop
+        .replace_with(&encrypted, Some(PASSPHRASE))
+        .await
+        .unwrap();
+    assert!(desktop.find(&old).is_none());
+    assert_eq!(desktop.get(&id).folder_name.as_deref(), Some("Work"));
+    let writes = encrypted.take_writes();
+    let note_path = |r: &String| is_note_path(r.split_once(' ').unwrap().1);
+    assert!(!writes.iter().any(note_path), "{writes:?}");
+    let (url, user, password, folder) = args();
+    let state = crate::e2ee_check(url, user, password, folder, desktop.handle()).await;
+    let state = state.unwrap();
+    assert_eq!((state.blocked, state.encrypted), (None, true));
+}
+
+#[tokio::test]
+async fn joining_finds_the_shared_text_without_a_remembered_one() {
+    let (server, desktop, _b, mine) = shared_note(Some("Work")).await;
+    let theirs = desktop.write("Theirs", None).await;
+    let both = desktop.write("Both", None).await;
+    let replaced = desktop.write("Replaced", None).await;
+    desktop.sync().await;
+    let phone = phone_encrypts(&server).await;
+    for id in [&theirs, &both, &replaced] {
+        phone.edit(id, "phone").await;
+    }
+    phone.sync().await;
+    // Gesperrt, bevor die App sich Texte gemerkt hat. Angeheftet ist auch eine offene Änderung.
+    let mut bases = load_bases(desktop.app.handle());
+    bases.texts.clear();
+    save_bases(desktop.app.handle(), &bases);
+    desktop.edit(&mine, "desktop").await;
+    desktop.edit(&both, "desktop").await;
+    crate::pin_notes(
+        vec![theirs.clone(), replaced.clone()],
+        true,
+        desktop.handle(),
+    )
+    .await
+    .unwrap();
+    // Diese Klartextdatei ist nicht mehr die, auf der die Änderung aufsetzt.
+    let path = format!("/notes/{replaced}.json");
+    let body = server.dav().files[&path].0.clone();
+    server.dav().put(&path, body);
+
+    let in_the_editor = desktop.get(&theirs).updated_at;
+    desktop.join(PASSPHRASE).await.unwrap();
+    assert!(desktop.get(&theirs).updated_at > in_the_editor);
+    desktop.sync().await;
+    let mut open = conflicts(&desktop);
+    open.sort();
+    assert_eq!(open, ["Both", "Replaced"]);
+    assert_eq!(desktop.get(&mine).content, "desktop");
+    assert_eq!(desktop.get(&theirs).content, "phone");
+    assert_eq!(desktop.get(&theirs).is_pinned, Some(true));
+}
+
+#[tokio::test]
+async fn an_edit_while_joining_is_kept() {
+    for phone_edits in [false, true] {
+        let (server, desktop, _b, id) = shared_note(None).await;
+        let phone = phone_encrypts(&server).await;
+        if phone_edits {
+            phone.edit(&id, "phone").await;
+            phone.sync().await;
+        }
+        let (app, note_id) = (desktop.handle(), id.clone());
+        server.dav().during_get = Some(Box::new(move || {
+            let mut note = local_store::get_note(&app, &note_id).unwrap();
+            note.content = "typed while joining".to_string();
+            note.updated_at = chrono::Utc::now().timestamp_millis();
+            note.content_updated_at = Some(note.updated_at);
+            note.sync_status = SyncStatus::Pending;
+            local_store::put_note(&app, &note);
+        }));
+        desktop.join(PASSPHRASE).await.unwrap();
+        desktop.sync().await;
+        let note = desktop.get(&id);
+        assert_eq!(note.content, "typed while joining");
+        let expected = if phone_edits {
+            SyncStatus::Conflict
+        } else {
+            SyncStatus::Synced
+        };
+        assert_eq!(note.sync_status, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_local_only_folder_stays_out_of_the_join() {
+    let (server, desktop, _b, _id) = shared_note(None).await;
+    desktop.create_folder("Private", true).await;
+    let private = desktop.write("Private", Some("Private")).await;
+    let _phone = phone_encrypts(&server).await;
+    desktop.join(PASSPHRASE).await.unwrap();
+    desktop.sync().await;
+    assert_eq!(desktop.get(&private).sync_status, SyncStatus::LocalOnly);
+    assert!(!server.notes().iter().any(|p| p.contains(&private)));
+}
+
+// ── Anderswo ausgeschaltet ───────────────────────────────────────────────────
+
+/// Desktop ist beigetreten, eine gemeinsame Notiz in `Work`.
+async fn joined_desktop() -> (Server, Device, Device, String) {
+    let (server, desktop, _b, id) = shared_note(Some("Work")).await;
+    let phone = phone_encrypts(&server).await;
+    desktop.join(PASSPHRASE).await.unwrap();
+    desktop.sync().await;
+    (server, desktop, phone, id)
+}
+
+#[tokio::test]
+async fn leaving_keeps_the_changes_of_both_sides() {
+    let (server, desktop, phone, id) = joined_desktop().await;
+    let mine = desktop.write("Mine", None).await;
+    let moved = desktop.write("Moved", Some("Work")).await;
+    let moved_twice = desktop.write("Moved twice", Some("Work")).await;
+    desktop.sync().await;
+    phone.sync().await;
+    phone.edit(&id, "phone").await;
+    phone.create_folder("Home", false).await;
+    phone.move_to(&moved_twice, Some("Home")).await;
+    phone.sync().await;
+    phone_decrypts(&server, &phone);
+
+    desktop.edit(&mine, "desktop").await;
+    desktop.move_to(&moved, None).await;
+    desktop.move_to(&moved_twice, None).await;
+    let only_desktop = desktop.write("Only desktop", None).await;
+    let blocked = desktop.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeMarkerGone)));
+    assert_eq!(
+        desktop.e2ee_status().blocked.as_deref(),
+        Some("e2ee_marker_gone")
+    );
+    assert!(!desktop.client.encrypted_notes_left().await.unwrap());
+
+    desktop.leave().await.unwrap();
+    assert_eq!(desktop.e2ee_status(), e2ee::Status::default());
+    assert!(!desktop.dir.join("e2ee_key.json").exists());
+    desktop.sync().await;
+    desktop.sync().await;
+
+    assert_eq!(conflicts(&desktop), [""; 0]);
+    assert_eq!(desktop.get(&id).content, "phone");
+    let mut expected = [
+        format!("/notes/Work/{id}.json"),
+        format!("/notes/{mine}.json"),
+        format!("/notes/{moved}.json"),
+        format!("/notes/{moved_twice}.json"),
+        format!("/notes/{only_desktop}.json"),
+    ];
+    expected.sort();
+    assert_eq!(server.notes(), expected);
+    assert_eq!(
+        server.note_at(&format!("/notes/{mine}.json")).content,
+        "desktop"
+    );
+}
+
+/// Nur die Markierungsdatei gelöscht: in `/notes/` liegt noch der Klartext von vor der Verschlüsselung.
+#[tokio::test]
+async fn leaving_never_prefers_the_plaintext_from_before_the_encryption() {
+    let (server, desktop, _b, edited) = shared_note(Some("Work")).await;
+    desktop.create_folder("Home", false).await;
+    let open = desktop.write("Open", None).await;
+    let moved = desktop.write("Moved", Some("Work")).await;
+    let old_client = desktop.write("Old client", None).await;
+    desktop.sync().await;
+    let _phone = phone_encrypts(&server).await;
+    desktop.join(PASSPHRASE).await.unwrap();
+    desktop.edit(&edited, "newer, encrypted").await;
+    desktop.edit(&open, "synced, encrypted").await;
+    desktop.move_to(&moved, Some("Home")).await;
+    let only_encrypted = desktop.write("Only encrypted", None).await;
+    desktop.sync().await;
+
+    server.dav().files.remove(MARKER);
+    desktop.sync().await;
+    assert!(desktop.client.encrypted_notes_left().await.unwrap());
+    desktop.edit(&open, "offline").await;
+    crate::pin_notes(vec![moved.clone()], true, desktop.handle())
+        .await
+        .unwrap();
+    // Ein altes Gerät schreibt danach in den Klartext.
+    let path = format!("/notes/{old_client}.json");
+    let mut note = server.note_at(&path);
+    note.content = "old client".to_string();
+    note.updated_at = chrono::Utc::now().timestamp_millis();
+    note.content_updated_at = Some(note.updated_at);
+    let body = serde_json::to_vec(&note).unwrap();
+    server.dav().put(&path, body);
+
+    desktop.leave().await.unwrap();
+    for _ in 0..2 {
+        desktop.sync().await;
+    }
+    assert_eq!(conflicts(&desktop), [""; 0]);
+    let expected = [
+        (&edited, "newer, encrypted", Some("Work")),
+        (&open, "offline", None),
+        (&moved, "Moved text", Some("Home")),
+        (&old_client, "old client", None),
+        (&only_encrypted, "Only encrypted text", None),
+    ];
+    for (id, content, folder) in expected {
+        assert_eq!(desktop.get(id).content, content);
+        assert_eq!(desktop.get(id).folder_name.as_deref(), folder);
+        let dir = folder.map(|f| format!("{f}/")).unwrap_or_default();
+        let path = format!("/notes/{dir}{id}.json");
+        assert_eq!(server.note_at(&path).content, content);
+    }
+    let plain = server.notes();
+    let plain = plain.iter().filter(|p| p.starts_with("/notes/"));
+    assert_eq!(plain.count(), expected.len());
+}
+
+/// Nur die Markierungsdatei gelöscht, verschlüsselt war inzwischen endgültig gelöscht worden: Der alte
+/// Klartext bringt das nicht zurück, auch nicht auf einem neuen Gerät.
+#[tokio::test]
+async fn leaving_never_brings_back_what_was_purged_while_encrypted() {
+    let (server, desktop, _b, kept) = shared_note(None).await;
+    let seen = desktop.write("Seen", Some("Work")).await;
+    let unseen = desktop.write("Unseen", None).await;
+    let edited_here = desktop.write("Edited here", None).await;
+    let edited_elsewhere = desktop.write("Edited elsewhere", None).await;
+    desktop.sync().await;
+    let phone = phone_encrypts(&server).await;
+    desktop.join(PASSPHRASE).await.unwrap();
+    // Neuer als der alte Klartext, der gälte sonst als Änderung von hier.
+    desktop.edit(&unseen, "edited, encrypted").await;
+    let only_encrypted = desktop.write("Only encrypted", None).await;
+    desktop.sync().await;
+    phone.sync().await;
+
+    tick();
+    for id in [&seen, &edited_elsewhere] {
+        crate::delete_note_permanent(id.clone(), phone.handle())
+            .await
+            .unwrap();
+    }
+    phone.sync().await;
+    desktop.sync().await;
+    assert!(desktop.find(&seen).is_none());
+    // Davon erfährt der Desktop vor dem Verschwinden der Markierung nichts mehr.
+    for id in [&unseen, &only_encrypted, &edited_here] {
+        crate::delete_note_permanent(id.clone(), phone.handle())
+            .await
+            .unwrap();
+    }
+    phone.sync().await;
+
+    server.dav().files.remove(MARKER);
+    desktop.sync().await;
+    desktop.edit(&edited_here, "edited here later").await;
+    // Ein altes Gerät schreibt danach in den Klartext.
+    let path = format!("/notes/{edited_elsewhere}.json");
+    let mut note = server.note_at(&path);
+    note.content = "edited elsewhere later".to_string();
+    note.updated_at = chrono::Utc::now().timestamp_millis();
+    let body = serde_json::to_vec(&note).unwrap();
+    server.dav().put(&path, body);
+    assert!(desktop.client.encrypted_notes_left().await.unwrap());
+    desktop.leave().await.unwrap();
+    let queued = crate::sync_queue::all_deletions(desktop.app.handle());
+    assert!(!queued.iter().any(|d| d.id == edited_here));
+    for _ in 0..2 {
+        desktop.sync().await;
+    }
+    let fresh = Device::connected_to(&server).await;
+    for id in [&seen, &unseen, &only_encrypted] {
+        assert!(desktop.find(id).is_none(), "{id}");
+        assert!(fresh.find(id).is_none(), "{id}");
+    }
+    assert_eq!(fresh.get(&kept).content, "Note text");
+    assert_eq!(fresh.get(&edited_here).content, "edited here later");
+    assert_eq!(
+        fresh.get(&edited_elsewhere).content,
+        "edited elsewhere later"
+    );
+    let plain = server.notes();
+    let mut plain: Vec<_> = plain.iter().filter(|p| p.starts_with("/notes/")).collect();
+    plain.sort();
+    let mut expected = [
+        format!("/notes/{kept}.json"),
+        format!("/notes/{edited_here}.json"),
+        format!("/notes/{edited_elsewhere}.json"),
+    ];
+    expected.sort();
+    assert_eq!(plain, expected.iter().collect::<Vec<_>>());
+}
+
+/// Ordentlich ausgeschaltet, aber die Uhr des Handys geht nach: seine Fassung sieht älter aus.
+#[tokio::test]
+async fn leaving_asks_if_the_fresh_plaintext_looks_older() {
+    let (server, desktop, phone, id) = joined_desktop().await;
+    phone_decrypts(&server, &phone);
+    let path = format!("/notes/Work/{id}.json");
+    let mut note = server.note_at(&path);
+    note.content = "slow clock".to_string();
+    note.updated_at -= 60_000;
+    note.content_updated_at = Some(note.updated_at);
+    let body = serde_json::to_vec(&note).unwrap();
+    server.dav().put(&path, body);
+    desktop.leave().await.unwrap();
+    desktop.sync().await;
+    assert_eq!(conflicts(&desktop), ["Note"]);
+    assert_eq!(server.note_at(&path).content, "slow clock");
+}
+
+#[tokio::test]
+async fn leaving_brings_the_markdown_mirror_up_to_date() {
+    let (server, desktop, phone, id) = joined_desktop().await;
+    desktop.edit(&id, "while encrypted").await;
+    desktop.sync().await;
+    phone.sync().await;
+    phone_decrypts(&server, &phone);
+    desktop.set_setting("markdown_export", true);
+    e2ee::leave(&desktop.client, desktop.app.handle(), true)
+        .await
+        .unwrap();
+    desktop.sync().await;
+    let markdown = server.dav().files["/notes-md/Work/Note.md"].0.clone();
+    assert!(String::from_utf8(markdown)
+        .unwrap()
+        .contains("while encrypted"));
+    assert_eq!(desktop.get(&id).sync_status, SyncStatus::Synced);
+}
+
+#[tokio::test]
+async fn leaving_stops_when_the_marker_is_back_or_the_server_fails() {
+    let (server, desktop, _phone, id) = joined_desktop().await;
+    desktop.edit(&id, "open").await;
+    let before = local_state(&desktop);
+    server.take_writes();
+    let result = desktop.leave().await;
+    assert!(matches!(result, Err(AppError::E2eeStillOn)));
+    server.dav().files.remove(MARKER);
+    server.fail(&format!("GET /notes/Work/{id}.json"), 503);
+    assert!(desktop.leave().await.is_err());
+    assert_eq!(local_state(&desktop), before);
+    assert_eq!(server.take_writes(), [""; 0]);
+    let blocked = desktop.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeMarkerGone)));
+}
+
+#[tokio::test]
+async fn losing_key_file_and_marker_is_not_plaintext() {
+    let (server, desktop, _phone, id) = joined_desktop().await;
+    std::fs::remove_file(desktop.dir.join("e2ee_key.json")).unwrap();
+    server.dav().files.remove(MARKER);
+    desktop.edit(&id, "secret").await;
+    server.take_writes();
+    let blocked = desktop.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeMarkerGone)));
+    assert_eq!(server.take_writes(), [""; 0]);
+}
+
+// ── Anzeige und Protokoll ────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn every_reason_to_pause_is_shown_and_logged_once() {
+    let (server, desktop, _phone, _id) = joined_desktop().await;
+    activity_log::clear_local(desktop.app.handle());
+    let newer = br#"{"format":"simple-notes-e2ee","version":2}"#;
+    for _ in 0..2 {
+        server.dav().put(MARKER, newer.to_vec());
+        let blocked = desktop.sync().await.gate_error;
+        assert!(matches!(blocked, Some(AppError::E2eeNewerVersion)));
+        assert!(matches!(
+            desktop.join(PASSPHRASE).await,
+            Err(AppError::E2eeNewerVersion)
+        ));
+    }
+    assert_eq!(
+        desktop.e2ee_status().blocked.as_deref(),
+        Some("e2ee_newer_version")
+    );
+    server.dav().files.remove(MARKER);
+    desktop.sync().await;
+    server.dav().put(MARKER, vector_marker().0);
+    desktop.sync().await;
+    desktop.sync().await;
+    assert_eq!(desktop.e2ee_status().blocked, None);
+
+    let log = activity_log::read_tail(desktop.app.handle(), 50);
+    let gate: Vec<_> = log
+        .iter()
+        .filter(|e| matches!(e.op, Op::SyncBlocked | Op::SyncUnblocked))
+        .map(|e| (e.op, e.why.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        gate,
+        [
+            (Op::SyncBlocked, "e2ee_newer_version"),
+            (Op::SyncBlocked, "e2ee_marker_gone"),
+            (Op::SyncUnblocked, "e2ee_marker_gone"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn notes_that_do_not_decrypt_are_counted_and_logged_once() {
+    let (server, desktop, _phone, id) = joined_desktop().await;
+    let path = format!("/notes-e2ee/{id}.json");
+    let good = server.dav().files[&path].clone();
+    server.dav().put(&path, b"SNC1".to_vec());
+    for _ in 0..2 {
+        desktop.sync().await;
+    }
+    assert_eq!(desktop.e2ee_status().undecryptable, 1);
+    let log = activity_log::read_tail(desktop.app.handle(), 50);
+    let failed: Vec<_> = log.iter().filter(|e| e.op == Op::DecryptFail).collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].title.as_deref(), Some("Note"));
+
+    server.dav().files.insert(path, good);
+    desktop.sync().await;
+    assert_eq!(desktop.e2ee_status().undecryptable, 0);
+}
+
+#[tokio::test]
+async fn a_new_encrypted_target_keeps_folders_known_only_from_its_notes() {
+    let (server, desktop, phone, id) = joined_desktop().await;
+    let remote = phone.get(&id);
+    assert_eq!(remote.folder_name.as_deref(), Some("Work"));
+    server.dav().files.remove("/notes-e2ee/folders.json");
+    local_store::reset_local_only_reconciled(desktop.app.handle());
+    desktop.sync().await;
+    let folders = local_store::active_folders(desktop.app.handle());
+    assert!(folders.iter().all(|f| !f.local_only), "{folders:?}");
+    assert_eq!(desktop.get(&id).sync_status, SyncStatus::Synced);
+}
+
+#[tokio::test]
+async fn turning_on_markdown_uploads_nothing_into_an_encrypted_folder() {
+    let (plain_server, plain, _b, id) = shared_note(None).await;
+    let (server, encrypted, _phone, encrypted_id) = joined_desktop().await;
+    let cases = [
+        (&plain, &id, &plain_server, SyncStatus::Pending),
+        (&encrypted, &encrypted_id, &server, SyncStatus::Synced),
+    ];
+    for (device, id, server, expected) in cases {
+        device.set_setting("server_url", server.http.uri());
+        crate::backfill_markdown(device.handle()).await.unwrap();
+        assert_eq!(device.get(id).sync_status, expected);
+    }
+}
+
+#[tokio::test]
+async fn uploading_everything_again_decides_no_conflict() {
+    let (server, a, b, id) = shared_note(None).await;
+    let vanished = a.write("Vanished", None).await;
+    let synced = a.write("Synced", None).await;
+    a.sync().await;
+    // Die hiesige Fassung ist die jüngere: nur so überschriebe sie die andere.
+    b.edit(&id, "from b").await;
+    a.edit(&id, "from a").await;
+    b.sync().await;
+    server
+        .dav()
+        .files
+        .remove(&format!("/notes/{vanished}.json"));
+    a.sync().await;
+    assert_eq!(a.get(&vanished).sync_status, SyncStatus::DeletedOnServer);
+
+    crate::backfill_markdown(a.handle()).await.unwrap();
+    assert_eq!(a.get(&synced).sync_status, SyncStatus::Pending);
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Conflict);
+    assert_eq!(a.get(&vanished).sync_status, SyncStatus::DeletedOnServer);
+
+    // Derselbe Server unter neuer Adresse: ohne gemerkte ETags schützt nur noch der Status.
+    crate::migrate_to_new_target(a.handle()).await.unwrap();
+    assert_eq!(a.get(&vanished).sync_status, SyncStatus::Pending);
+    a.sync().await;
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Conflict);
+    let path = format!("/notes/{id}.json");
+    assert_eq!(server.note_at(&path).content, "from b");
+}
+
+#[tokio::test]
+async fn an_incomplete_listing_never_makes_a_folder_local_only() {
+    let (server, a, _b, id) = shared_note(Some("Work")).await;
+    local_store::reset_local_only_reconciled(a.app.handle());
+    server.fail("PROPFIND /notes/Work/", 500);
+    a.sync().await;
+    assert!(!local_store::local_only_reconciled(a.app.handle()));
+    server.recover();
+    a.sync().await;
+    assert!(local_store::local_only_reconciled(a.app.handle()));
+    assert!(!local_store::is_local_only(a.app.handle(), Some("Work")));
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Synced);
+}
+
+// ── Gemeinsamer Text ─────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_shared_text_is_remembered_with_every_sync() {
+    let (_server, a, b, id) = shared_note(None).await;
+    let known = |d: &Device| load_bases(d.app.handle()).texts.get(&id).cloned();
+    let first = a.get(&id).text_hash();
+    assert_eq!(known(&a), Some(first.clone()), "after an upload");
+    assert_eq!(known(&b), Some(first.clone()), "after a download");
+
+    // Eine offene Änderung ändert den gemeinsamen Stand nicht.
+    a.edit(&id, "from a").await;
+    assert_eq!(known(&a), Some(first.clone()));
+    b.edit(&id, "from b").await;
+    b.sync().await;
+    a.sync().await;
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Conflict);
+    assert_eq!(known(&a), Some(first), "a conflict is not a shared state");
+    a.resolve(&id, "use_server").await.unwrap();
+    assert_eq!(known(&a), Some(b.get(&id).text_hash()));
+
+    // Nach dem Update auf diese Version fehlt er noch, ein Sync ohne Änderung holt ihn nach.
+    let mut bases = load_bases(a.app.handle());
+    bases.texts.clear();
+    save_bases(a.app.handle(), &bases);
+    a.sync().await;
+    assert_eq!(known(&a), Some(b.get(&id).text_hash()));
 }
 
 // ── Papierkorb ───────────────────────────────────────────────────────────────
@@ -624,6 +1881,21 @@ async fn a_renamed_folder_keeps_its_notes() {
     b.sync().await;
     assert_eq!(b.get(&id).folder_name.as_deref(), Some("Job"));
     assert!(b.get(&id).trashed_at.is_none());
+    assert_eq!(b.folders().await, ["Job"]);
+    assert_eq!(a.folders().await, ["Job"]);
+
+    // Zurück auf den alten Namen, der inzwischen einen Grabstein hat.
+    tick();
+    crate::rename_folder("Job".into(), "Work".into(), a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    a.sync().await;
+    b.sync().await;
+    for device in [&a, &b] {
+        assert_eq!(device.folders().await, ["Work"]);
+        assert_eq!(device.get(&id).folder_name.as_deref(), Some("Work"));
+    }
 }
 
 #[tokio::test]
@@ -772,6 +2044,32 @@ async fn deleting_a_folder_does_not_lose_an_edit_this_device_does_not_know() {
     assert_eq!(server.note_at(&path).content, "latest edit");
 }
 
+/// `..` und `.` im Pfad löst der HTTP-Client auf: das DELETE träfe das ganze Verzeichnis des Nutzers
+/// oder alle Notizen.
+#[tokio::test]
+async fn a_folder_named_like_a_path_segment_never_deletes_a_parent() {
+    let (server, a, _b, id) = shared_note(None).await;
+    let folders =
+        br#"[{"name":"..","updatedAt":1},{"name":".","updatedAt":1},{"name":"Ok","updatedAt":1}]"#;
+    server.dav().put("/notes/folders.json", folders.to_vec());
+    a.sync().await;
+    assert_eq!(a.folders().await, ["Ok"]);
+
+    // Aus der Zeit vor der Prüfung: der Ordner liegt schon lokal, der Grabstein in der Queue.
+    for name in ["..", "."] {
+        local_store::upsert_folder(a.app.handle(), name, None, false, false);
+        a.delete_folder(name, true).await;
+    }
+    server.take_writes();
+    a.sync().await;
+    let deletes: Vec<String> = server.take_writes();
+    assert!(
+        !deletes.iter().any(|r| r.starts_with("DELETE")),
+        "{deletes:?}"
+    );
+    assert_eq!(server.notes(), [format!("/notes/{id}.json")]);
+}
+
 #[tokio::test]
 async fn a_deletion_is_recorded_once_the_ledger_is_reachable_again() {
     let (server, a, b, id) = shared_note(None).await;
@@ -791,6 +2089,27 @@ async fn a_deletion_is_recorded_once_the_ledger_is_reachable_again() {
 }
 
 #[tokio::test]
+async fn the_deletion_list_is_always_written_as_version_1() {
+    let version = |server: &Server| -> serde_json::Value {
+        serde_json::from_slice::<serde_json::Value>(&server.dav().files["/notes/deletions.json"].0)
+            .unwrap()["version"]
+            .clone()
+    };
+    // Die erste Datei entsteht nach dem ersten Upload.
+    let (server, a, _b, id) = shared_note(None).await;
+    assert_eq!(version(&server), 1);
+
+    // Eine Datei mit 0 von einem älteren Desktop wird beim nächsten Schreiben richtig.
+    server.dav().put(
+        "/notes/deletions.json",
+        br#"{"version":0,"deletedNotes":[]}"#.to_vec(),
+    );
+    crate::delete_note_permanent(id, a.handle()).await.unwrap();
+    a.sync().await;
+    assert_eq!(version(&server), 1);
+}
+
+#[tokio::test]
 async fn a_local_only_folder_never_reaches_the_server() {
     let server = Server::start().await;
     let a = Device::connected_to(&server).await;
@@ -802,4 +2121,206 @@ async fn a_local_only_folder_never_reaches_the_server() {
     assert_eq!(a.get(&id).sync_status, SyncStatus::LocalOnly);
     assert_eq!(server.notes(), Vec::<String>::new());
     assert!(!server.dav().requests.iter().any(|r| r.contains("Private")));
+}
+
+#[tokio::test]
+async fn connecting_creates_folders_only_where_this_device_may_sync() {
+    let server = Server::start().await;
+    let a = Device::connected_to(&server).await;
+    let mkcols = |marker: bool| {
+        let mut dav = server.dav();
+        dav.files.clear();
+        dav.dirs.remove("/notes/");
+        dav.requests.clear();
+        if marker {
+            dav.put(MARKER, vector_marker().0);
+        }
+    };
+    let created = || {
+        let dav = server.dav();
+        let sent = dav.requests.iter().filter(|r| r.starts_with("MKCOL"));
+        sent.cloned().collect::<Vec<_>>()
+    };
+
+    mkcols(false);
+    e2ee::check_connection(&a.client, &a.handle(), false)
+        .await
+        .unwrap();
+    assert_eq!(created(), ["MKCOL /notes/", "MKCOL /notes-assets/"]);
+
+    // Verschlüsselt, dieses Gerät hat keinen Schlüssel.
+    mkcols(true);
+    e2ee::check_connection(&a.client, &a.handle(), false)
+        .await
+        .unwrap();
+    assert_eq!(created(), [""; 0]);
+
+    // Schlüssel da, anderswo ausgeschaltet.
+    e2ee::save_key(&a.handle(), &a.client.e2ee_marker_url(), &[1; 32]).unwrap();
+    mkcols(false);
+    e2ee::check_connection(&a.client, &a.handle(), false)
+        .await
+        .unwrap();
+    assert_eq!(created(), [""; 0]);
+}
+
+#[tokio::test]
+async fn an_unreadable_note_does_not_stop_deletions() {
+    let (server, a, b, id, path, _key) = shared_encrypted_note(None).await;
+    a.write("Keep", None).await;
+    let purged = a.write("Purged", None).await;
+    a.sync().await;
+    b.sync().await;
+    server.dav().put(&path, b"garbage".to_vec());
+    crate::delete_note_permanent(purged.clone(), a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert!(b.find(&purged).is_none());
+    assert!(b.get(&id).trashed_at.is_none());
+}
+
+#[tokio::test]
+async fn images_of_notes_this_device_skips_stay_on_the_server() {
+    let (server, a, b, _key) = two_encrypted_devices().await;
+    b.write("B", None).await;
+    b.create_folder("Private", true).await;
+    a.create_folder("Private", false).await;
+    assets::save_asset(a.app.handle(), IMAGE, b"pixels").unwrap();
+    let id = a.write("Image", Some("Private")).await;
+    a.edit(&id, &format!("![x](.assets/{IMAGE})")).await;
+    a.sync().await;
+    b.sync().await;
+    b.sync().await;
+    let image_path = format!("/notes-e2ee-assets/{IMAGE}");
+    assert!(server.dav().files.contains_key(&image_path));
+}
+
+#[tokio::test]
+async fn editing_a_note_again_right_after_its_upload_is_no_conflict() {
+    let (server, a, b, id) = shared_note(None).await;
+    for (device, other) in [(&a, &b), (&b, &a)] {
+        server.take_writes();
+        for text in ["one", "two"] {
+            device.edit(&id, text).await;
+            assert_eq!(device.sync().await.conflicts_detected, 0);
+            // Ein PUT: das `If-Match` passte beim ersten Versuch.
+            let path = format!("PUT /notes/{id}.json");
+            let puts = server.take_writes().iter().filter(|w| **w == path).count();
+            assert_eq!(puts, 1);
+        }
+        other.sync().await;
+    }
+    assert_eq!(a.get(&id).content, "two");
+}
+
+// ── Liste und Editor ─────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn saving_the_open_note_does_not_undo_a_move_or_a_deletion() {
+    let (_server, a, _b, id) = shared_note(None).await;
+    a.create_folder("Work", false).await;
+    let mut open = a.get(&id);
+    a.move_to(&id, Some("Work")).await;
+    crate::delete_note(id.clone(), a.handle()).await.unwrap();
+    open.content = "typed later".into();
+    tick();
+    crate::save_note(open, a.handle()).await.unwrap();
+    let saved = a.get(&id);
+    assert_eq!(saved.content, "typed later");
+    assert_eq!(saved.folder_name.as_deref(), Some("Work"));
+    assert!(saved.trashed_at.is_some());
+}
+
+// ── Endgültig löschen und Umbenennen ─────────────────────────────────────────
+
+#[tokio::test]
+async fn a_note_moved_and_then_purged_is_gone_everywhere() {
+    for encrypted in [false, true] {
+        let (server, a, b, id) = if encrypted {
+            let (server, a, b, id, _path, _key) = shared_encrypted_note(None).await;
+            (server, a, b, id)
+        } else {
+            shared_note(None).await
+        };
+        a.write("Other", None).await;
+        a.create_folder("Work", false).await;
+        a.sync().await;
+        b.sync().await;
+
+        a.move_to(&id, Some("Work")).await;
+        tick();
+        crate::delete_note(id.clone(), a.handle()).await.unwrap();
+        // Klartext: hochgeladen liegt sie am neuen Pfad. Verschlüsselt: vor jedem Sync.
+        if !encrypted {
+            a.sync().await;
+        }
+        crate::delete_note_permanent(id.clone(), a.handle())
+            .await
+            .unwrap();
+        for device in [&a, &b, &a, &b] {
+            device.sync().await;
+        }
+        assert!(a.find(&id).is_none() && b.find(&id).is_none());
+        assert_eq!(server.notes().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_note_purged_elsewhere_leaves_the_trash_here_too() {
+    let (_server, a, b, id) = shared_note(None).await;
+    a.write("Other", None).await;
+    tick();
+    crate::delete_note(id.clone(), a.handle()).await.unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert!(b.get(&id).trashed_at.is_some());
+    crate::delete_note_permanent(id.clone(), a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert!(b.find(&id).is_none());
+}
+
+#[tokio::test]
+async fn a_folder_cannot_be_renamed_onto_an_existing_name() {
+    let (server, a, _b, _id) = shared_note(Some("Übung")).await;
+    a.create_folder("Private", true).await;
+    a.write("Secret", Some("Private")).await;
+    for name in ["Private", "PRIVATE", "übung"] {
+        let renamed = crate::rename_folder("Übung".into(), name.into(), a.handle()).await;
+        assert!(matches!(renamed, Err(AppError::FolderExists(_))), "{name}");
+    }
+    a.sync().await;
+    assert_eq!(a.folders().await.len(), 2);
+    assert_eq!(server.notes().len(), 1);
+}
+
+#[tokio::test]
+async fn renaming_a_local_only_folder_leaves_kept_server_copies() {
+    let (server, a, _b, _id) = shared_note(Some("Work")).await;
+    crate::set_folder_local_only("Work".into(), true, false, a.handle())
+        .await
+        .unwrap();
+    tick();
+    crate::rename_folder("Work".into(), "Mine".into(), a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(server.notes().len(), 1);
+}
+
+#[tokio::test]
+async fn a_folder_made_local_only_trashes_its_notes_elsewhere() {
+    let (_server, a, b, id) = shared_note(Some("Work")).await;
+    a.write("Other", None).await;
+    crate::set_folder_local_only("Work".into(), true, true, a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert!(a.get(&id).trashed_at.is_none());
+    assert!(b.get(&id).trashed_at.is_some());
 }

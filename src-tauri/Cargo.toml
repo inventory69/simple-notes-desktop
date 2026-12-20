@@ -24,7 +24,6 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-opener = "2"
-tauri-plugin-store = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
@@ -44,7 +43,7 @@ image = "0.25"
 webp = "0.3"
 sha2 = "0.10"
 kamadak-exif = "0.6"
-aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "getrandom"] }
 pbkdf2 = "0.12"
 hex = "0.4"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }

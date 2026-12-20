@@ -5,11 +5,9 @@
 //! Container für alles: `"SNC1" · 0x01 · Nonce (12) · Ciphertext ‖ Tag (16)`, AES-256-GCM,
 //! AAD = `0x01 ‖ UTF-8(Kontext)`. Der Kontext bindet den Inhalt an Dateiname und Zweck.
 
-// ponytail: noch nicht verdrahtet, Slice 6 liest und schreibt damit. Zufällige Nonces (Feature
-// `getrandom` von aes-gcm) kommen erst dann dazu, Einrichten und Recovery-Code bleiben bei Android.
-#![allow(dead_code)]
+// Einrichten und Recovery-Code erzeugen bleiben bei Android.
 
-use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
+use aes_gcm::aead::{Aead, Generate, KeyInit, Nonce, Payload};
 use aes_gcm::Aes256Gcm;
 use serde_json::{Map, Value};
 use sha2::Sha256;
@@ -34,11 +32,16 @@ const RECOVERY_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const RECOVERY_LENGTH: usize = 24;
 
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct CryptoError(String);
+pub enum CryptoError {
+    #[error("{0}")]
+    Invalid(String),
+    /// `e2ee.json` einer neueren Version: App aktualisieren, nie als Fehler, der etwas löscht.
+    #[error("e2ee.json has version {0}")]
+    NewerVersion(u64),
+}
 
 fn error(message: impl Into<String>) -> CryptoError {
-    CryptoError(message.into())
+    CryptoError::Invalid(message.into())
 }
 
 pub fn note_context(id: &str) -> String {
@@ -57,9 +60,14 @@ fn aad(context: &str) -> Vec<u8> {
     [&[VERSION], context.as_bytes()].concat()
 }
 
-/// Mit fester Nonce, nur für die Testvektoren. Produktiv versiegelt erst Slice 6, mit Zufalls-Nonce.
-#[cfg(test)]
-pub fn seal_with_nonce(
+/// Versiegelt mit einer Zufalls-Nonce. Derselbe Text ergibt jedes Mal andere Bytes.
+pub fn seal(key: &[u8], context: &str, plain: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let nonce = Generate::try_generate().map_err(|e| error(format!("no random nonce: {e}")))?;
+    seal_with_nonce(key, context, plain, &nonce)
+}
+
+/// Mit fester Nonce direkt nur für die Testvektoren, sonst über [`seal`].
+fn seal_with_nonce(
     key: &[u8],
     context: &str,
     plain: &[u8],
@@ -147,8 +155,10 @@ impl Marker {
         if root.get("format").and_then(Value::as_str) != Some(FORMAT) {
             return Err(invalid("format"));
         }
-        if root.get("version").and_then(Value::as_u64) != Some(u64::from(VERSION)) {
-            return Err(invalid("unsupported version"));
+        match root.get("version").and_then(Value::as_u64) {
+            Some(v) if v == u64::from(VERSION) => {}
+            Some(v) if v > u64::from(VERSION) => return Err(CryptoError::NewerVersion(v)),
+            _ => return Err(invalid("unsupported version")),
         }
         let wrap_bytes = MIN_SEALED_BYTES + KEY_BYTES;
         Ok(Self {
@@ -156,6 +166,17 @@ impl Marker {
             recovery: parse_kek(root, "recovery", wrap_bytes)?,
             canary: hex_field(root, "canary", MIN_SEALED_BYTES + FORMAT.len())?,
         })
+    }
+
+    /// Masterkey aus dem, was der Nutzer eingibt: Recovery-Code, wenn es so aussieht, sonst oder wenn
+    /// der nicht passt, Passphrase. Rechnet PBKDF2, also nicht auf einem async-Thread.
+    pub fn unlock_with(&self, secret: &str) -> Result<Vec<u8>, CryptoError> {
+        if normalize_recovery_code(secret).is_some() {
+            if let Ok(key) = self.unlock_with_recovery_code(secret) {
+                return Ok(key);
+            }
+        }
+        self.unlock_with_passphrase(secret)
     }
 
     /// Masterkey per Passphrase.
@@ -312,6 +333,18 @@ mod tests {
     }
 
     #[test]
+    fn seal_uses_a_fresh_nonce_every_time() {
+        let key = [7; KEY_BYTES];
+        let (a, b) = (
+            seal(&key, FOLDERS, b"[]").unwrap(),
+            seal(&key, FOLDERS, b"[]").unwrap(),
+        );
+        assert_ne!(a[5..HEADER_BYTES], b[5..HEADER_BYTES]);
+        assert_eq!(open(&key, FOLDERS, &a).unwrap(), b"[]");
+        assert_eq!(open(&key, FOLDERS, &b).unwrap(), b"[]");
+    }
+
+    #[test]
     fn tampered_containers_do_not_open() {
         let all = vectors();
         let note = &list(&all, "containers")[0];
@@ -393,5 +426,12 @@ mod tests {
         for text in ["", "[]", "{", "null", "<html>Login</html>"] {
             assert!(Marker::parse(text).is_err(), "{text}");
         }
+        let version = |v: &str| {
+            let json = format!(r#"{{"format":"simple-notes-e2ee","version":{v}}}"#);
+            Marker::parse(&json).err().unwrap()
+        };
+        assert!(matches!(version("2"), CryptoError::NewerVersion(2)));
+        assert!(matches!(version("0"), CryptoError::Invalid(_)));
+        assert!(matches!(version("\"2\""), CryptoError::Invalid(_)));
     }
 }
