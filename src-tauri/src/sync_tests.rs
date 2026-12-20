@@ -1500,6 +1500,81 @@ async fn leaving_never_prefers_the_plaintext_from_before_the_encryption() {
     assert_eq!(plain.count(), expected.len());
 }
 
+/// Nur die Markierungsdatei gelöscht, verschlüsselt war inzwischen endgültig gelöscht worden: Der alte
+/// Klartext bringt das nicht zurück, auch nicht auf einem neuen Gerät.
+#[tokio::test]
+async fn leaving_never_brings_back_what_was_purged_while_encrypted() {
+    let (server, desktop, _b, kept) = shared_note(None).await;
+    let seen = desktop.write("Seen", Some("Work")).await;
+    let unseen = desktop.write("Unseen", None).await;
+    let edited_here = desktop.write("Edited here", None).await;
+    let edited_elsewhere = desktop.write("Edited elsewhere", None).await;
+    desktop.sync().await;
+    let phone = phone_encrypts(&server).await;
+    desktop.join(PASSPHRASE).await.unwrap();
+    // Neuer als der alte Klartext, der gälte sonst als Änderung von hier.
+    desktop.edit(&unseen, "edited, encrypted").await;
+    let only_encrypted = desktop.write("Only encrypted", None).await;
+    desktop.sync().await;
+    phone.sync().await;
+
+    tick();
+    for id in [&seen, &edited_elsewhere] {
+        crate::delete_note_permanent(id.clone(), phone.handle())
+            .await
+            .unwrap();
+    }
+    phone.sync().await;
+    desktop.sync().await;
+    assert!(desktop.find(&seen).is_none());
+    // Davon erfährt der Desktop vor dem Verschwinden der Markierung nichts mehr.
+    for id in [&unseen, &only_encrypted, &edited_here] {
+        crate::delete_note_permanent(id.clone(), phone.handle())
+            .await
+            .unwrap();
+    }
+    phone.sync().await;
+
+    server.dav().files.remove(MARKER);
+    desktop.sync().await;
+    desktop.edit(&edited_here, "edited here later").await;
+    // Ein altes Gerät schreibt danach in den Klartext.
+    let path = format!("/notes/{edited_elsewhere}.json");
+    let mut note = server.note_at(&path);
+    note.content = "edited elsewhere later".to_string();
+    note.updated_at = chrono::Utc::now().timestamp_millis();
+    let body = serde_json::to_vec(&note).unwrap();
+    server.dav().put(&path, body);
+    assert!(desktop.client.encrypted_notes_left().await.unwrap());
+    desktop.leave().await.unwrap();
+    let queued = crate::sync_queue::all_deletions(desktop.app.handle());
+    assert!(!queued.iter().any(|d| d.id == edited_here));
+    for _ in 0..2 {
+        desktop.sync().await;
+    }
+    let fresh = Device::connected_to(&server).await;
+    for id in [&seen, &unseen, &only_encrypted] {
+        assert!(desktop.find(id).is_none(), "{id}");
+        assert!(fresh.find(id).is_none(), "{id}");
+    }
+    assert_eq!(fresh.get(&kept).content, "Note text");
+    assert_eq!(fresh.get(&edited_here).content, "edited here later");
+    assert_eq!(
+        fresh.get(&edited_elsewhere).content,
+        "edited elsewhere later"
+    );
+    let plain = server.notes();
+    let mut plain: Vec<_> = plain.iter().filter(|p| p.starts_with("/notes/")).collect();
+    plain.sort();
+    let mut expected = [
+        format!("/notes/{kept}.json"),
+        format!("/notes/{edited_here}.json"),
+        format!("/notes/{edited_elsewhere}.json"),
+    ];
+    expected.sort();
+    assert_eq!(plain, expected.iter().collect::<Vec<_>>());
+}
+
 /// Ordentlich ausgeschaltet, aber die Uhr des Handys geht nach: seine Fassung sieht älter aus.
 #[tokio::test]
 async fn leaving_asks_if_the_fresh_plaintext_looks_older() {

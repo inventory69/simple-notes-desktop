@@ -6,7 +6,7 @@
 use crate::crypto::{CryptoError, Marker};
 use crate::error::{AppError, Result};
 use crate::folders::same_name;
-use crate::models::{DeletionLedger, Note, SyncStatus};
+use crate::models::{DeletionLedger, DeletionRecord, Note, SyncStatus};
 use crate::store::replace_file;
 use crate::webdav::{etags_match, WebDavClient};
 use crate::{local_store, sync_engine, sync_queue};
@@ -215,13 +215,27 @@ pub async fn leave(
     // nur der Marker weg, und in `{sync_folder}/` liegt der Stand von vor der Verschlüsselung.
     let outdated = client.encrypted_notes_left().await?;
     client.ensure_directories(write_markdown).await?;
-    let ledger = client.read_deletions_strict().await?.unwrap_or_default();
-    let copies = read_all(client).await?;
+    let mut ledger = client.read_deletions_strict().await?.unwrap_or_default();
+    let mut copies = read_all(client).await?;
     let texts = shared_texts(app, None, &copies).await?;
+    // Verschlüsselt endgültig Gelöschtes zählt nicht als Fassung im Ziel.
+    let mut purged = Vec::new();
+    if outdated {
+        for record in purged_while_encrypted(client, app, &copies).await? {
+            let folder = copies
+                .notes
+                .remove(&record.id)
+                .and_then(|(n, _)| n.folder_name);
+            purged.push((record.id.clone(), folder));
+            ledger.deleted_notes.push(record);
+        }
+    }
 
     let (bases, moved) = reconcile(app, &copies, &ledger, &texts, outdated)?;
     // Anders als verschlüsselt ist ein anderer Ordner hier eine andere Datei.
     sync_queue::enqueue_move_deletions(app, &moved);
+    // Der nächste Sync löscht den alten Klartext und trägt die Notizen in die Löschliste ein.
+    sync_queue::enqueue_deletions(app, &purged);
     sync_engine::switch_target(app, &bases, None)?;
     let url = client.e2ee_marker_url();
     // Der Schlüssel eines anderen Ziels bleibt.
@@ -233,6 +247,38 @@ pub async fn leave(
     }
     sync_engine::record_e2ee_gate(app, &url, None);
     Ok(())
+}
+
+/// Verschlüsselt endgültig gelöscht, aber hier oder im alten Klartext noch da. Das weiß nur die
+/// verschlüsselte Löschliste, lesbar, solange der Schlüssel noch da ist. Sonst käme es zurück
+/// (Android übernimmt sie beim Ausschalten ebenso, `restorePlain`). Danach geändert gilt nicht.
+async fn purged_while_encrypted(
+    client: &WebDavClient,
+    app: &AppHandle<impl Runtime>,
+    copies: &Copies,
+) -> Result<Vec<DeletionRecord>> {
+    let Ok(Some(key)) = load_key(app, &client.e2ee_marker_url()) else {
+        return Ok(Vec::new());
+    };
+    let ledger = match client.with_key(key).read_deletions_strict().await {
+        Ok(ledger) => ledger.unwrap_or_default(),
+        // Ein kaputtes Ledger darf das Zurück auf Klartext nicht für immer sperren.
+        Err(e @ (AppError::Crypto(_) | AppError::ParseError(_))) => {
+            eprintln!("[e2ee] encrypted deletions.json: {e}");
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let purged = ledger.deleted_notes.into_iter().filter(|r| {
+        let local = local_store::get_note(app, &r.id);
+        let copy = copies.notes.get(&r.id).map(|(n, _)| n);
+        let kept = local
+            .as_ref()
+            .is_some_and(|n| n.sync_status != SyncStatus::Synced || n.updated_at > r.deleted_at)
+            || copy.is_some_and(|n| n.updated_at > r.deleted_at);
+        (local.is_some() || copy.is_some()) && !kept
+    });
+    Ok(purged.collect())
 }
 
 /// Alle Notizen im Ziel.
