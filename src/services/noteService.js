@@ -51,17 +51,11 @@ class NoteService {
   }
 
   /**
-   * Load all folders from server
+   * Notizen und Ordner zusammen neu laden, mit nur einem Rendern am Ende.
    */
-  async loadFolders() {
-    try {
-      this.folders = await tauri.listFolders();
-      this.notify();
-      return this.folders;
-    } catch (error) {
-      console.error('Failed to load folders:', error);
-      throw error;
-    }
+  async reload() {
+    [this.notes, this.folders] = await Promise.all([tauri.listNotes(), tauri.listFolders()]);
+    this.notify();
   }
 
   /** Get the current folder list */
@@ -291,9 +285,7 @@ class NoteService {
    */
   async sync() {
     await tauri.sync();
-    await this.loadNotes();
-    await this.loadFolders();
-    this.notify();
+    await this.reload();
   }
 
   /**
@@ -354,9 +346,7 @@ class NoteService {
    */
   async moveNotes(ids, targetFolder) {
     await tauri.moveNotes(ids, targetFolder);
-    await this.loadNotes();
-    await this.loadFolders();
-    this.notify();
+    await this.reload();
   }
 
   isTrashMode() {

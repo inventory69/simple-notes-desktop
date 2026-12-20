@@ -36,13 +36,18 @@ export class NotesList {
     this._renderedFolder = undefined;
     this._inTrashMode = false;
     this._inArchiveMode = false;
+    this._previewCache = new WeakMap();
 
     this.init();
   }
 
   init() {
     // Subscribe to note/folder changes
-    noteService.subscribe(() => this.render());
+    noteService.subscribe(() => this.render(this.searchInput.value));
+
+    // Ein Listener für die ganze Liste: Einträge lassen sich so ersetzen, ohne neu zu verdrahten
+    this.container.addEventListener('click', (e) => this._onClick(e));
+    this._initLongPress();
 
     // Search input
     this.searchInput.addEventListener('input', (e) => {
@@ -302,14 +307,12 @@ export class NotesList {
       const rawNotes = noteService.searchNotes(searchQuery);
       const notes = this.applySortOption(rawNotes);
       if (notes.length === 0) {
-        this.container.innerHTML = '<div class="empty-placeholder">No notes found</div>';
-        return;
+        html.push('<div class="empty-placeholder">No notes found</div>');
       }
       for (const note of notes) {
         html.push(this.renderNoteItem(note));
       }
-      this.container.innerHTML = html.join('');
-      this._attachNoteHandlers();
+      this._patch(html);
       return;
     }
 
@@ -321,10 +324,133 @@ export class NotesList {
       this._renderFolderView(html, currentFolder);
     }
 
-    this.container.innerHTML = html.join('');
-    this._attachNoteHandlers();
-    this._attachFolderHandlers();
-    this._attachSectionHandlers();
+    this._patch(html);
+  }
+
+  /**
+   * Bringt die Liste auf `html` (genau ein Element je Eintrag) und fasst nur an, was sich geändert
+   * hat. Unveränderte Einträge behalten ihr DOM-Element, also auch Hover und laufende Übergänge.
+   */
+  _patch(html) {
+    const old = new Map([...this.container.children].map((el) => [el._html, el]));
+    const template = document.createElement('template');
+    const next = html.map((entry) => {
+      const unchanged = old.get(entry);
+      if (unchanged) {
+        old.delete(entry);
+        return unchanged;
+      }
+      template.innerHTML = entry;
+      const el = template.content.firstElementChild;
+      el._html = entry;
+      return el;
+    });
+
+    const keep = new Set(next);
+    for (const el of [...this.container.children]) {
+      if (!keep.has(el)) el.remove();
+    }
+    let cursor = this.container.firstElementChild;
+    for (const el of next) {
+      if (el === cursor) cursor = cursor.nextElementSibling;
+      else this.container.insertBefore(el, cursor);
+    }
+  }
+
+  async _onClick(e) {
+    const hit = (selector) => e.target.closest(selector);
+
+    const link = hit('.note-item-preview a');
+    if (link?.href) {
+      e.preventDefault();
+      e.stopPropagation();
+      openUrl(link.href);
+      return;
+    }
+
+    const sectionBtn = hit('.notes-section-toggle');
+    if (sectionBtn) {
+      e.stopPropagation();
+      this._toggleSection(sectionBtn.dataset.section);
+      return;
+    }
+
+    if (hit('#folder-back-btn')) {
+      noteService.setCurrentFolder(null);
+      return;
+    }
+
+    const folderMenuBtn = hit('.folder-menu-btn');
+    if (folderMenuBtn) {
+      e.stopPropagation();
+      this._showFolderMenu(folderMenuBtn, folderMenuBtn.dataset.folder);
+      return;
+    }
+
+    const folderCard = hit('.folder-card');
+    if (folderCard) {
+      noteService.setCurrentFolder(folderCard.dataset.folder);
+      return;
+    }
+
+    // Papierkorb und Archiv haben eigene Knöpfe, ihre Einträge lassen sich nicht öffnen
+    const item = hit('.note-item:not(.trash-note-item)');
+    if (!item) return;
+    const id = item.dataset.id;
+
+    // Conflict / deleted-on-server badge click — resolve without opening the note
+    const badge = hit('.sync-conflict-badge, .sync-deleted-badge');
+    if (badge) {
+      e.stopPropagation();
+      const isDeleted = badge.classList.contains('sync-deleted-badge');
+      const resolution = await dialogService.confirmConflictResolve({ isDeleted });
+      if (resolution === null) return;
+      try {
+        await noteService.resolveConflict(id, resolution);
+      } catch (err) {
+        await dialogService.error({ title: 'Resolve Failed', message: err.message || String(err) });
+      }
+      return;
+    }
+
+    if (this.selectionMode) {
+      if (e.shiftKey) {
+        this.selectRange(id);
+      } else {
+        this.toggleSelection(id);
+      }
+      return;
+    }
+
+    if (e.ctrlKey || e.metaKey) {
+      this.enterSelectionMode();
+      this.toggleSelection(id);
+      return;
+    }
+
+    this.selectNote(id);
+  }
+
+  // Long-press to enter selection mode (500ms hold)
+  _initLongPress() {
+    let timer = null;
+    let pressed = null;
+    const cancel = () => clearTimeout(timer);
+
+    this.container.addEventListener('mousedown', (e) => {
+      cancel();
+      pressed = e.target.closest('.note-item:not(.trash-note-item)');
+      if (e.button !== 0 || !pressed) return;
+      const { id } = pressed.dataset;
+      timer = setTimeout(() => {
+        if (!this.selectionMode) this.enterSelectionMode();
+        this.toggleSelection(id);
+      }, 500);
+    });
+    this.container.addEventListener('mouseup', cancel);
+    this.container.addEventListener('mouseout', (e) => {
+      if (!pressed?.contains(e.relatedTarget)) cancel();
+    });
   }
 
   _isSectionCollapsed(key) {
@@ -355,15 +481,6 @@ export class NotesList {
     }
     localStorage.setItem('noteListCollapsedSections', JSON.stringify([...this.collapsedSections]));
     this.render(this.searchInput.value);
-  }
-
-  _attachSectionHandlers() {
-    this.container.querySelectorAll('.notes-section-toggle').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        this._toggleSection(btn.dataset.section);
-      });
-    });
   }
 
   _renderRootView(html) {
@@ -477,14 +594,13 @@ export class NotesList {
       for (const note of notes) {
         const daysLeft = Math.ceil((note.trashedAt + NotesList.TRASH_RETENTION_MS - now) / 86400000);
         const countdown = daysLeft > 0 ? `Deleted in ${daysLeft} day${daysLeft === 1 ? '' : 's'}` : 'Deleting soon';
-        const previewLines = this.getPreviewLines(note);
         html.push(`
           <div class="note-item trash-note-item" data-id="${note.id}" data-folder="${this.escapeHtml(note.folderName ?? '')}">
             <div class="note-item-content">
               <div class="note-item-header">
                 <div class="note-item-title">${this.escapeHtml(note.title)}</div>
               </div>
-              <div class="note-item-preview">${previewLines.map((line) => `<div class="preview-line">${note.noteType === 'CHECKLIST' ? this.escapeHtml(line) : this.renderPreviewLine(line)}</div>`).join('')}</div>
+              <div class="note-item-preview">${this._previewHtml(note)}</div>
               <div class="trash-countdown">${countdown}</div>
               <div class="trash-actions">
                 <button class="btn-secondary trash-restore-btn" data-id="${note.id}" data-folder="${this.escapeHtml(note.folderName ?? '')}" type="button">Restore</button>
@@ -577,14 +693,13 @@ export class NotesList {
       html.push('<div class="empty-placeholder">Archive is empty</div>');
     } else {
       for (const note of notes) {
-        const previewLines = this.getPreviewLines(note);
         html.push(`
           <div class="note-item trash-note-item" data-id="${note.id}" data-folder="${this.escapeHtml(note.folderName ?? '')}">
             <div class="note-item-content">
               <div class="note-item-header">
                 <div class="note-item-title">${this.escapeHtml(note.title)}</div>
               </div>
-              <div class="note-item-preview">${previewLines.map((line) => `<div class="preview-line">${note.noteType === 'CHECKLIST' ? this.escapeHtml(line) : this.renderPreviewLine(line)}</div>`).join('')}</div>
+              <div class="note-item-preview">${this._previewHtml(note)}</div>
               <div class="trash-actions">
                 <button class="btn-secondary archive-unarchive-btn" data-id="${note.id}" type="button">Unarchive</button>
               </div>
@@ -649,30 +764,6 @@ export class NotesList {
         <button class="folder-menu-btn btn-icon-small" data-folder="${this.escapeHtml(folder.name)}" title="Folder options" type="button" aria-label="Folder options">⋯</button>
       </div>
     `;
-  }
-
-  _attachFolderHandlers() {
-    // Back button
-    const backBtn = this.container.querySelector('#folder-back-btn');
-    if (backBtn) {
-      backBtn.addEventListener('click', () => noteService.setCurrentFolder(null));
-    }
-
-    // Folder cards — click to enter, menu button for options
-    this.container.querySelectorAll('.folder-card').forEach((card) => {
-      card.addEventListener('click', (e) => {
-        if (e.target.closest('.folder-menu-btn')) return;
-        const folderName = card.dataset.folder;
-        noteService.setCurrentFolder(folderName);
-      });
-    });
-
-    this.container.querySelectorAll('.folder-menu-btn').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        this._showFolderMenu(btn, btn.dataset.folder);
-      });
-    });
   }
 
   _showFolderMenu(anchorBtn, folderName) {
@@ -794,79 +885,6 @@ export class NotesList {
     } catch (e) {
       await dialogService.error({ title: 'Delete Failed', message: e.message || String(e) });
     }
-  }
-
-  _attachNoteHandlers() {
-    this.container.querySelectorAll('.note-item').forEach((item) => {
-      // Conflict / deleted-on-server badge click — resolve without opening the note
-      item.querySelector('.sync-conflict-badge, .sync-deleted-badge')?.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const id = item.dataset.id;
-        const isDeleted = e.currentTarget.classList.contains('sync-deleted-badge');
-        const resolution = await dialogService.confirmConflictResolve({ isDeleted });
-        if (resolution === null) return;
-        try {
-          await noteService.resolveConflict(id, resolution);
-        } catch (err) {
-          await dialogService.error({ title: 'Resolve Failed', message: err.message || String(err) });
-        }
-      });
-
-      item.addEventListener('click', (e) => {
-        const link = e.target.closest('.note-item-preview a');
-        if (link?.href) {
-          e.preventDefault();
-          e.stopPropagation();
-          openUrl(link.href);
-          return;
-        }
-
-        const id = item.dataset.id;
-
-        if (this.selectionMode) {
-          if (e.shiftKey) {
-            this.selectRange(id);
-          } else {
-            this.toggleSelection(id);
-          }
-          return;
-        }
-
-        if (e.ctrlKey || e.metaKey) {
-          this.enterSelectionMode();
-          this.toggleSelection(id);
-          return;
-        }
-
-        this.selectNote(id);
-      });
-
-      // Long-press to enter selection mode (500ms hold)
-      let pressTimer = null;
-      item.addEventListener('mousedown', (e) => {
-        if (e.button !== 0) return;
-        pressTimer = setTimeout(() => {
-          const id = item.dataset.id;
-          if (!this.selectionMode) {
-            this.enterSelectionMode();
-          }
-          this.toggleSelection(id);
-          pressTimer = null;
-        }, 500);
-      });
-      item.addEventListener('mouseup', () => {
-        if (pressTimer) {
-          clearTimeout(pressTimer);
-          pressTimer = null;
-        }
-      });
-      item.addEventListener('mouseleave', () => {
-        if (pressTimer) {
-          clearTimeout(pressTimer);
-          pressTimer = null;
-        }
-      });
-    });
   }
 
   // Sortieroptionen für die Notizliste (Android-Parität)
@@ -1006,7 +1024,6 @@ export class NotesList {
   }
 
   renderNoteItem(note) {
-    const previewLines = this.getPreviewLines(note);
     const date = this.formatDate(editedAt(note));
     const isActive = note.id === this.selectedId && !this.selectionMode;
     const isSelected = this.selectedIds.has(note.id);
@@ -1064,11 +1081,29 @@ export class NotesList {
             ${note.syncStatus === 'CONFLICT' ? `<span class="sync-conflict-badge" title="Sync conflict — click to resolve">⚡</span>` : ''}
             ${note.syncStatus === 'DELETED_ON_SERVER' ? `<span class="sync-deleted-badge" title="Deleted on server">🗑</span>` : ''}
           </div>
-          <div class="note-item-preview">${previewLines.map((line) => `<div class="preview-line">${note.noteType === 'CHECKLIST' ? this.escapeHtml(line) : this.renderPreviewLine(line)}</div>`).join('')}</div>
+          <div class="note-item-preview">${this._previewHtml(note)}</div>
           <div class="note-item-meta">${pinIcon}<span class="note-item-date" data-ts="${editedAt(note)}">${date}</span></div>
         </div>
       </div>
     `;
+  }
+
+  /**
+   * Vorschau-HTML, je Notiz-Objekt gemerkt: Markdown + DOMPurify sind der teure Teil von render().
+   * noteService ersetzt geänderte Notizen durch neue Objekte, deshalb veraltet der Cache nicht.
+   */
+  _previewHtml(note) {
+    let html = this._previewCache.get(note);
+    if (html === undefined) {
+      html = this.getPreviewLines(note)
+        .map((line) => {
+          const text = note.noteType === 'CHECKLIST' ? this.escapeHtml(line) : this.renderPreviewLine(line);
+          return `<div class="preview-line">${text}</div>`;
+        })
+        .join('');
+      this._previewCache.set(note, html);
+    }
+    return html;
   }
 
   /**

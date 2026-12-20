@@ -1,11 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
 
 use crate::activity_log::{self, Op, Src};
-use crate::folders::FolderMeta;
 use crate::local_store;
 use crate::models::{Note, SyncStatus};
 use crate::sync_queue;
@@ -42,7 +41,7 @@ pub struct SyncSummary {
 
 // ── Cache-Zugriff (für Migration) ───────────────────────────────────────────
 
-pub fn load_note_cache(app: &AppHandle) -> HashMap<String, NoteCacheEntry> {
+pub fn load_note_cache(app: &AppHandle<impl Runtime>) -> HashMap<String, NoteCacheEntry> {
     app.store(SYNC_STORE)
         .ok()
         .and_then(|s| s.get(KEY_NOTE_CACHE))
@@ -51,7 +50,7 @@ pub fn load_note_cache(app: &AppHandle) -> HashMap<String, NoteCacheEntry> {
 }
 
 #[allow(dead_code)]
-pub fn save_note_cache(app: &AppHandle, cache: &HashMap<String, NoteCacheEntry>) {
+pub fn save_note_cache(app: &AppHandle<impl Runtime>, cache: &HashMap<String, NoteCacheEntry>) {
     if let Ok(store) = app.store(SYNC_STORE) {
         store.set(
             KEY_NOTE_CACHE,
@@ -68,7 +67,7 @@ pub fn save_note_cache(app: &AppHandle, cache: &HashMap<String, NoteCacheEntry>)
 // Migrations-Cache. Ein Eintrag heißt: „so sah die Datei aus, als wir sie zuletzt gesehen
 // haben". Kein Eintrag heißt: „keine Aussage" — und führt nie zu einem Konflikt.
 
-pub fn load_etags(app: &AppHandle) -> HashMap<String, String> {
+pub fn load_etags(app: &AppHandle<impl Runtime>) -> HashMap<String, String> {
     app.store(SYNC_STORE)
         .ok()
         .and_then(|s| s.get(KEY_NOTE_ETAGS))
@@ -76,7 +75,7 @@ pub fn load_etags(app: &AppHandle) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
-pub fn save_etags(app: &AppHandle, etags: &HashMap<String, String>) {
+pub fn save_etags(app: &AppHandle<impl Runtime>, etags: &HashMap<String, String>) {
     if let Ok(store) = app.store(SYNC_STORE) {
         store.set(
             KEY_NOTE_ETAGS,
@@ -88,7 +87,7 @@ pub fn save_etags(app: &AppHandle, etags: &HashMap<String, String>) {
 
 /// Komplette ETag-Basis verwerfen — beim Wechsel des Sync-Ziels (Android-Parität
 /// `clearServerCaches`). ETags eines anderen Servers wären sonst falsche Vergleichswerte.
-pub fn clear_etags(app: &AppHandle) {
+pub fn clear_etags(app: &AppHandle<impl Runtime>) {
     if let Ok(store) = app.store(SYNC_STORE) {
         store.delete(KEY_NOTE_ETAGS);
         let _ = store.save();
@@ -98,7 +97,7 @@ pub fn clear_etags(app: &AppHandle) {
 /// ETag-Basis einer einzelnen Notiz setzen — nach `use_server` die Fassung, die gerade lokal
 /// abgelegt wurde. Ohne das bliebe die alte Basis stehen und der nächste lokale Edit liefe in
 /// einen Konflikt, den niemand verursacht hat.
-pub fn remember_etag(app: &AppHandle, id: &str, etag: &str) {
+pub fn remember_etag(app: &AppHandle<impl Runtime>, id: &str, etag: &str) {
     let mut etags = load_etags(app);
     etags.insert(id.to_string(), etag.to_string());
     save_etags(app, &etags);
@@ -106,7 +105,7 @@ pub fn remember_etag(app: &AppHandle, id: &str, etag: &str) {
 
 /// ETag-Basis einer einzelnen Notiz vergessen — nach „Meine behalten": der nächste PUT soll
 /// ohne Precondition und ohne Konflikt-Halt durchgehen.
-pub fn forget_etag(app: &AppHandle, id: &str) {
+pub fn forget_etag(app: &AppHandle<impl Runtime>, id: &str) {
     let mut etags = load_etags(app);
     if etags.remove(id).is_some() {
         save_etags(app, &etags);
@@ -114,7 +113,7 @@ pub fn forget_etag(app: &AppHandle, id: &str) {
 }
 
 /// note_cache-Key löschen — wird nach der einmaligen Migration aufgerufen.
-pub fn clear_note_cache(app: &AppHandle) {
+pub fn clear_note_cache(app: &AppHandle<impl Runtime>) {
     if let Ok(store) = app.store(SYNC_STORE) {
         store.delete(KEY_NOTE_CACHE);
         let _ = store.save();
@@ -156,7 +155,7 @@ async fn get_asset_with_retry(client: &WebDavClient, name: &str) -> crate::error
 
 // ── E2EE-Gate (Slice 1) ─────────────────────────────────────────────────────
 
-pub fn e2ee_blocked_marker(app: &AppHandle) -> Option<String> {
+pub fn e2ee_blocked_marker(app: &AppHandle<impl Runtime>) -> Option<String> {
     app.store(SYNC_STORE)
         .ok()
         .and_then(|s| s.get(KEY_E2EE_BLOCKED_MARKER))
@@ -175,7 +174,7 @@ fn e2ee_gate_log_op(stored: Option<&str>, marker_url: &str, active: bool) -> Opt
 
 /// Zustand nach einer Prüfung. **Nur** `run_sync` ruft das: Direktpfade und der Ziel-Wechsel
 /// prüfen Konfigurationen, die gleich wieder verworfen werden können.
-fn record_e2ee_gate(app: &AppHandle, marker_url: &str, active: bool) {
+fn record_e2ee_gate(app: &AppHandle<impl Runtime>, marker_url: &str, active: bool) {
     let stored = e2ee_blocked_marker(app);
     if let Ok(store) = app.store(SYNC_STORE) {
         if active && stored.as_deref() != Some(marker_url) {
@@ -192,7 +191,7 @@ fn record_e2ee_gate(app: &AppHandle, marker_url: &str, active: bool) {
     }
 }
 
-fn save_last_sync_at(app: &AppHandle, ts: i64) {
+fn save_last_sync_at(app: &AppHandle<impl Runtime>, ts: i64) {
     if let Ok(store) = app.store(SYNC_STORE) {
         store.set(KEY_LAST_SYNC, serde_json::json!(ts));
         let _ = store.save();
@@ -243,7 +242,7 @@ async fn collect_server_folder_names(
             names.insert(f.to_lowercase());
         }
     }
-    for m in client.read_folders_meta().await {
+    for m in client.read_folders_meta().await? {
         if !m.deleted {
             names.insert(m.name.to_lowercase());
         }
@@ -254,59 +253,38 @@ async fn collect_server_folder_names(
     Ok(names)
 }
 
-/// Ordner-Sync: lokale (nicht local-only) Ordner mit Server-folders.json LWW-mergen
-/// und fehlende Server-Verzeichnisse anlegen.
-async fn sync_folders(client: &WebDavClient, app: &AppHandle, write_markdown: bool) {
-    let server_meta = client.read_folders_meta().await;
-
-    // Lokale nicht-local-only Ordner für den Merge aufbereiten
-    let local_meta: Vec<FolderMeta> = local_store::active_folders(app)
-        .into_iter()
-        .filter(|f| !f.local_only)
-        .map(|f| FolderMeta {
-            name: f.name,
-            color: f.color,
-            updated_at: f.updated_at,
-            deleted: false,
-            local_only: false,
-        })
-        .collect();
-
-    // LWW-Merge
-    let merged = crate::folders::merge_by_name(local_meta, server_meta);
-
-    // Neue Server-Ordner in local_store aufnehmen (ohne local_only-Flag)
-    for m in &merged {
-        if !m.deleted && !local_store::is_local_only(app, Some(&m.name)) {
-            let already = local_store::active_folders(app)
-                .iter()
-                .any(|f| f.name.eq_ignore_ascii_case(&m.name));
-            if !already {
-                local_store::upsert_folder(app, &m.name, m.color.clone(), false, false);
-            }
+/// Ordner-Sync: `folders.json` per LWW mit den lokalen Ordnern mergen, fehlende
+/// Server-Verzeichnisse anlegen und nur bei Abweichung zurückschreiben.
+async fn sync_folders(client: &WebDavClient, app: &AppHandle<impl Runtime>, write_markdown: bool) {
+    let server_meta = match client.read_folders_meta().await {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!(
+                "[sync] folders.json nicht lesbar, Ordner-Sync übersprungen: {}",
+                e
+            );
+            return;
         }
-    }
+    };
+    let to_write = local_store::merge_server_folders(app, server_meta.clone());
 
     // Server-Verzeichnisse für aktive lokale Nicht-local-only-Ordner anlegen
-    for f in local_store::active_folders(app) {
-        if !f.local_only {
-            client.ensure_folder_dirs(&f.name, write_markdown).await;
-        }
+    for f in to_write.iter().filter(|f| !f.deleted) {
+        client.ensure_folder_dirs(&f.name, write_markdown).await;
     }
 
-    // folders.json auf dem Server mit gemergten Daten aktualisieren.
+    if to_write.iter().all(|f| server_meta.contains(f)) {
+        return;
+    }
     // write_folders_meta_merged liest den Server unter „Lock" frisch neu — wir mergen unsere
     // Änderungen dort hinein (LWW), statt sie mit einem veralteten Stand zu überschreiben.
     // Sonst gehen Ordner-Änderungen verloren, die ein anderes Gerät zwischen unserem ersten
     // Read (oben) und diesem Write geschrieben hat.
-    let to_write: Vec<FolderMeta> = merged.into_iter().filter(|m| !m.local_only).collect();
-    if !to_write.is_empty() {
-        let _ = client
-            .write_folders_meta_merged(move |existing| {
-                crate::folders::merge_by_name(to_write, existing)
-            })
-            .await;
-    }
+    let _ = client
+        .write_folders_meta_merged(move |existing| {
+            crate::folders::merge_by_name(to_write, existing)
+        })
+        .await;
 }
 
 /// Sicherheitswächter: Löscherkennung darf nur auf einem vollständigen Server-Listing laufen.
@@ -428,7 +406,12 @@ fn is_stale_against_server(
 
 /// Lokale Fassung behalten und als Konflikt markieren — der Nutzer entscheidet
 /// (`resolve_conflict`). Es wird **nichts** hochgeladen.
-fn mark_upload_conflict(app: &AppHandle, note: &Note, summary: &mut SyncSummary, why: &str) {
+fn mark_upload_conflict(
+    app: &AppHandle<impl Runtime>,
+    note: &Note,
+    summary: &mut SyncSummary,
+    why: &str,
+) {
     let mut c = note.clone();
     c.sync_status = SyncStatus::Conflict;
     local_store::put_note(app, &c);
@@ -452,7 +435,7 @@ fn mark_upload_conflict(app: &AppHandle, note: &Note, summary: &mut SyncSummary,
 /// Sicherheitswächter verhindern Massen-Löschungen durch leere PROPFIND-Antworten.
 pub async fn run_sync(
     client: &WebDavClient,
-    app: &AppHandle,
+    app: &AppHandle<impl Runtime>,
     device_id: &str,
     retention_ms: i64,
 ) -> SyncSummary {
@@ -533,7 +516,11 @@ pub async fn run_sync(
         .map(|f| f.name.to_lowercase())
         .collect();
 
-    let ledger = client.read_deletions().await;
+    // Nicht lesbar → leer: verschwundene Notizen landen dann im Papierkorb statt ganz weg zu sein.
+    let ledger = client.read_deletions().await.unwrap_or_else(|e| {
+        eprintln!("[sync] deletions.json nicht lesbar: {}", e);
+        Default::default()
+    });
     let deletion_map: HashMap<String, i64> = ledger
         .deleted_notes
         .iter()

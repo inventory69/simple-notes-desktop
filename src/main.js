@@ -75,7 +75,7 @@ class App {
       noteService.firstSyncPending = false;
       this.refreshSyncBlocked();
       const openNote = this.noteEditor.currentNote;
-      await Promise.all([noteService.loadNotes(), noteService.loadFolders()]);
+      await noteService.reload();
       if (!openNote) return;
       const updated = noteService.notes.find((n) => n.id === openNote.id);
       if (!updated) return;
@@ -459,7 +459,7 @@ class App {
     // Load notes and folders in parallel
     if (this.online) noteService.firstSyncPending = true;
     try {
-      await Promise.all([noteService.loadNotes(), noteService.loadFolders()]);
+      await noteService.reload();
       if (noteService.notes.length > 0) noteService.firstSyncPending = false;
     } catch (error) {
       noteService.firstSyncPending = false;

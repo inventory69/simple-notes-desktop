@@ -7,6 +7,10 @@ pub enum AppError {
     #[error("WebDAV error: {0}")]
     WebDav(String),
 
+    /// Verzeichnis fehlt auf dem Server (PROPFIND 404)
+    #[error("WebDAV folder not found: {0}")]
+    FolderNotFound(String),
+
     /// Keine Verbindung zum Server
     #[error("Not connected to server")]
     NotConnected,

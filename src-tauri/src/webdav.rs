@@ -495,7 +495,12 @@ impl WebDavClient {
             Some(f) => self.folder_json_dir_url(f),
             None => format!("{}/{}/", self.base_url, self.sync_folder),
         };
-        Ok(parse_note_etags(&self.propfind_text(&url, "1").await?))
+        match self.propfind_text(&url, "1").await {
+            Ok(text) => Ok(parse_note_etags(&text)),
+            // Kein Ordner, keine Notizen: ein sicheres Ergebnis, kein fehlgeschlagenes Listing.
+            Err(AppError::FolderNotFound(_)) => Ok(HashMap::new()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Extrahiert direkte Unterordner-Namen aus einer PROPFIND-Antwort auf das Root-Verzeichnis.
@@ -863,28 +868,36 @@ impl WebDavClient {
     // ── Ordner-Metadaten ────────────────────────────────────────────────────────
 
     /// Lädt `folders.json` vom Server (404 → leere Liste).
-    pub async fn read_folders_meta(&self) -> Vec<FolderMeta> {
-        let url = self.folders_file_url();
+    pub async fn read_folders_meta(&self) -> Result<Vec<FolderMeta>> {
+        let text = self.get_shared_file(&self.folders_file_url()).await?;
+        Ok(text.map(|t| parse_folders_json(&t)).unwrap_or_default())
+    }
+
+    /// Von allen Geräten geteilte Datei lesen, `None` bei 404. Jeder andere Fehler muss beim
+    /// Aufrufer ankommen: wer ihn für „leer" hält, überschreibt die Einträge der anderen Geräte.
+    async fn get_shared_file(&self, url: &str) -> Result<Option<String>> {
         let resp = self
             .client
-            .get(&url)
+            .get(url)
             .header("Authorization", &self.auth_header)
             .send()
-            .await;
-
-        let Ok(resp) = resp else {
-            return Vec::new();
-        };
-
+            .await
+            .map_err(|e| AppError::NetworkError(e.to_string()))?;
         if resp.status() == StatusCode::NOT_FOUND {
-            return Vec::new();
+            return Ok(None);
         }
-
-        let Ok(text) = resp.text().await else {
-            return Vec::new();
-        };
-
-        parse_folders_json(&text)
+        if !resp.status().is_success() {
+            return Err(AppError::WebDav(format!(
+                "GET {} failed: {}",
+                url,
+                resp.status()
+            )));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| AppError::NetworkError(e.to_string()))?;
+        Ok(Some(text))
     }
 
     /// Read-Modify-Write für `folders.json`:
@@ -894,7 +907,7 @@ impl WebDavClient {
         &self,
         mutation: impl FnOnce(Vec<FolderMeta>) -> Vec<FolderMeta>,
     ) -> Result<Vec<FolderMeta>> {
-        let remote = self.read_folders_meta().await;
+        let remote = self.read_folders_meta().await?;
         let updated = mutation(remote);
         let json = serde_json::to_string_pretty(&updated)
             .map_err(|e| AppError::ParseError(e.to_string()))?;
@@ -923,28 +936,11 @@ impl WebDavClient {
     // ── Lösch-Ledger ────────────────────────────────────────────────────────────
 
     /// Lädt `deletions.json` vom Server (404 oder Parse-Fehler → leeres Ledger).
-    pub async fn read_deletions(&self) -> DeletionLedger {
-        let url = self.deletions_file_url();
-        let resp = self
-            .client
-            .get(&url)
-            .header("Authorization", &self.auth_header)
-            .send()
-            .await;
-
-        let Ok(resp) = resp else {
-            return DeletionLedger::default();
-        };
-
-        if resp.status() == StatusCode::NOT_FOUND {
-            return DeletionLedger::default();
-        }
-
-        let Ok(text) = resp.text().await else {
-            return DeletionLedger::default();
-        };
-
-        serde_json::from_str(&text).unwrap_or_default()
+    pub async fn read_deletions(&self) -> Result<DeletionLedger> {
+        let text = self.get_shared_file(&self.deletions_file_url()).await?;
+        Ok(text
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default())
     }
 
     /// Read-Modify-Write für `deletions.json`: GET → `mutation` → PUT.
@@ -952,7 +948,7 @@ impl WebDavClient {
         &self,
         mutation: impl FnOnce(DeletionLedger) -> DeletionLedger,
     ) -> Result<()> {
-        let remote = self.read_deletions().await;
+        let remote = self.read_deletions().await?;
         let updated = mutation(remote);
         let json = serde_json::to_string_pretty(&updated)
             .map_err(|e| AppError::ParseError(e.to_string()))?;
@@ -996,30 +992,20 @@ impl WebDavClient {
 
     /// Hängt mehrere IDs in einem einzigen read-modify-write ans Lösch-Ledger.
     /// Effizienter als n einzelne `append_deletion`-Aufrufe (ein GET+PUT statt n).
-    /// Best-effort: Fehler werden geloggt, nicht propagiert.
     pub async fn append_deletions(
         &self,
         ids: &[String],
         device_id: &str,
         now: i64,
         retention_ms: i64,
-    ) {
-        if ids.is_empty() {
-            return;
-        }
-        let ids = ids.to_vec();
-        let device_id = device_id.to_string();
-        let result = self
-            .write_deletions_merged(move |mut ledger| {
-                for id in &ids {
-                    ledger = merge_deletion(ledger, id, &device_id, now, retention_ms);
-                }
-                ledger
-            })
-            .await;
-        if let Err(e) = result {
-            eprintln!("[append_deletions] ledger write failed: {}", e);
-        }
+    ) -> Result<()> {
+        self.write_deletions_merged(|mut ledger| {
+            for id in ids {
+                ledger = merge_deletion(ledger, id, device_id, now, retention_ms);
+            }
+            ledger
+        })
+        .await
     }
 
     /// Entfernt Lösch-Einträge per ID aus dem geteilten Ledger (read-modify-write).
@@ -1177,6 +1163,9 @@ impl WebDavClient {
             .await
             .map_err(|e| AppError::NetworkError(e.to_string()))?;
 
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(AppError::FolderNotFound(url.to_string()));
+        }
         if !response.status().is_success() && response.status() != StatusCode::MULTI_STATUS {
             return Err(AppError::WebDav(format!(
                 "PROPFIND failed: {}",

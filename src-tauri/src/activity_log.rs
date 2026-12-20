@@ -11,7 +11,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 
 pub const FILE_NAME: &str = "activity.jsonl";
 pub const FILE_NAME_BAK: &str = "activity.jsonl.1";
@@ -239,7 +239,7 @@ pub fn clear_dir(dir: &Path) {
 
 // ── AppHandle-Wrapper ────────────────────────────────────────────────────────
 
-fn app_dir(app: &AppHandle) -> Option<PathBuf> {
+fn app_dir(app: &AppHandle<impl Runtime>) -> Option<PathBuf> {
     app.path().app_data_dir().ok()
 }
 
@@ -248,7 +248,7 @@ fn app_dir(app: &AppHandle) -> Option<PathBuf> {
 /// folder, why, err)`.
 #[allow(clippy::too_many_arguments)]
 pub fn log(
-    app: &AppHandle,
+    app: &AppHandle<impl Runtime>,
     op: Op,
     src: Src,
     id: Option<&str>,
@@ -273,13 +273,13 @@ pub fn log(
     append_entry(&dir, &entry);
 }
 
-pub fn read_tail(app: &AppHandle, max_lines: usize) -> Vec<Entry> {
+pub fn read_tail(app: &AppHandle<impl Runtime>, max_lines: usize) -> Vec<Entry> {
     app_dir(app)
         .map(|d| read_tail_from_dir(&d, max_lines))
         .unwrap_or_default()
 }
 
-pub fn clear_local(app: &AppHandle) {
+pub fn clear_local(app: &AppHandle<impl Runtime>) {
     if let Some(dir) = app_dir(app) {
         clear_dir(&dir);
     }

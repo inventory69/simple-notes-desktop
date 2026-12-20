@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { byOrder } from '../utils/checklistNesting.js';
 
 vi.mock('codemirror', () => ({ basicSetup: [] }));
 vi.mock('@codemirror/state', () => ({ EditorState: { create: vi.fn(() => ({})) } }));
@@ -491,6 +492,29 @@ describe('NoteEditor — Unterpunkte (Android-Parität)', () => {
     expect(firstTab.defaultPrevented).toBe(false);
   });
 
+  it('Tab rückt nach der Anzeige ein, nicht nach `order` (abgehakter Eintrag dazwischen)', () => {
+    editor.currentNote = {
+      id: 'n',
+      noteType: 'CHECKLIST',
+      checklistSortOption: 'UNCHECKED_FIRST',
+      checklistItems: [item('Milch', false, 0), item('Brot', true, 1), item('Eier', false, 2)],
+    };
+    editor.renderChecklist();
+    expect(rows()).toEqual(['Milch', 'Eier', '|', 'Brot*']);
+    const textOf = (id) => document.querySelector(`.checklist-item[data-item-id="${id}"] .checklist-item-text`);
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    textOf('Eier').dispatchEvent(tab);
+    expect(tab.defaultPrevented).toBe(true);
+    expect(rows()).toEqual(['Milch', '-Eier', '|', 'Brot*']);
+    // Gespeicherte Struktur folgt der Anzeige (wie Android: order = Position)
+    expect(byOrder(editor.currentNote.checklistItems).map((i) => i.id)).toEqual(['Milch', 'Eier', 'Brot']);
+
+    textOf('Eier').dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Unidentified', code: 'Tab', shiftKey: true, bubbles: true }),
+    );
+    expect(rows()).toEqual(['Milch', 'Eier', '|', 'Brot*']);
+  });
+
   it('Tab auf einer leeren Zeile löscht sie nicht, wenn der Neuaufbau blur auslöst (Chromium/WebView2)', () => {
     vi.useFakeTimers();
     editor.currentNote = {
@@ -524,5 +548,116 @@ describe('NoteEditor — Unterpunkte (Android-Parität)', () => {
       ['A', 0, 0],
       ['b1', 1, 0],
     ]);
+  });
+});
+
+describe('NoteEditor — Zeilen bleiben beim Neuzeichnen erhalten', () => {
+  let editor;
+
+  beforeEach(async () => {
+    setupDOM();
+    vi.clearAllMocks();
+    const { NoteEditor } = await import('../components/NoteEditor.js');
+    editor = new NoteEditor();
+    editor.scheduleSave = vi.fn();
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.useRealTimers();
+    vi.resetModules();
+  });
+
+  const note = (items) => ({
+    id: 'n',
+    title: 'List',
+    noteType: 'CHECKLIST',
+    checklistSortOption: 'MANUAL',
+    checklistItems: items.map(([id, text, isChecked = false], order) => ({
+      id,
+      text,
+      isChecked,
+      order,
+      originalOrder: order,
+    })),
+  });
+  const rowOf = (id) => document.querySelector(`.checklist-item[data-item-id="${id}"]`);
+  const textOf = (id) => rowOf(id).querySelector('.checklist-item-text');
+
+  it('Abhaken einer anderen Zeile lässt Fokus, Cursor und Elemente stehen', () => {
+    editor.loadNote(
+      note([
+        ['A', 'a'],
+        ['B', 'bravo'],
+        ['C', 'c'],
+      ]),
+    );
+    const before = [...document.querySelectorAll('.checklist-item')];
+    textOf('B').focus();
+    textOf('B').setSelectionRange(2, 2);
+
+    const box = rowOf('A').querySelector('input[type="checkbox"]');
+    box.checked = true;
+    box.dispatchEvent(new Event('change'));
+
+    expect([...document.querySelectorAll('.checklist-item')].map((r) => r.dataset.itemId)).toEqual(['B', 'C', 'A']);
+    expect(before.every((r) => r.isConnected)).toBe(true);
+    expect(document.activeElement).toBe(textOf('B'));
+    expect(textOf('B').selectionStart).toBe(2);
+  });
+
+  it('leere Zeile verlassen: die angeklickte Zeile behält den Fokus, Tippen kommt an', () => {
+    vi.useFakeTimers();
+    editor.loadNote(
+      note([
+        ['A', 'a'],
+        ['B', 'b'],
+      ]),
+    );
+    const added = editor.addChecklistItem('A');
+    expect(document.activeElement).toBe(textOf(added.id));
+
+    textOf('B').focus();
+    vi.advanceTimersByTime(300);
+
+    expect(rowOf(added.id)).toBeNull();
+    expect(document.activeElement).toBe(textOf('B'));
+    textOf('B').value = 'b2';
+    textOf('B').dispatchEvent(new Event('input'));
+    expect(editor.currentNote.checklistItems.find((i) => i.id === 'B').text).toBe('b2');
+  });
+
+  it('dieselbe Checkliste neu geladen (Sync): Zeilen und Fokus bleiben, Text wird übernommen', () => {
+    editor.loadNote(
+      note([
+        ['A', 'a'],
+        ['B', 'b'],
+      ]),
+    );
+    const rowB = rowOf('B');
+    textOf('B').focus();
+
+    editor.loadNote(
+      note([
+        ['A', 'a from phone'],
+        ['B', 'b'],
+      ]),
+    );
+
+    expect(rowOf('B')).toBe(rowB);
+    expect(document.activeElement).toBe(textOf('B'));
+    expect(textOf('A').value).toBe('a from phone');
+  });
+
+  it('Tippen schaltet Kalender und Hinweis einer leeren Zeile um', () => {
+    editor.loadNote(note([['A', '']]));
+    const calendar = rowOf('A').querySelector('.checklist-item-calendar');
+    const hint = rowOf('A').querySelector('.checklist-item-unsaved-hint');
+    expect([calendar.disabled, hint.hidden]).toEqual([true, false]);
+
+    textOf('A').value = 'x';
+    textOf('A').dispatchEvent(new Event('input'));
+
+    expect([calendar.disabled, hint.hidden]).toEqual([false, true]);
   });
 });

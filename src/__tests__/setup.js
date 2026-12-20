@@ -19,3 +19,9 @@ Object.defineProperty(window, 'matchMedia', {
     dispatchEvent: vi.fn(),
   })),
 });
+
+// jsdom kennt kein ResizeObserver (NoteEditor passt damit Textfeldhöhen an)
+global.ResizeObserver ??= class {
+  observe() {}
+  disconnect() {}
+};

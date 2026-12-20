@@ -49,9 +49,10 @@ pbkdf2 = "0.12"
 hex = "0.4"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
-# Nur für Tests: Mock-WebDAV-Server für die HTTP-Schicht (E2EE-Gate)
+# Nur für Tests: WebDAV im Speicher (wiremock) und App ohne Fenster (tauri::test)
 [dev-dependencies]
 wiremock = "0.6"
+tauri = { version = "2", features = ["test"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"

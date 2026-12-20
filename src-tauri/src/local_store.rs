@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
 
 use crate::folders::FolderMeta;
@@ -14,7 +14,7 @@ const KEY_FOLDERS: &str = "folders";
 const KEY_NOTES: &str = "notes";
 const KEY_LOCAL_ONLY_RECONCILED: &str = "local_only_reconciled";
 
-fn load_folders(app: &AppHandle) -> Vec<FolderMeta> {
+fn load_folders(app: &AppHandle<impl Runtime>) -> Vec<FolderMeta> {
     app.store(STORE_FILE)
         .ok()
         .and_then(|s| s.get(KEY_FOLDERS))
@@ -22,7 +22,7 @@ fn load_folders(app: &AppHandle) -> Vec<FolderMeta> {
         .unwrap_or_default()
 }
 
-fn save_folders(app: &AppHandle, folders: &Vec<FolderMeta>) {
+fn save_folders(app: &AppHandle<impl Runtime>, folders: &Vec<FolderMeta>) {
     if let Ok(store) = app.store(STORE_FILE) {
         store.set(
             KEY_FOLDERS,
@@ -32,7 +32,7 @@ fn save_folders(app: &AppHandle, folders: &Vec<FolderMeta>) {
     }
 }
 
-fn load_notes_map(app: &AppHandle) -> serde_json::Map<String, serde_json::Value> {
+fn load_notes_map(app: &AppHandle<impl Runtime>) -> serde_json::Map<String, serde_json::Value> {
     app.store(STORE_FILE)
         .ok()
         .and_then(|s| s.get(KEY_NOTES))
@@ -40,7 +40,7 @@ fn load_notes_map(app: &AppHandle) -> serde_json::Map<String, serde_json::Value>
         .unwrap_or_default()
 }
 
-fn save_notes_map(app: &AppHandle, map: &serde_json::Map<String, serde_json::Value>) {
+fn save_notes_map(app: &AppHandle<impl Runtime>, map: &serde_json::Map<String, serde_json::Value>) {
     if let Ok(store) = app.store(STORE_FILE) {
         store.set(KEY_NOTES, serde_json::Value::Object(map.clone()));
         let _ = store.save();
@@ -48,7 +48,7 @@ fn save_notes_map(app: &AppHandle, map: &serde_json::Map<String, serde_json::Val
 }
 
 /// Prüft ob ein Ordner als local-only markiert ist (case-insensitiv, ignoriert Tombstones).
-pub fn is_local_only(app: &AppHandle, folder: Option<&str>) -> bool {
+pub fn is_local_only(app: &AppHandle<impl Runtime>, folder: Option<&str>) -> bool {
     let name = match folder {
         Some(n) => n,
         None => return false,
@@ -59,7 +59,7 @@ pub fn is_local_only(app: &AppHandle, folder: Option<&str>) -> bool {
 }
 
 /// Alle aktiven (nicht tombstoneten) lokalen Ordner.
-pub fn active_folders(app: &AppHandle) -> Vec<FolderMeta> {
+pub fn active_folders(app: &AppHandle<impl Runtime>) -> Vec<FolderMeta> {
     load_folders(app)
         .into_iter()
         .filter(|f| !f.deleted)
@@ -68,7 +68,7 @@ pub fn active_folders(app: &AppHandle) -> Vec<FolderMeta> {
 
 /// Ordner anlegen, reaktivieren oder tombstonen.
 pub fn upsert_folder(
-    app: &AppHandle,
+    app: &AppHandle<impl Runtime>,
     name: &str,
     color: Option<String>,
     deleted: bool,
@@ -97,8 +97,36 @@ pub fn upsert_folder(
     save_folders(app, &folders);
 }
 
+/// Server-Stand von `folders.json` übernehmen: je Ordner gewinnt der neuere Eintrag, samt Farbe und
+/// Löschung (Android-Parität `FolderSyncManager.sync`). Local-only-Ordner sind für beide Richtungen
+/// unsichtbar. Gibt die Einträge zurück, die auf den Server gehören.
+pub fn merge_server_folders(
+    app: &AppHandle<impl Runtime>,
+    server: Vec<FolderMeta>,
+) -> Vec<FolderMeta> {
+    let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let before = load_folders(app);
+    let mut local = before.clone();
+    local.retain(|f| !(f.deleted && f.local_only));
+    let local_only: std::collections::HashSet<String> = local
+        .iter()
+        .filter(|f| f.local_only)
+        .map(|f| f.name.to_lowercase())
+        .collect();
+    let visible = server
+        .into_iter()
+        .filter(|f| !local_only.contains(&f.name.to_lowercase()))
+        .collect();
+    let mut merged = crate::folders::merge_by_name(local, visible);
+    if merged != before {
+        save_folders(app, &merged);
+    }
+    merged.retain(|f| !f.local_only);
+    merged
+}
+
 /// PENDING setzen, außer in local-only-Ordnern (dort LOCAL_ONLY, wird nie hochgeladen).
-pub fn mark_dirty(app: &AppHandle, note: &mut crate::models::Note) {
+pub fn mark_dirty(app: &AppHandle<impl Runtime>, note: &mut crate::models::Note) {
     use crate::models::SyncStatus;
     note.sync_status = if is_local_only(app, note.folder_name.as_deref()) {
         SyncStatus::LocalOnly
@@ -109,7 +137,7 @@ pub fn mark_dirty(app: &AppHandle, note: &mut crate::models::Note) {
 
 /// Einmalige Migration: alle note_cache-Einträge (alte Architektur) in den lokalen Store
 /// übernehmen, falls dort noch nicht vorhanden. Danach ist local_store die alleinige Quelle.
-pub fn migrate_from_note_cache(app: &AppHandle) {
+pub fn migrate_from_note_cache(app: &AppHandle<impl Runtime>) {
     {
         let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut map = load_notes_map(app);
@@ -150,7 +178,7 @@ pub fn migrate_from_note_cache(app: &AppHandle) {
 }
 
 /// true, sobald die einmalige Server-Präsenz-Reconciliation gelaufen ist.
-pub fn local_only_reconciled(app: &AppHandle) -> bool {
+pub fn local_only_reconciled(app: &AppHandle<impl Runtime>) -> bool {
     app.store(STORE_FILE)
         .ok()
         .and_then(|s| s.get(KEY_LOCAL_ONLY_RECONCILED))
@@ -158,7 +186,7 @@ pub fn local_only_reconciled(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-fn set_local_only_reconciled(app: &AppHandle) {
+fn set_local_only_reconciled(app: &AppHandle<impl Runtime>) {
     if let Ok(store) = app.store(STORE_FILE) {
         store.set(KEY_LOCAL_ONLY_RECONCILED, serde_json::json!(true));
         let _ = store.save();
@@ -174,7 +202,10 @@ fn set_local_only_reconciled(app: &AppHandle) {
 /// `server_names` MUSS lowercased sein. Setzt anschließend den Marker.
 // ponytail: ein synchronisierter Ordner, der offline angelegt und noch nicht hochgeladen wurde,
 // wird einmalig fälschlich als local-only markiert — korrigierbar via set_folder_local_only(false).
-pub fn reconcile_local_only(app: &AppHandle, server_names: &std::collections::HashSet<String>) {
+pub fn reconcile_local_only(
+    app: &AppHandle<impl Runtime>,
+    server_names: &std::collections::HashSet<String>,
+) {
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut folders = load_folders(app);
     for f in folders.iter_mut() {
@@ -188,7 +219,7 @@ pub fn reconcile_local_only(app: &AppHandle, server_names: &std::collections::Ha
 }
 
 /// Farbe eines lokalen Ordners setzen.
-pub fn set_folder_color(app: &AppHandle, name: &str, color: Option<String>) {
+pub fn set_folder_color(app: &AppHandle<impl Runtime>, name: &str, color: Option<String>) {
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let now = chrono::Utc::now().timestamp_millis();
     let mut folders = load_folders(app);
@@ -203,7 +234,7 @@ pub fn set_folder_color(app: &AppHandle, name: &str, color: Option<String>) {
 }
 
 /// Lokalen Ordner umbenennen: Meta + folder_name aller zugehörigen Notizen aktualisieren.
-pub fn rename_folder(app: &AppHandle, old_name: &str, new_name: &str) {
+pub fn rename_folder(app: &AppHandle<impl Runtime>, old_name: &str, new_name: &str) {
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let now = chrono::Utc::now().timestamp_millis();
 
@@ -235,7 +266,7 @@ pub fn rename_folder(app: &AppHandle, old_name: &str, new_name: &str) {
 }
 
 /// Notiz speichern / überschreiben.
-pub fn put_note(app: &AppHandle, note: &Note) {
+pub fn put_note(app: &AppHandle<impl Runtime>, note: &Note) {
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut map = load_notes_map(app);
     if let Ok(v) = serde_json::to_value(note) {
@@ -245,7 +276,7 @@ pub fn put_note(app: &AppHandle, note: &Note) {
 }
 
 /// Notiz laden. Gibt `None` zurück wenn nicht vorhanden.
-pub fn get_note(app: &AppHandle, id: &str) -> Option<Note> {
+pub fn get_note(app: &AppHandle<impl Runtime>, id: &str) -> Option<Note> {
     let map = load_notes_map(app);
     map.get(id).and_then(decode_note)
 }
@@ -259,12 +290,12 @@ fn decode_note(v: &serde_json::Value) -> Option<Note> {
 
 /// Prüft ob eine Notiz im lokalen Store existiert (nach ID, unabhängig vom Ordner-Status).
 #[allow(dead_code)]
-pub fn has_note(app: &AppHandle, id: &str) -> bool {
+pub fn has_note(app: &AppHandle<impl Runtime>, id: &str) -> bool {
     load_notes_map(app).contains_key(id)
 }
 
 /// Notiz permanent entfernen.
-pub fn remove_note(app: &AppHandle, id: &str) {
+pub fn remove_note(app: &AppHandle<impl Runtime>, id: &str) {
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut map = load_notes_map(app);
     map.remove(id);
@@ -274,7 +305,7 @@ pub fn remove_note(app: &AppHandle, id: &str) {
 /// Markiert die Notiz als SYNCED — aber nur wenn sie sich seit dem Upload nicht verändert hat
 /// (gleicher updated_at, noch Pending/LocalOnly). Verhindert das Überschreiben eines Edits,
 /// der während des Upload-awaits eingetroffen ist.
-pub fn mark_synced_if_unchanged(app: &AppHandle, id: &str, uploaded_updated_at: i64) {
+pub fn mark_synced_if_unchanged(app: &AppHandle<impl Runtime>, id: &str, uploaded_updated_at: i64) {
     use crate::models::SyncStatus;
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut map = load_notes_map(app);
@@ -301,7 +332,7 @@ fn should_mark_synced(note: &Note, uploaded_updated_at: i64) -> bool {
 }
 
 /// Alle lokal gespeicherten Notizen laden.
-pub fn list_notes(app: &AppHandle) -> Vec<Note> {
+pub fn list_notes(app: &AppHandle<impl Runtime>) -> Vec<Note> {
     load_notes_map(app)
         .values()
         .filter_map(decode_note)
@@ -311,7 +342,7 @@ pub fn list_notes(app: &AppHandle) -> Vec<Note> {
 /// Alle Notizen auf PENDING zurücksetzen (Migrate zu neuem Sync-Ziel). Notizen in local-only-
 /// Ordnern werden LOCAL_ONLY (nie hochgeladen). Ersetzt Androids clearServerCaches + reset-to-pending
 /// (Desktop hat keinen ETag/Content-Hash-Cache — der Upload-Skip hängt allein am sync_status).
-pub fn mark_all_dirty(app: &AppHandle) {
+pub fn mark_all_dirty(app: &AppHandle<impl Runtime>) {
     use crate::models::SyncStatus;
     let local_only: std::collections::HashSet<String> = load_folders(app)
         .iter()
@@ -341,21 +372,21 @@ pub fn mark_all_dirty(app: &AppHandle) {
 }
 
 /// Alle Notizen hart entfernen (Replace-Vorbereitung: lokalen Stand verwerfen).
-pub fn clear_all_notes(app: &AppHandle) {
+pub fn clear_all_notes(app: &AppHandle<impl Runtime>) {
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     save_notes_map(app, &serde_json::Map::new());
 }
 
 /// Alle Ordner-Metadaten entfernen (Replace). Nötig weil der Downloader beim Wiederaufbau nur
 /// neue Ordner hinzufügt, aber nie alte entfernt — sonst blieben Geister-Ordner vom alten Ziel.
-pub fn clear_all_folders(app: &AppHandle) {
+pub fn clear_all_folders(app: &AppHandle<impl Runtime>) {
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     save_folders(app, &Vec::new());
 }
 
 /// Reconcile-Marker zurücksetzen, damit das local_only-Flag nach einem Zielwechsel neu anhand
 /// der Server-Präsenz des neuen Ziels bestimmt wird (nächster run_sync).
-pub fn reset_local_only_reconciled(app: &AppHandle) {
+pub fn reset_local_only_reconciled(app: &AppHandle<impl Runtime>) {
     if let Ok(store) = app.store(STORE_FILE) {
         store.delete(KEY_LOCAL_ONLY_RECONCILED);
         let _ = store.save();

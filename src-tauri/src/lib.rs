@@ -12,6 +12,10 @@ mod scheduler;
 mod storage;
 mod sync_engine;
 mod sync_queue;
+// Nicht unter Windows: Test-Binaries mit Tauri-App brauchen dort ein eigenes Manifest. Die Logik ist
+// plattformneutral, der Linux-Lauf genügt.
+#[cfg(all(test, not(target_os = "windows")))]
+mod sync_tests;
 mod webdav;
 
 use error::{AppError, Result};
@@ -22,7 +26,7 @@ use storage::{Credentials, Settings};
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, State,
+    AppHandle, Emitter, Manager, Runtime, State,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_store::StoreExt;
@@ -47,7 +51,7 @@ pub(crate) fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Liest die `markdown_export`-Einstellung direkt aus dem Store (kein State-Cache), damit ein
 /// Toggle beim nächsten Sync greift ohne Reconnect (Android-Parität, default false).
-pub(crate) fn markdown_export_enabled(app: &AppHandle) -> bool {
+pub(crate) fn markdown_export_enabled(app: &AppHandle<impl Runtime>) -> bool {
     app.store("settings.json")
         .ok()
         .and_then(|s| s.get("markdown_export"))
@@ -188,7 +192,7 @@ async fn get_note(id: String, app: AppHandle) -> Result<Note> {
 }
 
 #[tauri::command]
-async fn save_note(mut note: Note, app: AppHandle) -> Result<Note> {
+async fn save_note<R: Runtime>(mut note: Note, app: AppHandle<R>) -> Result<Note> {
     // ponytail: get + put ohne gemeinsamen Lock — ein Download genau dazwischen entgeht der
     // Prüfung. Fenster ohne await, also winzig; ein update-Closure im local_store schlösse es.
     let stored = local_store::get_note(&app, &note.id);
@@ -361,7 +365,7 @@ async fn create_note(
 }
 
 #[tauri::command]
-async fn delete_note(id: String, app: AppHandle) -> Result<()> {
+async fn delete_note<R: Runtime>(id: String, app: AppHandle<R>) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
     if let Some(mut note) = local_store::get_note(&app, &id) {
         note.trashed_at = Some(now);
@@ -389,7 +393,7 @@ async fn trash_note(id: String, app: AppHandle) -> Result<()> {
 }
 
 #[tauri::command]
-async fn restore_note(id: String, app: AppHandle) -> Result<()> {
+async fn restore_note<R: Runtime>(id: String, app: AppHandle<R>) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
     if let Some(mut note) = local_store::get_note(&app, &id) {
         // Ordner zwischenzeitlich gelöscht? → in den Root wiederherstellen statt in einen toten Ordner.
@@ -421,7 +425,7 @@ async fn restore_note(id: String, app: AppHandle) -> Result<()> {
 }
 
 #[tauri::command]
-async fn delete_note_permanent(id: String, app: AppHandle) -> Result<()> {
+async fn delete_note_permanent<R: Runtime>(id: String, app: AppHandle<R>) -> Result<()> {
     let note = local_store::get_note(&app, &id);
     local_store::remove_note(&app, &id);
     // Nur eine echte Server-Löschung einreihen, wenn die Notiz je am Server war —
@@ -812,8 +816,8 @@ async fn list_archive(app: AppHandle) -> Result<Vec<NoteMetadata>> {
 // ── Ordner-Commands ──────────────────────────────────────────────────────────
 
 #[tauri::command]
-async fn list_folders(app: AppHandle) -> Result<Vec<Folder>> {
-    let folders = local_store::active_folders(&app)
+async fn list_folders<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Folder>> {
+    let mut folders: Vec<Folder> = local_store::active_folders(&app)
         .into_iter()
         .map(|meta| Folder {
             name: meta.name,
@@ -821,15 +825,32 @@ async fn list_folders(app: AppHandle) -> Result<Vec<Folder>> {
             local_only: meta.local_only,
         })
         .collect();
+    // Liegt noch eine Notiz in einem anderswo gelöschten Ordner, bleibt er sichtbar, sonst stünde
+    // sie in keiner Ansicht. Nur abgeleitet, der Ordner bleibt gelöscht (Android `loadFolders`).
+    for note in local_store::list_notes(&app) {
+        let Some(name) = note.folder_name else {
+            continue;
+        };
+        if note.trashed_at.is_none()
+            && note.archived_at.is_none()
+            && !folders.iter().any(|f| f.name.eq_ignore_ascii_case(&name))
+        {
+            folders.push(Folder {
+                name,
+                color: None,
+                local_only: false,
+            });
+        }
+    }
     Ok(folders)
 }
 
 #[tauri::command]
-async fn create_folder(
+async fn create_folder<R: Runtime>(
     name: String,
     color: Option<String>,
     local_only: bool,
-    app: AppHandle,
+    app: AppHandle<R>,
 ) -> Result<Vec<Folder>> {
     if !validate_folder_name(&name) {
         return Err(AppError::WebDav(format!("Invalid folder name: {}", name)));
@@ -842,7 +863,11 @@ async fn create_folder(
 }
 
 #[tauri::command]
-async fn rename_folder(old_name: String, new_name: String, app: AppHandle) -> Result<Vec<Folder>> {
+async fn rename_folder<R: Runtime>(
+    old_name: String,
+    new_name: String,
+    app: AppHandle<R>,
+) -> Result<Vec<Folder>> {
     if !validate_folder_name(&new_name) {
         return Err(AppError::WebDav(format!(
             "Invalid folder name: {}",
@@ -892,7 +917,11 @@ async fn rename_folder(old_name: String, new_name: String, app: AppHandle) -> Re
 }
 
 #[tauri::command]
-async fn delete_folder(name: String, keep_notes: bool, app: AppHandle) -> Result<Vec<Folder>> {
+async fn delete_folder<R: Runtime>(
+    name: String,
+    keep_notes: bool,
+    app: AppHandle<R>,
+) -> Result<Vec<Folder>> {
     let now = chrono::Utc::now().timestamp_millis();
     let is_local = local_store::is_local_only(&app, Some(&name));
     let notes: Vec<_> = local_store::list_notes(&app)
@@ -905,12 +934,17 @@ async fn delete_folder(name: String, keep_notes: bool, app: AppHandle) -> Result
         })
         .collect();
 
-    if keep_notes {
-        for note in &notes {
-            if note.trashed_at.is_some() {
-                continue;
-            }
-            // Alte Server-Datei aufräumen wenn Notiz synchronisiert war
+    for note in &notes {
+        let trashed = note.trashed_at.is_some();
+        // Nur-lokaler Ordner: der Papierkorb bleibt lokal, auf dem Server liegt nichts
+        if trashed && is_local {
+            continue;
+        }
+        let mut n = note.clone();
+        if keep_notes || trashed {
+            // Auf Root, auch Notizen im Papierkorb (Android: queueOldPathDeletions). Der
+            // Ordner-Grabstein löscht das Server-Verzeichnis samt Inhalt: mit altem folderName
+            // stünde eine Notiz im Papierkorb danach ohne Server-Datei da.
             if !is_local
                 && matches!(
                     note.sync_status,
@@ -919,23 +953,13 @@ async fn delete_folder(name: String, keep_notes: bool, app: AppHandle) -> Result
             {
                 sync_queue::enqueue_move_deletions(&app, &[(note.id.clone(), Some(name.clone()))]);
             }
-            let mut n = note.clone();
             n.folder_name = None;
-            n.updated_at = now;
-            local_store::mark_dirty(&app, &mut n);
-            local_store::put_note(&app, &n);
-        }
-    } else {
-        for note in &notes {
-            if note.trashed_at.is_some() {
-                continue;
-            }
-            let mut n = note.clone();
+        } else {
             n.trashed_at = Some(now);
-            n.updated_at = now;
-            local_store::mark_dirty(&app, &mut n);
-            local_store::put_note(&app, &n);
         }
+        n.updated_at = now;
+        local_store::mark_dirty(&app, &mut n);
+        local_store::put_note(&app, &n);
     }
 
     local_store::upsert_folder(&app, &name, None, true, is_local);
@@ -971,7 +995,11 @@ async fn set_folder_color(
 }
 
 #[tauri::command]
-async fn move_notes(ids: Vec<String>, target_folder: Option<String>, app: AppHandle) -> Result<()> {
+async fn move_notes<R: Runtime>(
+    ids: Vec<String>,
+    target_folder: Option<String>,
+    app: AppHandle<R>,
+) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
     let mut move_deletions: Vec<(String, Option<String>)> = Vec::new();
     for id in &ids {
@@ -1089,10 +1117,10 @@ async fn sync(
 }
 
 #[tauri::command]
-async fn resolve_conflict(
+async fn resolve_conflict<R: Runtime>(
     id: String,
     resolution: String,
-    app: AppHandle,
+    app: AppHandle<R>,
     state: State<'_, WebDavState>,
 ) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
@@ -1119,7 +1147,18 @@ async fn resolve_conflict(
                 return Err(AppError::E2eeBlocked);
             }
             let folder = local_store::get_note(&app, &id).and_then(|n| n.folder_name);
-            let (mut note, etag) = client.get_note_with_etag(&id, folder.as_deref()).await?;
+            let (mut note, etag) = match client.get_note_with_etag(&id, folder.as_deref()).await {
+                // Auf einem anderen Gerät verschoben: dort holen, wo sie jetzt liegt.
+                Err(AppError::NoteNotFound(_)) => {
+                    let (locations, _, _) = client.list_notes_with_folders().await?;
+                    let (_, place) = locations
+                        .into_iter()
+                        .find(|(found, _)| found.eq_ignore_ascii_case(&id))
+                        .ok_or_else(|| AppError::NoteNotFound(id.clone()))?;
+                    client.get_note_with_etag(&id, place.as_deref()).await?
+                }
+                result => result?,
+            };
             note.sync_status = SyncStatus::Synced;
             local_store::put_note(&app, &note);
             // Die lokale Kopie ist jetzt exakt diese Server-Fassung — ihr ETag ist die neue Basis.
