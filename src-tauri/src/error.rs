@@ -46,6 +46,9 @@ pub enum AppError {
     #[error("Sync paused: this sync folder was end-to-end encrypted on another device. Simple Notes Desktop can't read encrypted folders yet, so nothing on the server is changed. Your notes stay on this computer. Turn encryption off on the other device to sync again.")]
     E2eeBlocked,
 
+    #[error("A folder named \"{0}\" already exists. Upper and lower case count as the same name.")]
+    FolderExists(String),
+
     /// Ungültiges Timestamp-Format
     #[allow(dead_code)]
     #[error("Invalid timestamp: {0}")]

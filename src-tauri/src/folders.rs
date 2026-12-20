@@ -53,13 +53,16 @@ pub fn validate_folder_name(name: &str) -> bool {
     true
 }
 
-/// Bereinigt einen rohen Verzeichnisnamen (z.B. aus WebDAV href).
-/// Gibt `None` zurück wenn nichts Valides übrig bleibt.
+/// Derselbe Ordner? Groß-/Kleinschreibung zählt nicht, auch nicht bei Umlauten. Gleicher Schlüssel
+/// wie in [`merge_by_name`].
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Bereinigt einen Verzeichnisnamen vom Server (schon URL-dekodiert) oder einen Ordner aus einem
+/// verschlüsselten Body. Gibt `None` zurück wenn nichts Valides übrig bleibt.
 pub fn sanitize_folder_name(raw: &str) -> Option<String> {
-    let decoded = urlencoding::decode(raw)
-        .unwrap_or_else(|_| raw.into())
-        .into_owned();
-    let trimmed = decoded.trim().trim_matches('/');
+    let trimmed = raw.trim().trim_matches('/');
     if trimmed.is_empty() {
         return None;
     }
@@ -199,11 +202,9 @@ mod tests {
     }
 
     #[test]
-    fn test_sanitize_url_encoded() {
-        assert_eq!(
-            sanitize_folder_name("My%20Notes"),
-            Some("My Notes".to_string())
-        );
+    fn test_sanitize_keeps_percent_signs() {
+        // Der Aufrufer hat schon dekodiert, ein zweites Mal machte daraus einen anderen Ordner.
+        assert_eq!(sanitize_folder_name("A%20B"), Some("A%20B".to_string()));
     }
 
     #[test]

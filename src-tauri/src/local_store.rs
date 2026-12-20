@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
 
-use crate::folders::FolderMeta;
+use crate::folders::{same_name, FolderMeta};
 use crate::models::Note;
 
 // ponytail: global lock, per-key locks if throughput matters
@@ -238,13 +238,25 @@ pub fn rename_folder(app: &AppHandle<impl Runtime>, old_name: &str, new_name: &s
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let now = chrono::Utc::now().timestamp_millis();
 
-    // Meta umbenennen
+    // Meta umbenennen. Der alte Name bekommt einen Grabstein (Android `FolderStore.rename`), sonst
+    // kommt er über folders.json auf allen Geräten als leerer Ordner zurück.
     let mut folders = load_folders(app);
-    for f in folders.iter_mut() {
-        if f.name.eq_ignore_ascii_case(old_name) {
-            f.name = new_name.to_string();
-            f.updated_at = now;
+    if let Some(pos) = folders.iter().position(|f| same_name(&f.name, old_name)) {
+        let renamed = FolderMeta {
+            name: new_name.to_string(),
+            updated_at: now,
+            deleted: false,
+            ..folders[pos].clone()
+        };
+        if renamed.local_only {
+            folders.remove(pos);
+        } else {
+            folders[pos].deleted = true;
+            folders[pos].updated_at = now;
         }
+        // Alter Grabstein des neuen Namens. Aktive Ordner lehnt der Command vorher ab.
+        folders.retain(|f| !same_name(&f.name, new_name));
+        folders.push(renamed);
     }
     save_folders(app, &folders);
 
@@ -255,7 +267,7 @@ pub fn rename_folder(app: &AppHandle<impl Runtime>, old_name: &str, new_name: &s
             let matches = obj
                 .get("folderName")
                 .and_then(|v| v.as_str())
-                .map(|s| s.eq_ignore_ascii_case(old_name))
+                .map(|s| same_name(s, old_name))
                 .unwrap_or(false);
             if matches {
                 obj.insert("folderName".to_string(), serde_json::json!(new_name));

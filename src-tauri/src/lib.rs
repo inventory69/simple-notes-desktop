@@ -19,7 +19,7 @@ mod sync_tests;
 mod webdav;
 
 use error::{AppError, Result};
-use folders::{validate_folder_name, Folder};
+use folders::{same_name, validate_folder_name, Folder};
 use models::{Note, NoteMetadata, SyncStatus};
 use std::sync::{Arc, Mutex};
 use storage::{Credentials, Settings};
@@ -882,15 +882,28 @@ async fn rename_folder<R: Runtime>(
             new_name
         )));
     }
+    // Wie Android: kein Umbenennen auf einen vorhandenen Ordner, auch nicht nur in Groß-/Klein-
+    // schreibung. Das eine mischte einen nur-lokalen Ordner in einen gesyncten, beim anderen sind
+    // alter und neuer Server-Pfad je nach Server dasselbe oder zwei verschiedene Verzeichnisse.
+    if same_name(&old_name, &new_name)
+        || local_store::active_folders(&app)
+            .iter()
+            .any(|f| same_name(&f.name, &new_name))
+    {
+        return Err(AppError::FolderExists(new_name));
+    }
     let now = chrono::Utc::now().timestamp_millis();
-    // Notizen mit Server-Kopie sammeln — für Move-Cleanup der alten Server-Pfade
+    // Notizen mit Server-Kopie sammeln — für Move-Cleanup der alten Server-Pfade. Nicht bei einem
+    // nur-lokalen Ordner: dort behaltene Server-Kopien gehen dieses Gerät nichts mehr an.
+    let is_local = local_store::is_local_only(&app, Some(&old_name));
     let to_move: Vec<(String, Option<String>)> = local_store::list_notes(&app)
         .into_iter()
         .filter(|n| {
-            n.folder_name
-                .as_deref()
-                .map(|f| f.eq_ignore_ascii_case(&old_name))
-                .unwrap_or(false)
+            !is_local
+                && n.folder_name
+                    .as_deref()
+                    .map(|f| same_name(f, &old_name))
+                    .unwrap_or(false)
                 && matches!(
                     n.sync_status,
                     SyncStatus::Synced | SyncStatus::Pending | SyncStatus::Conflict
@@ -907,7 +920,7 @@ async fn rename_folder<R: Runtime>(
         if note
             .folder_name
             .as_deref()
-            .map(|f| f.eq_ignore_ascii_case(&new_name))
+            .map(|f| same_name(f, &new_name))
             .unwrap_or(false)
         {
             let mut n = note;
@@ -1036,11 +1049,11 @@ async fn move_notes<R: Runtime>(
 }
 
 #[tauri::command]
-async fn set_folder_local_only(
+async fn set_folder_local_only<R: Runtime>(
     name: String,
     local_only: bool,
     remove_from_server: bool,
-    app: AppHandle,
+    app: AppHandle<R>,
 ) -> Result<Vec<Folder>> {
     if local_only {
         // Ordner als local-only markieren — Sync-Engine überspringt ihn künftig

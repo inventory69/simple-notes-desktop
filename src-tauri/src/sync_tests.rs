@@ -1,6 +1,7 @@
 //! Ganze Sync-Zyklen: der echte `run_sync` und die echten Tauri-Commands gegen einen WebDAV im
 //! Speicher. Gegenstück zu Androids `SyncHarness.kt`/`FakeWebDav`, die Szenarien sind von dort.
 
+use crate::error::AppError;
 use crate::models::{Note, SyncStatus};
 use crate::sync_engine::{run_sync, SyncSummary};
 use crate::webdav::WebDavClient;
@@ -624,6 +625,21 @@ async fn a_renamed_folder_keeps_its_notes() {
     b.sync().await;
     assert_eq!(b.get(&id).folder_name.as_deref(), Some("Job"));
     assert!(b.get(&id).trashed_at.is_none());
+    assert_eq!(b.folders().await, ["Job"]);
+    assert_eq!(a.folders().await, ["Job"]);
+
+    // Zurück auf den alten Namen, der inzwischen einen Grabstein hat.
+    tick();
+    crate::rename_folder("Job".into(), "Work".into(), a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    a.sync().await;
+    b.sync().await;
+    for device in [&a, &b] {
+        assert_eq!(device.folders().await, ["Work"]);
+        assert_eq!(device.get(&id).folder_name.as_deref(), Some("Work"));
+    }
 }
 
 #[tokio::test]
@@ -820,4 +836,34 @@ async fn saving_the_open_note_does_not_undo_a_move_or_a_deletion() {
     assert_eq!(saved.content, "typed later");
     assert_eq!(saved.folder_name.as_deref(), Some("Work"));
     assert!(saved.trashed_at.is_some());
+}
+
+// ── Endgültig löschen und Umbenennen ─────────────────────────────────────────
+
+#[tokio::test]
+async fn a_folder_cannot_be_renamed_onto_an_existing_name() {
+    let (server, a, _b, _id) = shared_note(Some("Übung")).await;
+    a.create_folder("Private", true).await;
+    a.write("Secret", Some("Private")).await;
+    for name in ["Private", "PRIVATE", "übung"] {
+        let renamed = crate::rename_folder("Übung".into(), name.into(), a.handle()).await;
+        assert!(matches!(renamed, Err(AppError::FolderExists(_))), "{name}");
+    }
+    a.sync().await;
+    assert_eq!(a.folders().await.len(), 2);
+    assert_eq!(server.notes().len(), 1);
+}
+
+#[tokio::test]
+async fn renaming_a_local_only_folder_leaves_kept_server_copies() {
+    let (server, a, _b, _id) = shared_note(Some("Work")).await;
+    crate::set_folder_local_only("Work".into(), true, false, a.handle())
+        .await
+        .unwrap();
+    tick();
+    crate::rename_folder("Work".into(), "Mine".into(), a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(server.notes().len(), 1);
 }
