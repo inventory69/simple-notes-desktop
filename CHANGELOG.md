@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Sync folders that were end-to-end encrypted in the Android app can be unlocked and synced on this computer ([4255077](https://github.com/inventory69/simple-notes-desktop/commit/42550775da7669ce1dc8a237f13db0743afd2df1), [a5fcf6e](https://github.com/inventory69/simple-notes-desktop/commit/a5fcf6ef7a3d477e8e85730b42880cfda3b6342a))
+  - Enter the passphrase or the recovery code once, from the banner or in the settings; notes, folders and images are then encrypted before they are uploaded
+  - Changes made on this computer in the meantime are merged with those of the other devices; if the text of a note was changed on both sides, you decide
+  - If the encryption file is missing on the server, sync pauses and asks instead of uploading readable notes
+  - Turning encryption on or off stays in the Android app, and Markdown export is off in encrypted folders
+  - Requested by [@SilentCoderHere](https://github.com/SilentCoderHere) in [simple-notes-sync#9](https://github.com/inventory69/simple-notes-sync/issues/9)
+- Checklists can be sorted by unchecked first, then A to Z, matching the Android app v2.28.0 ([f22d448](https://github.com/inventory69/simple-notes-desktop/commit/f22d44812be12d9d45a1806b48a3db83bcc4e3f6))
+- On Linux, values for `WEBKIT_DISABLE_DMABUF_RENDERER` and `WEBKIT_DISABLE_COMPOSITING_MODE` set from outside are respected; setting both to 0 turns GPU rendering back on ([9af7504](https://github.com/inventory69/simple-notes-desktop/commit/9af75040079af539dc645561f110a7087a890c19))
+
+### Fixed
+
+- A folder named `.` or `..` in the shared folder list can no longer make the app delete all notes or the whole WebDAV directory on the server ([339ceb1](https://github.com/inventory69/simple-notes-desktop/commit/339ceb13ee2bd8b70643f18a23440ec78561393e))
+- A full disk or a crash while saving no longer leaves an empty notes file, which looked like "no notes" on the next start ([325357f](https://github.com/inventory69/simple-notes-desktop/commit/325357fa9113e2c5b194810ff8d587a7efa24da6))
+  - A file that cannot be read is kept as `.broken`, and saving a note to a full disk shows an error and is tried again
+- Cancelling a change of server or sync folder no longer stores the new target ([da02ce1](https://github.com/inventory69/simple-notes-desktop/commit/da02ce10d5766cbb504b1cd06d79b0f206a6c12b))
+  - Nothing is changed until the server has been reached; if the switch fails, the old settings are put back
+- Turning on Markdown export or taking notes along to a new server no longer overwrites the other version of a note with an open conflict ([d3879de](https://github.com/inventory69/simple-notes-desktop/commit/d3879de14fbe7ca7648cd3988c5cd4114c767f50))
+  - After a change of server, a folder that could not be listed is no longer marked as local-only for good
+- Editing a note again soon after its upload no longer ends in a conflict on Nextcloud ([a958d0b](https://github.com/inventory69/simple-notes-desktop/commit/a958d0b6ce9d99929d9ea55a3caf2566a3963fdd))
+  - Syncing with Apache no longer fails because the server had just closed the idle connection
+  - A note that was moved and then permanently deleted no longer comes back, and a note permanently deleted on another device also leaves the trash here
+  - Images that only the server version of a note uses are no longer deleted from the server
+- Renaming a folder now reaches the other devices, and the old name no longer comes back as an empty folder ([66c4780](https://github.com/inventory69/simple-notes-desktop/commit/66c478089541bed7142061c7a1fbb40373b57b77))
+  - Renaming a folder to an existing name is refused; upper and lower case count as the same name
+- Text typed while a save is running is no longer lost, and notes without changes are no longer saved and uploaded again ([8a97903](https://github.com/inventory69/simple-notes-desktop/commit/8a979035823011797ac625ed747c9bb5c82099d1))
+  - Unsaved text is kept when switching notes or saving the settings, also with autosave off or after a failed save
+  - Saving the open note no longer undoes a move, pin, archive, trash or color that was set from the note list
+- Folder deletions and colors from other devices now arrive, and deleting a folder no longer removes notes that another device added or changed ([bd23ecb](https://github.com/inventory69/simple-notes-desktop/commit/bd23ecb07205bd54e6fd7c3e8340ba0208b7b5f0))
+  - A failed read no longer overwrites the shared folder and deletion lists with an empty state
+  - "Use server" now works for notes that were moved on the server
+- Notes in the trash keep their server file when their folder is deleted ([b53b43e](https://github.com/inventory69/simple-notes-desktop/commit/b53b43e28528f2df5b03d224244a8f380b29b3fb))
+- Search results no longer vanish when a note is saved or a sync finishes, and a short click no longer starts multi-select ([a53fb69](https://github.com/inventory69/simple-notes-desktop/commit/a53fb69b042c3c553667806e69e17aa87ad13583))
+- Checklists keep the focus, the caret and the scroll position when ticking, deleting or syncing ([9b26555](https://github.com/inventory69/simple-notes-desktop/commit/9b2655599d01ade925d4cb3f96f94f2cb38fc23b))
+  - Long items are no longer cut off after the window width changes
+- Tab indents a checklist item by the order shown on screen, also while checked items are sorted below ([7974aff](https://github.com/inventory69/simple-notes-desktop/commit/7974affb40c36094c7b8427cb02b46b9e278e2fa))
+
 ## [0.17.0] - 2026-12-16
 
 ### Added
