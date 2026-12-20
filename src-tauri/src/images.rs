@@ -60,6 +60,13 @@ pub fn process(bytes: &[u8], src_ext: &str, mode: CompressionMode) -> Result<(Ve
         );
     }
 
+    // Der WebP-Encoder kann nur RGB8 und RGBA8, alles andere (16 Bit, Graustufen) meldet
+    // „Unimplemented".
+    let img = match img {
+        DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) => img,
+        other if other.color().has_alpha() => DynamicImage::ImageRgba8(other.to_rgba8()),
+        other => DynamicImage::ImageRgb8(other.to_rgb8()),
+    };
     let encoder = webp::Encoder::from_image(&img).map_err(|e| AppError::Image(e.to_string()))?;
     let encoded = if mode == CompressionMode::Lossless {
         encoder.encode_lossless()
@@ -329,6 +336,25 @@ mod tests {
         let (out, ext) = process(&bytes, "png", CompressionMode::Lossless).unwrap();
         assert_eq!(ext, "webp");
         assert_eq!(&out[0..4], b"RIFF");
+    }
+
+    #[test]
+    fn test_process_converts_16_bit_and_grayscale() {
+        let rgba16 = DynamicImage::ImageRgba16(image::ImageBuffer::from_pixel(
+            8,
+            8,
+            image::Rgba([65535, 0, 0, 32768]),
+        ));
+        let luma8 = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([90])));
+        for img in [rgba16, luma8] {
+            let mut buf = Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+            for mode in [CompressionMode::Compressed, CompressionMode::Lossless] {
+                let (out, ext) = process(buf.get_ref(), "png", mode).unwrap();
+                assert_eq!(ext, "webp");
+                assert_eq!(&out[8..12], b"WEBP");
+            }
+        }
     }
 
     #[test]
