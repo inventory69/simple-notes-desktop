@@ -183,6 +183,16 @@ If your antivirus flags the file, please [open an issue](https://github.com/inve
 
 ---
 
+## 🔏 Code signing policy
+
+The Windows installers are not signed yet. We are applying to the SignPath Foundation; once the project is accepted, this applies to Windows releases: free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Committer, reviewer and approver:** [inventory69](https://github.com/inventory69)
+- **What gets signed:** only installers built by [GitHub Actions](https://github.com/inventory69/simple-notes-desktop/actions/workflows/build.yml) from a release tag of this repository. Each release is approved by hand.
+- **Privacy:** there is no telemetry. The app only connects to the WebDAV server you enter. On Windows it also asks GitHub for a new version at startup, which you can turn off in the settings, and downloads the update when you install it.
+
+---
+
 ## 🤝 Contributing
 
 Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.

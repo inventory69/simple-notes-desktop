@@ -183,6 +183,16 @@ Schlägt dein Virenscanner an, [öffne bitte ein Issue](https://github.com/inven
 
 ---
 
+## 🔏 Richtlinie zur Code-Signatur
+
+Die Windows-Installer sind noch nicht signiert. Wir bewerben uns bei der SignPath Foundation. Wird das Projekt aufgenommen, gilt für Windows-Releases: kostenlose Code-Signatur durch [SignPath.io](https://about.signpath.io/), Zertifikat von der [SignPath Foundation](https://signpath.org/).
+
+- **Committer, Reviewer und Freigabe:** [inventory69](https://github.com/inventory69)
+- **Was signiert wird:** nur Installer, die [GitHub Actions](https://github.com/inventory69/simple-notes-desktop/actions/workflows/build.yml) aus einem Release-Tag dieses Repositorys baut. Jedes Release wird von Hand freigegeben.
+- **Datenschutz:** Es gibt keine Telemetrie. Die App verbindet sich nur mit dem WebDAV-Server, den du einträgst. Unter Windows fragt sie beim Start zusätzlich bei GitHub nach einer neuen Version, was du in den Einstellungen abschalten kannst, und lädt das Update, wenn du es installierst.
+
+---
+
 ## 🤝 Mitmachen
 
 Beiträge sind willkommen! Lies [CONTRIBUTING.md](CONTRIBUTING.md) für Richtlinien.
