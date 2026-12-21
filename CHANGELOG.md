@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - If the encryption file is missing on the server, sync pauses and asks instead of uploading readable notes
   - Turning encryption on or off stays in the Android app, and Markdown export is off in encrypted folders
   - Requested by [@SilentCoderHere](https://github.com/SilentCoderHere) in [simple-notes-sync#9](https://github.com/inventory69/simple-notes-sync/issues/9)
+- Release files carry a signed build provenance, so you can check that a download came from our public build ([3006e30](https://github.com/inventory69/simple-notes-desktop/commit/3006e30666731c9957e503ced343c7bb79480029))
+  - The README explains why some antivirus engines flag the unsigned Windows setup and how to verify a file
 - Checklists can be sorted by unchecked first, then A to Z, matching the Android app v2.28.0 ([f22d448](https://github.com/inventory69/simple-notes-desktop/commit/f22d44812be12d9d45a1806b48a3db83bcc4e3f6))
 - On Linux, values for `WEBKIT_DISABLE_DMABUF_RENDERER` and `WEBKIT_DISABLE_COMPOSITING_MODE` set from outside are respected; setting both to 0 turns GPU rendering back on ([9af7504](https://github.com/inventory69/simple-notes-desktop/commit/9af75040079af539dc645561f110a7087a890c19))
 

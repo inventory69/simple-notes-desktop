@@ -172,6 +172,15 @@ sudo pacman -S fuse2
 sudo apt install libfuse2
 ```
 
+### Windows: antivirus or VirusTotal warning
+
+The Windows installers are not code-signed yet, so a few engines that judge files purely by machine learning may flag the `.exe` setup. In v0.17.0 they flagged the installer wrapper (NSIS, supplied by Tauri), while the app inside it was clean on all engines. If in doubt, check that your file is the one our public build produced:
+
+- Compare its SHA-256 (`Get-FileHash <file>` in PowerShell) with the one shown next to the file on the [release page](https://github.com/inventory69/simple-notes-desktop/releases/latest).
+- For releases after v0.17.0, verify the signed build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify <file> --repo inventory69/simple-notes-desktop`
+
+If your antivirus flags the file, please [open an issue](https://github.com/inventory69/simple-notes-desktop/issues) with the name of the engine and the detection.
+
 ---
 
 ## 🤝 Contributing

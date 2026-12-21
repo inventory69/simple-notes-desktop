@@ -172,6 +172,15 @@ sudo pacman -S fuse2
 sudo apt install libfuse2
 ```
 
+### Windows: Warnung vom Virenscanner oder von VirusTotal
+
+Die Windows-Installer sind noch nicht signiert. Einzelne Engines, die rein per maschinellem Lernen urteilen, schlagen deshalb manchmal bei der `.exe` an. Bei v0.17.0 betraf das die Installer-Hülle (NSIS, kommt von Tauri), die App darin war bei allen Engines sauber. Im Zweifel prüfst du, ob deine Datei wirklich aus unserem öffentlichen Build stammt:
+
+- Vergleiche die SHA-256 (`Get-FileHash <Datei>` in der PowerShell) mit der, die auf der [Release-Seite](https://github.com/inventory69/simple-notes-desktop/releases/latest) neben der Datei steht.
+- Für Releases nach v0.17.0 prüfst du mit der [GitHub CLI](https://cli.github.com/) den signierten Herkunftsnachweis: `gh attestation verify <Datei> --repo inventory69/simple-notes-desktop`
+
+Schlägt dein Virenscanner an, [öffne bitte ein Issue](https://github.com/inventory69/simple-notes-desktop/issues) mit dem Namen der Engine und der Erkennung.
+
 ---
 
 ## 🤝 Mitmachen
