@@ -2,7 +2,7 @@
 //! Speicher. Gegenstück zu Androids `SyncHarness.kt`/`FakeWebDav`, die Szenarien sind von dort.
 
 use crate::activity_log::{self, Op};
-use crate::e2ee_migration::{self, Migration, Phase};
+use crate::e2ee_migration::{self, Confirmed, Migration, Phase};
 use crate::error::AppError;
 use crate::models::{Note, SyncStatus};
 use crate::store::StoreExt;
@@ -39,6 +39,11 @@ struct Dav {
     during_put: Option<Hook>,
     /// Ebenso beim nächsten GET einer Notiz.
     during_get: Option<Hook>,
+    /// Ebenso bei der nächsten Anfrage `"METHOD /pfad"`, bevor sie wirkt.
+    during: HashMap<String, Hook>,
+    /// Je `"METHOD /pfad"`: Die Anfrage wirkt, aber die Verbindung bricht vor der Antwort ab. Mit
+    /// Länge kommen von einem PUT nur so viele Bytes an, wie hacdias/webdav sie liegen lässt.
+    lost: HashMap<String, Option<usize>>,
     requests: Vec<String>,
     etag_counter: u32,
 }
@@ -86,15 +91,22 @@ impl Dav {
     }
 }
 
+fn request_key(req: &Request) -> String {
+    format!("{} {}", req.method, req.url.path())
+}
+
 #[derive(Clone)]
 struct FakeDav(Arc<Mutex<Dav>>);
 
 impl Respond for FakeDav {
     fn respond(&self, req: &Request) -> ResponseTemplate {
         let path = req.url.path();
-        let key = format!("{} {}", req.method, path);
+        let key = request_key(req);
         let mut dav = self.0.lock().unwrap();
         dav.requests.push(key.clone());
+        if let Some(hook) = dav.during.remove(&key) {
+            hook(&mut dav);
+        }
         if let Some(code) = dav.forced.get(&key) {
             return ResponseTemplate::new(*code);
         }
@@ -182,6 +194,26 @@ impl Server {
         let dav = FakeDav(Arc::default());
         dav.0.lock().unwrap().dirs.insert("/".to_string());
         let http = MockServer::start().await;
+        let (is_lost, effect) = (dav.clone(), dav.clone());
+        Mock::given(move |req: &Request| {
+            is_lost
+                .0
+                .lock()
+                .unwrap()
+                .lost
+                .contains_key(&request_key(req))
+        })
+        .respond_with_err(move |req: &Request| {
+            effect.respond(req);
+            let mut dav = effect.0.lock().unwrap();
+            let arrived = dav.lost[&request_key(req)];
+            if let (Some(n), Some((body, _))) = (arrived, dav.files.get_mut(req.url.path())) {
+                body.truncate(n);
+            }
+            std::io::Error::other("connection lost")
+        })
+        .mount(&http)
+        .await;
         Mock::given(matchers::any())
             .respond_with(dav.clone())
             .mount(&http)
@@ -220,7 +252,24 @@ impl Server {
     }
 
     fn recover(&self) {
-        self.dav().forced.clear();
+        let mut dav = self.dav();
+        dav.forced.clear();
+        dav.lost.clear();
+    }
+
+    /// Alle Anfragen seit dem letzten Aufruf, die etwas ändern, auch MKCOL.
+    fn take_changes(&self) -> Vec<String> {
+        let mut requests = std::mem::take(&mut self.dav().requests);
+        requests.retain(|r| !r.starts_with("GET") && !r.starts_with("PROPFIND"));
+        requests
+    }
+
+    /// Alles, was auf dem Server liegt.
+    fn contents(&self) -> (BTreeSet<String>, BTreeMap<String, Vec<u8>>) {
+        let dav = self.dav();
+        let files = dav.files.iter();
+        let files = files.map(|(path, (body, _))| (path.clone(), body.clone()));
+        (dav.dirs.clone(), files.collect())
     }
 }
 
@@ -369,6 +418,14 @@ impl Device {
     fn set_setting(&self, key: &str, value: impl Into<serde_json::Value>) {
         let settings = self.app.handle().store("settings.json").unwrap();
         settings.set(key, value);
+    }
+
+    /// Server, Nutzer und Ordner stehen in den Einstellungen, wie nach „Connect".
+    fn save_target(&self, server: &Server) {
+        self.set_setting("server_url", server.http.uri());
+        self.set_setting("username", "u");
+        self.set_setting("password", "p");
+        self.set_setting("sync_folder", "notes");
     }
 
     fn e2ee_status(&self) -> e2ee::Status {
@@ -1805,11 +1862,7 @@ async fn migrating_desktop() -> (Server, Device, String) {
     let gone = desktop.write("Gone", None).await;
     let moved = desktop.write("Moved", None).await;
     desktop.sync().await;
-    desktop.set_setting("server_url", server.http.uri());
-    desktop.set_setting("username", "u");
-    desktop.set_setting("password", "p");
-    desktop.set_setting("sync_folder", "notes");
-
+    desktop.save_target(&server);
     start_job(&desktop);
     desktop.edit(&id, "typed meanwhile").await;
     desktop.move_to(&moved, Some("Work")).await;
@@ -3164,4 +3217,891 @@ async fn a_redirected_upload_is_no_success() {
         assert!(strict.create_marker("{}").await.is_err(), "{code}");
     }
     assert!(server.dav().files.contains_key("/new1"));
+}
+
+// ── Verschlüsselung einschalten: Prüfen, Anspruch, Abbrechen ────────────────
+
+const CLAIM: &str = "MKCOL /notes-e2ee/";
+const PUT_MARKER: &str = "PUT /notes-e2ee/e2ee.json";
+const REMOVE: [&str; 2] = ["DELETE /notes-e2ee/", "DELETE /notes-e2ee-assets/"];
+
+/// Desktop mit gespeichertem Ziel und einer Notiz auf dem Server, die er kennt.
+async fn plain_desktop() -> (Server, Device, String) {
+    let server = Server::start().await;
+    let a = Device::connected_to(&server).await;
+    a.save_target(&server);
+    let id = a.write("Note", None).await;
+    a.sync().await;
+    server.dav().requests.clear();
+    (server, a, id)
+}
+
+async fn start_with(device: &Device, confirmed: Confirmed) -> Outcome {
+    let (passphrase, code) = (PASSPHRASE.to_string(), RECOVERY_CODE.to_string());
+    e2ee_migration::start(device.app.handle(), passphrase, code, confirmed).await
+}
+
+type Outcome = crate::error::Result<()>;
+
+/// Neuer Auftrag, ohne die langsame Schlüsselableitung von `start`.
+fn new_job(device: &Device) -> Migration {
+    let (marker, key) = vector_marker();
+    Migration {
+        target: device.client.e2ee_marker_url(),
+        username: "u".to_string(),
+        phase: Phase::Prepared,
+        marker: String::from_utf8(marker).unwrap(),
+        key: key.try_into().unwrap(),
+        sources: Vec::new(),
+        copied: HashMap::new(),
+        deletions: None,
+    }
+}
+
+/// Gültiger Marker eines anderen Geräts, mit dessen Schlüssel.
+fn foreign_marker() -> (String, [u8; 32]) {
+    let key = [9; 32];
+    let mut marker: serde_json::Value = serde_json::from_slice(&vector_marker().0).unwrap();
+    let canary = crypto::seal(&key, crypto::CANARY, crypto::FORMAT.as_bytes()).unwrap();
+    marker["canary"] = hex::encode(canary).into();
+    (marker.to_string(), key)
+}
+
+fn phase(device: &Device) -> Option<Phase> {
+    let job = e2ee_migration::load(device.app.handle()).unwrap();
+    job.map(|job| job.phase)
+}
+
+/// Legt den Auftrag samt einer liegen gebliebenen `.tmp` in dieser Phase ab.
+fn job_in(device: &Device, phase: Phase) -> Migration {
+    let job = Migration {
+        phase,
+        ..new_job(device)
+    };
+    e2ee_migration::save(device.app.handle(), &job).unwrap();
+    std::fs::write(job_file(device).with_extension("tmp"), "key").unwrap();
+    job
+}
+
+/// Von Auftrag und Schlüssel ist nichts mehr auf der Platte.
+fn no_job_left(device: &Device) -> bool {
+    let files = std::fs::read_dir(&device.dir).unwrap();
+    let mut names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+    !names.any(|n| n.starts_with("e2ee_"))
+}
+
+async fn resume(device: &Device, replace_leftover: bool) -> Outcome {
+    e2ee_migration::resume(device.app.handle(), replace_leftover).await
+}
+
+async fn cancel(device: &Device, delete_unproven: bool) -> Outcome {
+    e2ee_migration::cancel(device.app.handle(), delete_unproven).await
+}
+
+const REPLACE: Confirmed = Confirmed {
+    replace_leftover: true,
+    skip_missing_images: false,
+};
+
+#[tokio::test]
+async fn turning_on_syncs_first_and_then_claims_the_folder() {
+    let (server, a, id) = plain_desktop().await;
+    let gone = a.write("Gone", None).await;
+    a.sync().await;
+    crate::delete_note_permanent(gone.clone(), a.handle())
+        .await
+        .unwrap();
+    a.edit(&id, "typed before").await;
+    server.dav().requests.clear();
+
+    // Der Auftrag liegt schon auf der Platte, wenn die erste Anfrage dafür kommt.
+    let file = job_file(&a);
+    let claim: Hook = Box::new(move |dav| {
+        let job = std::fs::read_to_string(&file).expect("no job before the first request");
+        assert!(job.contains("PREPARED"));
+        assert!(dav.files.contains_key(LEDGER_PLAIN), "sync came later");
+    });
+    server.dav().during.insert(CLAIM.to_string(), claim);
+    start_with(&a, Confirmed::default()).await.unwrap();
+
+    // Erst der normale Sync mit Warteschlange, danach nur noch Anspruch und Marker.
+    let changes = server.take_changes();
+    let claimed = changes.iter().position(|r| r == CLAIM).unwrap();
+    assert_eq!(changes[claimed..], [CLAIM, PUT_MARKER]);
+    assert!(changes[..claimed].contains(&format!("DELETE /notes/{gone}.json")));
+    let note = server.note_at(&format!("/notes/{id}.json"));
+    assert_eq!(note.content, "typed before");
+
+    let job = e2ee_migration::load(a.app.handle()).unwrap().unwrap();
+    assert!(job.phase == Phase::Source);
+    let marker = String::from_utf8(server.dav().files[MARKER].0.clone()).unwrap();
+    assert_eq!(marker, job.marker);
+    let marker = crypto::Marker::parse(&marker).unwrap();
+    assert_eq!(marker.unlock_with(PASSPHRASE).unwrap(), job.key);
+    assert_eq!(marker.unlock_with(RECOVERY_CODE).unwrap(), job.key);
+    // Der Schlüssel steht nur im Auftrag, und der hält den Sync auf.
+    assert!(!a.dir.join("e2ee_key.json").exists());
+    assert!(matches!(
+        a.sync().await.gate_error,
+        Some(AppError::E2eeMigrating)
+    ));
+    // Kein zweiter Auftrag über den ersten.
+    let again = start_with(&a, REPLACE).await;
+    assert!(matches!(again, Err(AppError::E2eeMigrating)));
+    let again = e2ee_migration::begin(a.app.handle(), new_job(&a), true).await;
+    assert!(matches!(again, Err(AppError::E2eeMigrating)));
+    assert!(e2ee_migration::load(a.app.handle()).unwrap() == Some(job));
+    assert_eq!(server.take_changes(), [""; 0]);
+}
+
+const LEDGER_PLAIN: &str = "/notes/deletions.json";
+
+/// Scheitert die Vorprüfung, ist nichts geschrieben, weder auf dem Server noch hier.
+async fn refused(server: &Server, device: &Device, confirmed: Confirmed) -> AppError {
+    let (before, local) = (server.contents(), local_state(device));
+    server.dav().requests.clear();
+    let error = start_with(device, confirmed).await.unwrap_err();
+    assert_eq!(server.take_changes(), [""; 0], "{error}");
+    assert_eq!(server.contents(), before);
+    assert_eq!(local_state(device), local);
+    assert!(phase(device).is_none(), "{error}");
+    error
+}
+
+#[tokio::test]
+async fn an_occupied_target_is_refused_without_writing() {
+    let (server, a, _id) = plain_desktop().await;
+    // Rest von früher, oder ein Gerät, das eben anfängt: auch leer und auch nur die Bilder.
+    for dir in ["/notes-e2ee/", "/notes-e2ee-assets/"] {
+        server.dav().dirs.insert(dir.to_string());
+        let error = refused(&server, &a, Confirmed::default()).await;
+        assert!(matches!(error, AppError::E2eeLeftover), "{dir}: {error}");
+        server.dav().dirs.remove(dir);
+    }
+    server.dav().dirs.insert("/notes-e2ee/".to_string());
+    // Ein Marker wird auch nach Rückfrage nicht ersetzt, auch kein kaputter.
+    let (foreign, _) = foreign_marker();
+    let page = "<html>Login</html>";
+    for text in [&foreign, "", &foreign[..foreign.len() / 2], page] {
+        server.dav().put(MARKER, text.as_bytes().to_vec());
+        for confirmed in [Confirmed::default(), REPLACE] {
+            let error = refused(&server, &a, confirmed).await;
+            let expected = matches!(error, AppError::E2eeBlocked | AppError::E2eeAlreadyOn);
+            assert!(expected, "{text}: {error}");
+        }
+    }
+    server.dav().files.remove(MARKER);
+
+    // Dieses Gerät verschlüsselt den Ordner schon, nur der Marker fehlt: Das ist kein Rest.
+    let (_, key) = foreign_marker();
+    e2ee::save_key(a.app.handle(), &a.client.e2ee_marker_url(), &key).unwrap();
+    let error = refused(&server, &a, REPLACE).await;
+    assert!(matches!(error, AppError::E2eeMarkerGone), "{error}");
+}
+
+#[tokio::test]
+async fn an_open_conflict_is_named_before_turning_on() {
+    let (server, a, b, id) = shared_note(None).await;
+    a.save_target(&server);
+    a.edit(&id, "from a").await;
+    b.edit(&id, "from b").await;
+    b.sync().await;
+
+    // Erst der Sync beim Einschalten findet ihn. Dann gibt es trotzdem noch keinen Auftrag.
+    server.dav().requests.clear();
+    let error = start_with(&a, Confirmed::default()).await.unwrap_err();
+    assert!(matches!(&error, AppError::E2eeConflicts(names) if names == "\"Note\""));
+    assert!(phase(&a).is_none());
+    assert!(!server.take_changes().contains(&CLAIM.to_string()));
+
+    let error = refused(&server, &a, Confirmed::default()).await;
+    assert!(matches!(&error, AppError::E2eeConflicts(names) if names == "\"Note\""));
+}
+
+#[tokio::test]
+async fn a_failed_or_blocked_sync_stops_before_the_job() {
+    let (server, a, _id) = plain_desktop().await;
+    // Das Letzte, was die Vorprüfung liest. Danach beginnt der Sync.
+    let last = "PROPFIND /notes-assets/".to_string();
+    let hooks: [Hook; 2] = [
+        Box::new(|dav| {
+            dav.forced.insert("PROPFIND /notes/".to_string(), 503);
+        }),
+        // Ein anderes Gerät war inzwischen fertig.
+        Box::new(|dav| {
+            dav.dirs.insert("/notes-e2ee/".to_string());
+            dav.put(MARKER, foreign_marker().0.into_bytes());
+        }),
+    ];
+    for hook in hooks {
+        server.dav().during.insert(last.clone(), hook);
+        server.dav().requests.clear();
+        let error = start_with(&a, Confirmed::default()).await.unwrap_err();
+        let expected = matches!(error, AppError::WebDav(_) | AppError::E2eeBlocked);
+        assert!(expected, "{error}");
+        assert!(server.dav().during.is_empty());
+        assert!(phase(&a).is_none());
+        let changes = server.take_changes();
+        assert!(!changes.iter().any(|r| r.contains("e2ee")), "{changes:?}");
+        server.recover();
+    }
+}
+
+#[tokio::test]
+async fn unreadable_files_are_named_before_turning_on() {
+    let (server, a, id) = plain_desktop().await;
+    a.create_folder("Work", false).await;
+    let other = a.write("Other", Some("Work")).await;
+    a.sync().await;
+    let good = server.contents().1;
+    let path = format!("/notes/{id}.json");
+    let in_work = format!("/notes/Work/{other}.json");
+    let half = |path: &str| good[path][..good[path].len() / 2].to_vec();
+
+    let broken = [
+        (path.as_str(), half(&path), format!("\"Note ({id}.json)\"")),
+        (path.as_str(), Vec::new(), format!("\"Note ({id}.json)\"")),
+        // Unter dem Namen liegt eine andere Notiz.
+        (
+            path.as_str(),
+            good[&in_work].clone(),
+            format!("\"Note ({id}.json)\""),
+        ),
+        (
+            in_work.as_str(),
+            b"{}".to_vec(),
+            format!("\"Other (Work/{other}.json)\""),
+        ),
+        (
+            "/notes/folders.json",
+            b"[{".to_vec(),
+            "\"folders.json\"".to_string(),
+        ),
+        (LEDGER_PLAIN, half(&path), "\"deletions.json\"".to_string()),
+    ];
+    for (file, body, name) in broken {
+        server.dav().put(file, body);
+        let error = refused(&server, &a, Confirmed::default()).await;
+        let AppError::E2eeSourceUnreadable(names) = &error else {
+            panic!("{file}: {error}");
+        };
+        assert_eq!(*names, name);
+        server.dav().files.remove(file);
+        if let Some(body) = good.get(file) {
+            server.dav().put(file, body.clone());
+        }
+    }
+    // Alle auf einmal, auch eine, die hier niemand kennt.
+    let unknown = "aaaaaaaa-1111-2222-3333-444444444444";
+    server.dav().put(&path, Vec::new());
+    server
+        .dav()
+        .put(&format!("/notes/{unknown}.json"), Vec::new());
+    let error = refused(&server, &a, Confirmed::default()).await.to_string();
+    assert!(error.contains(&id) && error.contains(unknown), "{error}");
+
+    // Fehlt der ganze Ordner, sind nicht einfach keine Notizen da.
+    server.dav().dirs.remove("/notes/");
+    let error = refused(&server, &a, Confirmed::default()).await;
+    assert!(matches!(error, AppError::FolderNotFound(_)), "{error}");
+    server.dav().dirs.insert("/notes/".to_string());
+
+    // Ein Fehler des Servers ist etwas anderes und nennt keine Notiz.
+    for request in [
+        format!("GET {path}"),
+        "PROPFIND /notes/Work/".to_string(),
+        "GET /notes/folders.json".to_string(),
+        "PROPFIND /notes-e2ee/".to_string(),
+    ] {
+        server.fail(&request, 503);
+        let error = refused(&server, &a, Confirmed::default()).await;
+        assert!(matches!(error, AppError::WebDav(_)), "{request}: {error}");
+        server.recover();
+    }
+}
+
+#[tokio::test]
+async fn a_missing_image_is_named_before_turning_on() {
+    let (server, a, id) = plain_desktop().await;
+    a.edit(&id, &format!("![x](.assets/{IMAGE})")).await;
+    a.sync().await;
+    let app = a.app.handle();
+    let named = |error: &AppError, name: &str| match error {
+        AppError::E2eeImagesMissing(names) => names == name,
+        _ => false,
+    };
+    let error = refused(&server, &a, Confirmed::default()).await;
+    assert!(named(&error, "\"Note\""), "{error}");
+    // Auch nach Bestätigung bleibt es nur bei diesem Punkt nachsichtig.
+    let anyway = Confirmed {
+        skip_missing_images: true,
+        ..Confirmed::default()
+    };
+    e2ee_migration::check(&a.client, app, anyway).await.unwrap();
+    server.dav().dirs.insert("/notes-e2ee/".to_string());
+    let error = refused(&server, &a, anyway).await;
+    assert!(matches!(error, AppError::E2eeLeftover), "{error}");
+    server.dav().dirs.remove("/notes-e2ee/");
+
+    // Hier oder auf dem Server reicht.
+    let check = || e2ee_migration::check(&a.client, app, Confirmed::default());
+    server
+        .dav()
+        .put(&format!("/notes-assets/{IMAGE}"), b"x".to_vec());
+    check().await.unwrap();
+    server.dav().files.remove(&format!("/notes-assets/{IMAGE}"));
+    assets::save_asset(app, IMAGE, b"x").unwrap();
+    check().await.unwrap();
+    assets::delete_local(app, IMAGE);
+
+    // Nur lokale Ordner gehen nicht mit, ihre Bilder fehlen also niemandem.
+    a.create_folder("Private", true).await;
+    a.move_to(&id, Some("Private")).await;
+    a.sync().await;
+    check().await.unwrap();
+    // Auf dem Server gelöschte bleiben ebenso hier.
+    let mut gone = a.get(&id);
+    gone.folder_name = None;
+    gone.sync_status = SyncStatus::DeletedOnServer;
+    local_store::put_note(app, &gone);
+    check().await.unwrap();
+    gone.sync_status = SyncStatus::Synced;
+    local_store::put_note(app, &gone);
+    assert!(named(&check().await.unwrap_err(), "\"Note\""));
+    gone.sync_status = SyncStatus::DeletedOnServer;
+    local_store::put_note(app, &gone);
+
+    // Eine Kopie im nur lokalen Ordner, die auf dem Server geblieben ist, geht mit.
+    let mut kept = gone;
+    kept.title = "Kept copy".to_string();
+    server.dav().dirs.insert("/notes/Private/".to_string());
+    let body = serde_json::to_vec(&kept).unwrap();
+    server.dav().put(&format!("/notes/Private/{id}.json"), body);
+    let error = refused(&server, &a, Confirmed::default()).await;
+    assert!(named(&error, "\"Kept copy\""), "{error}");
+}
+
+#[tokio::test]
+async fn two_devices_turning_on_at_once_end_with_one_folder() {
+    let (server, a, b) = two_devices().await;
+    a.save_target(&server);
+    b.save_target(&server);
+    let (theirs, key) = foreign_marker();
+    let mine = new_job(&a);
+    let other = Migration {
+        marker: theirs.clone(),
+        key,
+        ..new_job(&b)
+    };
+    let (first, second) = tokio::join!(
+        e2ee_migration::begin(a.app.handle(), mine.clone(), false),
+        e2ee_migration::begin(b.app.handle(), other, false),
+    );
+    assert!(first.is_ok() != second.is_ok(), "{first:?} {second:?}");
+    let ((winner, marker), (loser, lost)) = if first.is_ok() {
+        ((&a, mine.marker), (&b, second))
+    } else {
+        ((&b, theirs), (&a, first))
+    };
+    assert!(matches!(
+        lost,
+        Err(AppError::E2eeLeftover | AppError::E2eeBlocked)
+    ));
+    assert!(phase(winner) == Some(Phase::Source));
+    let before = server.contents();
+    assert_eq!(before.1[MARKER], marker.as_bytes());
+
+    // Auch nach „ersetzen" bleibt der Ordner des ersten Geräts, das zweite kann beitreten.
+    if phase(loser).is_some() {
+        let result = resume(loser, true).await;
+        assert!(matches!(result, Err(AppError::E2eeBlocked)), "{result:?}");
+    }
+    assert!(no_job_left(loser));
+    assert_eq!(server.contents(), before);
+}
+
+#[tokio::test]
+async fn a_lost_answer_to_the_claim_proves_nothing() {
+    for give_up in [false, true] {
+        let (server, a, id) = plain_desktop().await;
+        server.dav().lost.insert(CLAIM.to_string(), None);
+        let result = e2ee_migration::begin(a.app.handle(), new_job(&a), false).await;
+        assert!(matches!(result, Err(AppError::E2eeLeftover)), "{result:?}");
+        server.recover();
+        // Der Ordner kann auch von einem anderen Gerät sein.
+        assert!(server.contents().0.contains("/notes-e2ee/"));
+        assert!(phase(&a) == Some(Phase::Prepared));
+        server.take_changes();
+        let result = resume(&a, false).await;
+        assert!(matches!(result, Err(AppError::E2eeLeftover)), "{result:?}");
+        assert_eq!(server.take_changes(), [""; 0]);
+
+        if give_up {
+            cancel(&a, false).await.unwrap();
+            assert_eq!(server.take_changes(), [""; 0]);
+            assert!(no_job_left(&a));
+            a.edit(&id, "after").await;
+            assert!(a.sync().await.gate_error.is_none());
+        } else {
+            resume(&a, true).await.unwrap();
+            let [notes, images] = REMOVE;
+            let changes = server.take_changes();
+            assert_eq!(changes, [images, notes, CLAIM, PUT_MARKER]);
+            assert!(phase(&a) == Some(Phase::Source));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_claim_is_no_claim() {
+    let (server, a, _id) = plain_desktop().await;
+    // 200, 202 und 207 hat der Fake nie, aber mancher Server. Nur 201 zählt.
+    for code in [200, 202, 207, 403, 405, 423, 507] {
+        server.fail(CLAIM, code);
+        let result = match phase(&a) {
+            None => e2ee_migration::begin(a.app.handle(), new_job(&a), false).await,
+            Some(_) => resume(&a, false).await,
+        };
+        assert!(matches!(result, Err(AppError::WebDav(_))), "{code}");
+        assert!(phase(&a) == Some(Phase::Prepared), "{code}");
+    }
+    assert!(!server.take_changes().contains(&PUT_MARKER.to_string()));
+    server.recover();
+    resume(&a, false).await.unwrap();
+    assert!(phase(&a) == Some(Phase::Source));
+}
+
+#[tokio::test]
+async fn a_lost_answer_to_the_marker_is_continued() {
+    let (server, a, _id) = plain_desktop().await;
+    let job = new_job(&a);
+    server.dav().lost.insert(PUT_MARKER.to_string(), None);
+    let result = e2ee_migration::begin(a.app.handle(), job.clone(), false).await;
+    assert!(matches!(result, Err(AppError::NetworkError(_))));
+    assert!(phase(&a) == Some(Phase::Claimed));
+    server.recover();
+    server.take_changes();
+    resume(&a, false).await.unwrap();
+    assert_eq!(server.take_changes(), [""; 0]);
+    assert!(phase(&a) == Some(Phase::Source));
+}
+
+#[tokio::test]
+async fn a_cut_off_marker_is_written_again() {
+    let (server, a, _id) = plain_desktop().await;
+    let marker = new_job(&a).marker;
+    let format = marker.find(crypto::FORMAT).unwrap() + crypto::FORMAT.len() + 1;
+    for arrived in [0, 1, format, marker.len() / 2, marker.len() - 1] {
+        let lost = Some(arrived);
+        server.dav().lost.insert(PUT_MARKER.to_string(), lost);
+        let result = e2ee_migration::begin(a.app.handle(), new_job(&a), false).await;
+        assert!(matches!(result, Err(AppError::NetworkError(_))));
+        assert_eq!(server.contents().1[MARKER].len(), arrived);
+        assert!(phase(&a) == Some(Phase::Claimed));
+        server.recover();
+        server.take_changes();
+
+        resume(&a, false).await.unwrap();
+        assert_eq!(server.take_changes(), [PUT_MARKER]);
+        assert_eq!(server.contents().1[MARKER], marker.as_bytes());
+        assert!(phase(&a) == Some(Phase::Source));
+        cancel(&a, false).await.unwrap();
+    }
+
+    // Später ebenso, der Auftrag bleibt in seiner Phase. Vor dem Anspruch beweist ein Anfang nichts,
+    // erst der ganze Marker.
+    half_copied(&server, "");
+    job_in(&a, Phase::Copy);
+    resume(&a, false).await.unwrap();
+    assert_eq!(server.take_changes(), [PUT_MARKER]);
+    assert!(phase(&a) == Some(Phase::Copy));
+    job_in(&a, Phase::Prepared);
+    half_copied(&server, &marker[..marker.len() - 1]);
+    assert!(resume(&a, true).await.is_err());
+    assert!(phase(&a) == Some(Phase::Prepared));
+    half_copied(&server, &marker);
+    resume(&a, true).await.unwrap();
+    assert!(phase(&a) == Some(Phase::Source));
+    assert_eq!(server.take_changes(), [""; 0]);
+}
+
+/// Eine Seite mit 200 statt des Markers ist kein anderes Gerät. Mit dem Auftrag ginge der einzige
+/// Schlüssel verloren.
+#[tokio::test]
+async fn a_page_instead_of_the_marker_never_drops_the_job() {
+    let (server, a, _id) = plain_desktop().await;
+    for phase_now in [Phase::Prepared, Phase::Claimed, Phase::Copy] {
+        job_in(&a, phase_now);
+        server.dav().dirs.insert("/notes-e2ee/".to_string());
+        server.dav().put(MARKER, b"<html>Login</html>".to_vec());
+        let result = resume(&a, true).await;
+        assert!(matches!(result, Err(AppError::Crypto(_))), "{result:?}");
+        assert!(phase(&a) == Some(phase_now));
+        assert_eq!(server.take_changes(), [""; 0]);
+    }
+}
+
+#[tokio::test]
+async fn a_foreign_marker_drops_only_the_job() {
+    let (server, a, _id) = plain_desktop().await;
+    server.dav().dirs.insert("/notes-e2ee/".to_string());
+    server.dav().dirs.insert("/notes-e2ee-assets/".to_string());
+    let (foreign, _) = foreign_marker();
+    let newer = foreign.replace("\"version\":1", "\"version\":2");
+    assert_ne!(foreign, newer);
+    let phases = [
+        Phase::Prepared,
+        Phase::Claimed,
+        Phase::Source,
+        Phase::Copy,
+        Phase::Verify,
+        Phase::Publish,
+    ];
+    for marker in [foreign, newer] {
+        server.dav().put(MARKER, marker.into_bytes());
+        let before = server.contents();
+        for phase_now in phases {
+            job_in(&a, phase_now);
+            let result = resume(&a, true).await;
+            assert!(matches!(result, Err(AppError::E2eeBlocked)), "{result:?}");
+            assert!(no_job_left(&a));
+
+            job_in(&a, phase_now);
+            cancel(&a, true).await.unwrap();
+            assert!(no_job_left(&a));
+        }
+        assert_eq!(server.take_changes(), [""; 0]);
+        assert_eq!(server.contents(), before);
+        // Ab jetzt gilt die normale Sperre.
+        let why = a.sync().await.gate_error.unwrap().e2ee_why();
+        assert!(matches!(why, Some("e2ee_active" | "e2ee_newer_version")));
+    }
+
+    // Er kommt genau zwischen dem Nachsehen und dem eigenen.
+    let (server, a, _id) = plain_desktop().await;
+    let (foreign, _) = foreign_marker();
+    let body = foreign.clone().into_bytes();
+    let theirs: Hook = Box::new(move |dav| {
+        dav.put(MARKER, body);
+    });
+    server.dav().during.insert(PUT_MARKER.to_string(), theirs);
+    let result = e2ee_migration::begin(a.app.handle(), new_job(&a), false).await;
+    assert!(matches!(result, Err(AppError::PreconditionFailed)));
+    let result = resume(&a, false).await;
+    assert!(matches!(result, Err(AppError::E2eeBlocked)), "{result:?}");
+    assert!(no_job_left(&a));
+    assert_eq!(server.contents().1[MARKER], foreign.as_bytes());
+}
+
+#[tokio::test]
+async fn a_removed_or_replaced_folder_stops_the_job() {
+    let (server, a, _id) = plain_desktop().await;
+    let theirs = "/notes-e2ee/aaaaaaaa-1111-2222-3333-444444444444.json";
+    let changes: [(Phase, fn(&mut Dav)); 5] = [
+        // Vor dem Marker ist der eigene Ordner da und leer, und Bilder gibt es keine.
+        (Phase::Claimed, |dav| {
+            dav.dirs.remove("/notes-e2ee/");
+        }),
+        (Phase::Claimed, |dav| {
+            dav.put("/notes-e2ee/x.json", b"x".to_vec());
+        }),
+        (Phase::Claimed, |dav| {
+            dav.dirs.insert("/notes-e2ee-assets/".to_string());
+        }),
+        (Phase::Source, |_| {}),
+        (Phase::Copy, |dav| {
+            dav.dirs.remove("/notes-e2ee/");
+        }),
+    ];
+    for (phase_now, change) in changes {
+        job_in(&a, phase_now);
+        {
+            let mut dav = server.dav();
+            dav.dirs.insert("/notes-e2ee/".to_string());
+            change(&mut dav);
+        }
+        let result = resume(&a, true).await;
+        assert!(
+            matches!(result, Err(AppError::E2eeTargetGone)),
+            "{result:?}"
+        );
+        assert!(phase(&a) == Some(phase_now));
+        assert_eq!(server.take_changes(), [""; 0]);
+        let mut dav = server.dav();
+        dav.files.remove(theirs);
+        dav.files.remove("/notes-e2ee/x.json");
+        dav.dirs.retain(|d| !d.starts_with("/notes-e2ee"));
+    }
+}
+
+/// Eigener verschlüsselter Ordner mitten im Kopieren.
+fn half_copied(server: &Server, marker: &str) {
+    let mut dav = server.dav();
+    for dir in ["/notes-e2ee/", "/notes-e2ee-assets/"] {
+        dav.dirs.insert(dir.to_string());
+    }
+    dav.put(MARKER, marker.as_bytes().to_vec());
+    let note = "/notes-e2ee/aaaaaaaa-1111-2222-3333-444444444444.json";
+    dav.put(note, b"SNC1".to_vec());
+    dav.put(&format!("/notes-e2ee-assets/{IMAGE}"), b"SNC1".to_vec());
+    dav.requests.clear();
+}
+
+#[tokio::test]
+async fn cancelling_removes_the_own_copy_and_then_the_job() {
+    let (server, a, id) = plain_desktop().await;
+    a.edit(&id, "typed meanwhile").await;
+    let before = server.contents();
+    let marker = new_job(&a).marker;
+    for phase_now in [Phase::Claimed, Phase::Source, Phase::Copy, Phase::Verify] {
+        // Abgeschnitten sperrt er andere Geräte trotzdem.
+        for text in [marker.as_str(), &marker[..marker.len() / 2], ""] {
+            half_copied(&server, text);
+            job_in(&a, phase_now);
+            // Bis zum Schluss sperrt der Auftrag.
+            let file = job_file(&a);
+            let last: Hook = Box::new(move |_| assert!(file.exists()));
+            server.dav().during.insert(REMOVE[1].to_string(), last);
+            cancel(&a, false).await.unwrap();
+            assert_eq!(server.take_changes(), REMOVE);
+            assert!(server.dav().during.is_empty());
+            assert_eq!(server.contents(), before);
+            assert!(no_job_left(&a));
+        }
+    }
+    cancel(&a, false).await.unwrap();
+    assert_eq!(server.dav().requests, [""; 0]);
+
+    // Danach läuft der normale Sync, als wäre nichts gewesen.
+    assert!(a.sync().await.gate_error.is_none());
+    let note = server.note_at(&format!("/notes/{id}.json"));
+    assert_eq!(note.content, "typed meanwhile");
+}
+
+#[tokio::test]
+async fn cancelling_never_deletes_what_is_not_proven_to_be_its_own() {
+    let (server, a, _id) = plain_desktop().await;
+    let marker = new_job(&a).marker;
+    let later = [Phase::Claimed, Phase::Source, Phase::Copy, Phase::Verify];
+
+    // Vor dem Anspruch gehört ihm nichts, egal was dort liegt.
+    for text in [marker.as_str(), ""] {
+        half_copied(&server, text);
+        let before = server.contents();
+        job_in(&a, Phase::Prepared);
+        cancel(&a, true).await.unwrap();
+        assert!(no_job_left(&a));
+        assert_eq!(server.contents(), before);
+    }
+    // Ordner da, aber kein Marker.
+    server.dav().files.remove(MARKER);
+    let before = server.contents();
+    for phase_now in later {
+        job_in(&a, phase_now);
+        cancel(&a, true).await.unwrap();
+        assert!(no_job_left(&a));
+        assert_eq!(server.contents(), before);
+    }
+    // Bilder ohne Ordner, bevor dieses Gerät welche angelegt hat.
+    server.dav().dirs.remove("/notes-e2ee/");
+    server
+        .dav()
+        .files
+        .retain(|p, _| !p.starts_with("/notes-e2ee/"));
+    let before = server.contents();
+    job_in(&a, Phase::Claimed);
+    cancel(&a, true).await.unwrap();
+    assert_eq!(server.contents(), before);
+
+    // Fertig: Andere Geräte können schon beigetreten sein. Auch wenn die Liste halb ist.
+    half_copied(&server, &marker);
+    server.dav().put(LEDGER, b"SN".to_vec());
+    let before = server.contents();
+    for phase_now in later {
+        let job = job_in(&a, phase_now);
+        let result = cancel(&a, true).await;
+        assert!(matches!(result, Err(AppError::E2eeCancelTooLate)));
+        assert!(e2ee_migration::load(a.app.handle()).unwrap() == Some(job));
+        assert_eq!(server.contents(), before);
+    }
+    server.dav().files.remove(LEDGER);
+    let before = server.contents();
+    job_in(&a, Phase::Publish);
+    let result = cancel(&a, true).await;
+    assert!(matches!(result, Err(AppError::E2eeCancelTooLate)));
+    assert_eq!(server.contents(), before);
+    assert_eq!(server.take_changes(), [""; 0]);
+}
+
+#[tokio::test]
+async fn a_failed_cancel_can_be_repeated() {
+    let (server, a, _id) = plain_desktop().await;
+    let before = server.contents();
+    let marker = new_job(&a).marker;
+    let requests = [
+        format!("GET {MARKER}"),
+        "PROPFIND /notes-e2ee/".to_string(),
+        REMOVE[0].to_string(),
+        REMOVE[1].to_string(),
+    ];
+    for request in &requests {
+        for answer in [None, Some(503), Some(207)] {
+            half_copied(&server, &marker);
+            job_in(&a, Phase::Copy);
+            match answer {
+                Some(code) => server.fail(request, code),
+                None => {
+                    server.dav().lost.insert(request.clone(), None);
+                }
+            }
+            assert!(cancel(&a, false).await.is_err(), "{request} {answer:?}");
+            assert!(phase(&a) == Some(Phase::Copy), "{request} {answer:?}");
+            server.recover();
+            cancel(&a, false).await.unwrap();
+            assert_eq!(server.contents(), before, "{request} {answer:?}");
+            assert!(no_job_left(&a));
+        }
+    }
+
+    // 404 auf alles schickt auch ein Proxy, hinter dem der Server gerade fehlt.
+    half_copied(&server, &marker);
+    let copy = server.contents();
+    job_in(&a, Phase::Copy);
+    for request in &requests {
+        server.fail(request, 404);
+    }
+    server.fail("PROPFIND /notes/", 404);
+    let result = cancel(&a, false).await;
+    assert!(matches!(result, Err(AppError::FolderNotFound(_))));
+    assert!(phase(&a) == Some(Phase::Copy));
+    assert_eq!(server.contents(), copy);
+}
+
+#[tokio::test]
+async fn an_unreadable_job_can_be_cancelled() {
+    let (server, a, _id) = plain_desktop().await;
+    let plain = server.contents();
+    let good = serde_json::to_string(&new_job(&a)).unwrap();
+    let broken = || {
+        std::fs::write(job_file(&a), &good[..good.len() / 2]).unwrap();
+        server.dav().requests.clear();
+    };
+    // Kein Marker: nichts auf dem Server sperrt, ein Rest bleibt für die Rückfrage beim nächsten Mal.
+    broken();
+    cancel(&a, false).await.unwrap();
+    assert!(no_job_left(&a));
+    half_copied(&server, "");
+    server.dav().files.remove(MARKER);
+    let leftover = server.contents();
+    broken();
+    cancel(&a, true).await.unwrap();
+    assert!(no_job_left(&a));
+    assert_eq!(server.contents(), leftover);
+    assert!(a.sync().await.gate_error.is_none());
+
+    // Fertig verschlüsselt: Die normale Sperre fragt nach der Passphrase.
+    half_copied(&server, &new_job(&a).marker);
+    server.dav().put(LEDGER, b"SNC1".to_vec());
+    let finished = server.contents();
+    for confirmed in [false, true] {
+        broken();
+        cancel(&a, confirmed).await.unwrap();
+        assert!(no_job_left(&a));
+        assert_eq!(server.contents(), finished);
+    }
+    let blocked = a.sync().await.gate_error;
+    assert!(matches!(blocked, Some(AppError::E2eeBlocked)));
+
+    // Unfertig: Es kann das eigene sein oder ein anderes Gerät, das gerade verschlüsselt.
+    server.dav().files.remove(LEDGER);
+    let unfinished = server.contents();
+    broken();
+    let result = cancel(&a, false).await;
+    assert!(matches!(result, Err(AppError::E2eeUnproven)), "{result:?}");
+    assert_eq!(server.contents(), unfinished);
+    assert!(job_file(&a).exists());
+    assert_eq!(server.take_changes(), [""; 0]);
+    cancel(&a, true).await.unwrap();
+    assert_eq!(server.take_changes(), REMOVE);
+    assert_eq!(server.contents(), plain);
+    assert!(no_job_left(&a));
+
+    // Der Server antwortet nicht richtig: Das beweist nichts.
+    broken();
+    for request in [format!("GET {MARKER}"), "PROPFIND /notes-e2ee/".to_string()] {
+        server.fail(&request, 503);
+        assert!(cancel(&a, true).await.is_err());
+        assert!(job_file(&a).exists());
+        server.recover();
+    }
+    // Auch die Einstellungen sind weg: Dann gibt es keinen Server mehr, der dazugehört.
+    let settings = a.app.handle().store("settings.json").unwrap();
+    settings.delete("server_url");
+    broken();
+    cancel(&a, false).await.unwrap();
+    assert!(no_job_left(&a));
+    assert_eq!(server.dav().requests, [""; 0]);
+}
+
+/// Marker und Schlüssel im Auftrag gehören zusammen, sonst wäre alles Kopierte für immer unlesbar.
+#[tokio::test]
+async fn a_job_whose_key_does_not_fit_its_marker_is_unreadable() {
+    let (server, a, _id) = plain_desktop().await;
+    let mut job = new_job(&a);
+    job.key[0] ^= 1;
+    e2ee_migration::save(a.app.handle(), &job).unwrap();
+    assert!(e2ee_migration::load(a.app.handle()).is_err());
+    assert!(resume(&a, true).await.is_err());
+    assert_eq!(server.dav().requests, [""; 0]);
+}
+
+/// `save_credentials` und `save_settings` warten nicht auf den Lock.
+#[tokio::test]
+async fn a_job_for_a_target_changed_meanwhile_is_dropped_before_the_first_request() {
+    let (server, a, _id) = plain_desktop().await;
+    let changes = [
+        ("server_url", "http://127.0.0.1:1"),
+        ("username", "other"),
+        ("sync_folder", "other"),
+    ];
+    for (key, value) in changes {
+        a.set_setting(key, value);
+        let result = e2ee_migration::begin(a.app.handle(), new_job(&a), true).await;
+        assert!(matches!(result, Err(AppError::E2eeOtherTarget)), "{key}");
+        assert!(no_job_left(&a), "{key}");
+
+        // Ein laufender Auftrag bleibt dagegen, bis sein Ziel wieder eingetragen ist.
+        job_in(&a, Phase::Copy);
+        for result in [resume(&a, true).await, cancel(&a, true).await] {
+            assert!(matches!(result, Err(AppError::E2eeOtherTarget)), "{key}");
+        }
+        assert!(phase(&a) == Some(Phase::Copy));
+        assert_eq!(server.dav().requests, [""; 0], "{key}");
+        a.save_target(&server);
+        cancel(&a, false).await.unwrap();
+        server.dav().requests.clear();
+    }
+}
+
+#[tokio::test]
+async fn a_full_disk_never_leaves_a_claim_without_a_job() {
+    let (server, a, _id) = plain_desktop().await;
+    let tmp = job_file(&a).with_extension("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let result = e2ee_migration::begin(a.app.handle(), new_job(&a), false).await;
+    assert!(matches!(result, Err(AppError::StorageError(_))));
+    assert!(phase(&a).is_none());
+    assert_eq!(server.dav().requests, [""; 0]);
+    std::fs::remove_dir(&tmp).unwrap();
+
+    // Voll erst nach dem Anlegen: Der Besitz ist nicht festgehalten, also gilt er nicht.
+    let full: Hook = Box::new(move |_| std::fs::create_dir(&tmp).unwrap());
+    server.dav().during.insert(CLAIM.to_string(), full);
+    let result = e2ee_migration::begin(a.app.handle(), new_job(&a), false).await;
+    assert!(matches!(result, Err(AppError::StorageError(_))));
+    assert!(phase(&a) == Some(Phase::Prepared));
+    assert_eq!(server.take_changes(), [CLAIM]);
+    std::fs::remove_dir(job_file(&a).with_extension("tmp")).unwrap();
+    let result = resume(&a, false).await;
+    assert!(matches!(result, Err(AppError::E2eeLeftover)), "{result:?}");
 }

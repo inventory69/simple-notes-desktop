@@ -1362,6 +1362,18 @@ fn configured_target(app: &AppHandle<impl Runtime>) -> Result<Option<WebDavClien
     WebDavClient::new(&url, "", "", &folder).map(Some)
 }
 
+/// Client mit den gespeicherten Zugangsdaten, dazu der Nutzer. Anders als der Client im State immer
+/// auf dem Stand der Einstellungen.
+pub(crate) fn saved_account(app: &AppHandle<impl Runtime>) -> Result<(WebDavClient, String)> {
+    let saved = |key| saved_string(app, key);
+    let url = saved("server_url")?.ok_or(AppError::NotConnected)?;
+    let username = saved("username")?.ok_or(AppError::NotConnected)?;
+    let password = saved("password")?.ok_or(AppError::NotConnected)?;
+    let folder = saved("sync_folder")?.unwrap_or_else(|| "notes".to_string());
+    let client = WebDavClient::new(&url, &username, &password, &folder)?;
+    Ok((client, username))
+}
+
 fn saved_string(app: &AppHandle<impl Runtime>, key: &str) -> Result<Option<String>> {
     let value = app.store("settings.json")?.get(key);
     Ok(value.and_then(|v| v.as_str().map(String::from)))

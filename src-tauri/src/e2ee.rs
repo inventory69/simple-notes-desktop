@@ -7,7 +7,7 @@ use crate::crypto::{CryptoError, Marker};
 use crate::error::{AppError, Result};
 use crate::folders::same_name;
 use crate::models::{DeletionLedger, DeletionRecord, Note, SyncStatus};
-use crate::store::replace_file;
+use crate::store::{remove_if_present, replace_file};
 use crate::webdav::{etags_match, NoteFile, WebDavClient};
 use crate::{e2ee_migration, local_store, sync_engine, sync_queue};
 use serde::{Deserialize, Serialize};
@@ -69,10 +69,7 @@ fn delete_key(app: &AppHandle<impl Runtime>, target: &str) -> Result<()> {
         files.push(path);
     }
     for file in files {
-        match std::fs::remove_file(file) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(storage(e)),
-            _ => {}
-        }
+        remove_if_present(&file).map_err(storage)?;
     }
     Ok(())
 }

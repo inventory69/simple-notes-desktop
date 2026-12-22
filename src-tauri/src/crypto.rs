@@ -67,7 +67,6 @@ fn random<T: Generate>() -> Result<T, CryptoError> {
 }
 
 /// Neuer Masterkey. Er entsteht einmal beim Einschalten und ändert sich nie.
-#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4
 pub fn generate_master_key() -> Result<[u8; KEY_BYTES], CryptoError> {
     random()
 }
@@ -128,7 +127,7 @@ pub fn kek(secret: &str, salt: &[u8], iterations: u32) -> [u8; KEY_BYTES] {
 }
 
 /// Neuer Recovery-Code (120 Bit), wie er angezeigt wird: `ABCD-EFGH-JKMN-PQRS-TVWX-YZ01`.
-#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4
+#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 6
 pub fn generate_recovery_code() -> Result<String, CryptoError> {
     Ok(recovery_code(&random()?))
 }
@@ -182,7 +181,6 @@ impl Marker {
     /// Text einer neuen `e2ee.json` für `master_key`, mit frischen Salts und Nonces. Rechnet
     /// zweimal PBKDF2, also nicht auf einem async-Thread. Die Mindestlänge der Passphrase prüft der
     /// Aufrufer, hier scheitert nur eine leere.
-    #[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4
     pub fn create(
         master_key: &[u8; KEY_BYTES],
         passphrase: &str,

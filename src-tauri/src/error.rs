@@ -75,6 +75,37 @@ pub enum AppError {
     #[error("The encryption file is back on the server, so this sync folder is still encrypted. Nothing was changed.")]
     E2eeStillOn,
 
+    // Einschalten ([`crate::e2ee_migration`]). `{0}` nennt die Betroffenen in Anführungszeichen.
+    #[error("This sync folder already has an encryption file.")]
+    E2eeAlreadyOn,
+
+    /// `{sync_folder}-e2ee/` oder `-e2ee-assets/` ohne Marker. Löschen nur nach Rückfrage.
+    #[error("There is already an encrypted folder on the server. It may be left over from before, or another device is turning on encryption right now.")]
+    E2eeLeftover,
+
+    #[error("Resolve the conflicts in these notes first: {0}.")]
+    E2eeConflicts(String),
+
+    #[error("These files on the server can't be read: {0}.")]
+    E2eeSourceUnreadable(String),
+
+    #[error("These notes show images that are neither on this computer nor on the server: {0}.")]
+    E2eeImagesMissing(String),
+
+    /// Marker oder Ordner des Auftrags sind weg. Neu beginnen ist gefahrlos, hier ist nichts umgestellt.
+    #[error("The encrypted folder on the server was removed or replaced. Cancel, then turn on encryption again.")]
+    E2eeTargetGone,
+
+    #[error("Encryption is being turned on for another server, username or sync folder. Enter that one again to continue or to cancel.")]
+    E2eeOtherTarget,
+
+    #[error("The encrypted copy is complete and other devices may already use it. It can't be cancelled any more.")]
+    E2eeCancelTooLate,
+
+    /// Der Auftrag ist unlesbar, und auf dem Server liegt eine unfertige Kopie. Löschen nur nach Rückfrage.
+    #[error("There is an unfinished encrypted copy on the server. It may be from this computer, or another device is turning on encryption right now.")]
+    E2eeUnproven,
+
     #[error("A folder named \"{0}\" already exists. Upper and lower case count as the same name.")]
     FolderExists(String),
 

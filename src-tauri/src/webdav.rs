@@ -242,7 +242,6 @@ impl WebDavClient {
     }
 
     /// Derselbe Client für das Einschalten der Verschlüsselung, siehe [`StrictClient`].
-    #[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4
     pub fn strict(&self) -> Result<StrictClient> {
         Ok(StrictClient(Self {
             client: http_client(self.timeout, Policy::none())?,
@@ -1238,7 +1237,6 @@ impl WebDavClient {
 #[derive(Clone, Copy)]
 pub enum Dir {
     Notes,
-    #[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4
     Assets,
 }
 
@@ -1259,7 +1257,6 @@ pub struct Entry {
 /// wie Erfolg aussieht.
 pub struct StrictClient(WebDavClient);
 
-#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4 (Bilder, Ordner- und Löschliste: 5)
 impl StrictClient {
     /// Antwort nur mit einem Code aus `accept`. 404 kommt als `FolderNotFound`, keine Antwort als
     /// `NetworkError`: Dann ist offen, ob der Server die Anfrage noch ausgeführt hat.
@@ -1312,14 +1309,31 @@ impl StrictClient {
     /// Schreibt den Marker, aber nie über einen vorhandenen (`PreconditionFailed`). `Ok` heißt, er
     /// steht Zeichen für Zeichen dort.
     pub async fn create_marker(&self, text: &str) -> Result<()> {
+        self.put_marker(text, |put| put.header("If-None-Match", "*"))
+            .await
+    }
+
+    /// Ersetzt, was dort liegt. Nur für den eigenen Marker, der abgeschnitten ankam. `Ok` wie bei
+    /// [`Self::create_marker`].
+    // ponytail: ohne `If-Match`, das werten nicht alle Server aus. Zwischen Lesen und Schreiben bleibt
+    // ein kleines Fenster.
+    pub async fn rewrite_marker(&self, text: &str) -> Result<()> {
+        self.put_marker(text, |put| put).await
+    }
+
+    async fn put_marker(
+        &self,
+        text: &str,
+        condition: impl FnOnce(RequestBuilder) -> RequestBuilder,
+    ) -> Result<()> {
         let request = self
             .0
             .client
             .put(self.0.e2ee_marker_url())
             .header("Authorization", &self.0.auth_header)
             .header("Content-Type", "application/json")
-            .header("If-None-Match", "*")
             .body(text.to_string());
+        let request = condition(request);
         // 202 und 207 bestätigen den Schreibvorgang nicht (Android-Parität).
         self.send("PUT e2ee.json", request, &[200, 201, 204])
             .await?;
@@ -1341,6 +1355,28 @@ impl StrictClient {
             .header("Authorization", &self.0.auth_header);
         self.send(&format!("MKCOL {url}"), request, &[201]).await?;
         Ok(())
+    }
+
+    /// Löscht ein verschlüsseltes Verzeichnis samt Inhalt in einem DELETE. Schon weg ist auch recht.
+    pub async fn remove_dir(&self, dir: Dir) -> Result<()> {
+        let url = self.dir_url(dir);
+        // Im Klartext-Layout wären das alle Notizen.
+        if !self.0.encrypted() {
+            return Err(AppError::WebDav(format!("Refused to delete {url}")));
+        }
+        let request = self
+            .0
+            .client
+            .delete(&url)
+            .header("Authorization", &self.0.auth_header);
+        // 207 heißt: Ein Teil ist noch da.
+        match self
+            .send(&format!("DELETE {url}"), request, &[200, 204])
+            .await
+        {
+            Ok(_) | Err(AppError::FolderNotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Alles in `dir`, ohne `dir` selbst.
@@ -1377,6 +1413,16 @@ impl StrictClient {
             files.extend(strict_note_files(&entries, Some(&folder)));
         }
         Ok(Some(files))
+    }
+
+    /// Notiz aus [`Self::list_notes`]. `ParseError` heißt: Die Datei ist da, aber nicht diese Notiz.
+    pub async fn note(&self, file: &NoteFile) -> Result<Note> {
+        let note = self.0.get_note(&file.id, file.folder.as_deref()).await?;
+        if !note.id.eq_ignore_ascii_case(&file.id) {
+            let error = format!("{}.json contains {}", file.id, note.id);
+            return Err(AppError::ParseError(error));
+        }
+        Ok(note)
     }
 
     /// `folders.json`, ein Fehler auch dann, wenn nur ein Eintrag unlesbar ist.
@@ -2614,11 +2660,18 @@ mod tests {
                 Ok(text) => assert_eq!((name.as_str(), text.as_deref()), HTML_MARKER),
             }
             assert!(client.create_marker("{}").await.is_err(), "PUT: {name}");
+            assert!(client.rewrite_marker("{}").await.is_err(), "PUT: {name}");
             for dir in [Dir::Notes, Dir::Assets] {
                 assert!(client.create_dir(dir).await.is_err(), "MKCOL: {name}");
                 assert!(client.list(dir).await.is_err(), "PROPFIND: {name}");
             }
             assert!(client.list_notes().await.is_err(), "notes: {name}");
+            let file = NoteFile {
+                id: "id".to_string(),
+                folder: None,
+                etag: None,
+            };
+            assert!(client.note(&file).await.is_err(), "note: {name}");
             assert!(client.folders().await.is_err(), "folders.json: {name}");
             assert!(client.deletions().await.is_err(), "deletions.json: {name}");
         }
@@ -2639,6 +2692,27 @@ mod tests {
         // Schreiben ins Leere ist auch bei 404 kein Erfolg.
         assert!(client.create_dir(Dir::Notes).await.is_err());
         assert!(client.create_marker("{}").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_strict_removes_only_encrypted_folders() {
+        let codes = [
+            202, 207, 301, 400, 401, 403, 405, 409, 412, 423, 429, 500, 503,
+        ];
+        for (code, removed) in [(200, true), (204, true), (404, true)]
+            .into_iter()
+            .chain(codes.map(|c| (c, false)))
+        {
+            let (server, plain) = strict_against(ResponseTemplate::new(code)).await;
+            let encrypted = plain.0.with_key(Vec::new()).strict().unwrap();
+            for dir in [Dir::Notes, Dir::Assets] {
+                assert_eq!(encrypted.remove_dir(dir).await.is_ok(), removed, "{code}");
+                assert!(plain.remove_dir(dir).await.is_err(), "{code}");
+            }
+            let sent = server.received_requests().await.unwrap();
+            let sent: Vec<&str> = sent.iter().map(|r| r.url.path()).collect();
+            assert_eq!(sent, ["/notes-e2ee/", "/notes-e2ee-assets/"]);
+        }
     }
 
     #[tokio::test]
