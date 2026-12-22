@@ -9,7 +9,7 @@ import DOMPurify from 'dompurify';
 import { Marked } from 'marked';
 import { dialogService } from '../services/DialogService.js';
 import noteService, { editedAt } from '../services/noteService.js';
-import { assetUrl, attachImage, exportToCalendar, getAssetDataUrl } from '../services/tauri.js';
+import { assetUrl, attachImage, exportToCalendar, getAssetDataUrl, getServerVersion } from '../services/tauri.js';
 import { pickColor } from '../utils/ColorPicker.js';
 import { buildCalendarPayload, buildCalendarPayloadForItem } from '../utils/calendarExport.js';
 import {
@@ -102,6 +102,7 @@ const NOTICES = {
     [
       ['keep_mine', 'Keep mine'],
       ['use_server', 'Use server version'],
+      ['compare', 'Compare'],
     ],
   ],
 };
@@ -1338,6 +1339,11 @@ export class NoteEditor {
       if (choice === 'retry') {
         this._markDirty();
         await this.flush();
+      } else if (choice === 'compare') {
+        const server = await getServerVersion(id);
+        if (this.currentNote?.id !== id) return;
+        const picked = await dialogService.compareVersions(this.currentNote, server);
+        if (picked && this.currentNote?.id === id) await this._decide(picked);
       } else if (choice === 'discard') {
         // Liegt schon im Papierkorb, oder es gibt sie nur noch hier im Editor
         this.clear();

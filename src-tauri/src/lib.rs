@@ -1120,6 +1120,44 @@ async fn sync(
     Ok(())
 }
 
+/// Die Fassung auf dem Server samt ETag. Lokal ändert sich nichts.
+async fn fetch_server_version(
+    id: &str,
+    app: &AppHandle<impl Runtime>,
+    state: &WebDavState,
+) -> Result<(Note, Option<String>)> {
+    let client = lock_recover(&state.0)
+        .clone()
+        .ok_or(AppError::NotConnected)?;
+    // Direktpfad: frisch prüfen, fail-closed (kein nächster Lauf fasst hier nach).
+    let client = e2ee::open_target(&client, app).await?;
+    let folder = local_store::get_note(app, id).and_then(|n| n.folder_name);
+    match client.get_note_with_etag(id, folder.as_deref()).await {
+        // Auf einem anderen Gerät verschoben: dort holen, wo sie jetzt liegt.
+        Err(AppError::NoteNotFound(_)) => {
+            let (locations, _, _) = client.list_notes_with_folders().await?;
+            let (_, place) = locations
+                .into_iter()
+                .find(|(found, _)| found.eq_ignore_ascii_case(id))
+                .ok_or(AppError::GoneFromServer)?;
+            client.get_note_with_etag(id, place.as_deref()).await
+        }
+        result => result,
+    }
+}
+
+/// Zum Vergleichen vor der Entscheidung, siehe [`resolve_conflict`].
+#[tauri::command]
+async fn get_server_version<R: Runtime>(
+    id: String,
+    app: AppHandle<R>,
+    state: State<'_, WebDavState>,
+) -> Result<Note> {
+    let (mut note, _) = fetch_server_version(&id, &app, &state).await?;
+    note.fix_note_type();
+    Ok(note)
+}
+
 #[tauri::command]
 async fn resolve_conflict<R: Runtime>(
     id: String,
@@ -1141,26 +1179,7 @@ async fn resolve_conflict<R: Runtime>(
             }
         }
         "use_server" => {
-            let client = {
-                let lock = lock_recover(&state.0);
-                lock.clone()
-            };
-            let client = client.ok_or(AppError::NotConnected)?;
-            // Direktpfad: frisch prüfen, fail-closed (kein nächster Lauf fasst hier nach).
-            let client = e2ee::open_target(&client, &app).await?;
-            let folder = local_store::get_note(&app, &id).and_then(|n| n.folder_name);
-            let (mut note, etag) = match client.get_note_with_etag(&id, folder.as_deref()).await {
-                // Auf einem anderen Gerät verschoben: dort holen, wo sie jetzt liegt.
-                Err(AppError::NoteNotFound(_)) => {
-                    let (locations, _, _) = client.list_notes_with_folders().await?;
-                    let (_, place) = locations
-                        .into_iter()
-                        .find(|(found, _)| found.eq_ignore_ascii_case(&id))
-                        .ok_or_else(|| AppError::NoteNotFound(id.clone()))?;
-                    client.get_note_with_etag(&id, place.as_deref()).await?
-                }
-                result => result?,
-            };
+            let (mut note, etag) = fetch_server_version(&id, &app, &state).await?;
             note.sync_status = SyncStatus::Synced;
             local_store::put_note(&app, &note);
             // Die lokale Kopie ist jetzt exakt diese Server-Fassung — sie ist die neue Basis.
@@ -1755,6 +1774,7 @@ pub fn run() {
             set_folder_local_only,
             move_notes,
             sync,
+            get_server_version,
             resolve_conflict,
             count_unsynced,
             migrate_to_new_target,

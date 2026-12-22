@@ -184,6 +184,28 @@ describe('open note', () => {
     expect(store.has('a')).toBe(false);
   });
 
+  it('compares both versions and decides from there', async () => {
+    store.get('a').syncStatus = 'CONFLICT';
+    await noteService.reload();
+    await editor.refresh();
+    type(firstItem(), 'milk and eggs');
+    tauri.getServerVersion.mockResolvedValue(checklist('a', 'from the phone'));
+    const differing = () => [...document.querySelectorAll('.versions .differs')].map((line) => line.textContent);
+
+    choose('compare');
+    await vi.waitFor(() => expect(differing()).toEqual(['milk and eggs', 'from the phone']));
+    $('dialog-cancel-btn').click();
+    await vi.waitFor(() => expect(document.querySelector('[data-choice="compare"]').disabled).toBe(false));
+    expect(tauri.resolveConflict).not.toHaveBeenCalled();
+
+    choose('compare');
+    await vi.waitFor(() => expect(dialogService.isOpen).toBe(true));
+    $('dialog-other-btn').click();
+    await vi.waitFor(() => expect(firstItem().value).toBe('from the phone'));
+    expect(tauri.resolveConflict).toHaveBeenCalledWith('a', 'use_server');
+    expect(notice()).toBe('');
+  });
+
   it('shows a note from the trash without editing and restores it from the bar', async () => {
     store.get('b').trashedAt = 5;
     await list.selectNote('b');

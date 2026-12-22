@@ -19,6 +19,10 @@ pub enum AppError {
     #[error("Note not found: {0}")]
     NoteNotFound(String),
 
+    /// Konflikt, aber die andere Fassung gibt es inzwischen nicht mehr.
+    #[error("This note is no longer on the server. Keep your version to upload it again.")]
+    GoneFromServer,
+
     /// Parsing-Fehler (JSON, YAML, etc.)
     #[error("Parse error: {0}")]
     ParseError(String),

@@ -1770,6 +1770,57 @@ body {
   margin-top: 20px;
 }
 
+.dialog-wide {
+  width: min(860px, calc(100vw - 32px));
+}
+
+.versions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.versions section {
+  max-height: min(440px, 46vh);
+  padding: 12px 14px;
+  overflow-y: auto;
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.versions header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.versions small {
+  color: var(--ink-2);
+  font-size: 0.92em;
+}
+
+.versions p {
+  margin: 0 -7px;
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+
+.versions .title {
+  font-weight: 600;
+}
+
+.versions .differs {
+  background: color-mix(in srgb, var(--color-primary) 20%, transparent);
+}
+
+.versions svg {
+  margin-right: 7px;
+  vertical-align: -2px;
+}
+
 .dialog dl {
   display: grid;
   grid-template-columns: auto 1fr;

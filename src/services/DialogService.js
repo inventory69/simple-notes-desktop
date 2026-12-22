@@ -1,6 +1,9 @@
 import { errorText } from '../utils/errorText.js';
 import { isValid } from '../utils/folderName.js';
 import { icon } from '../utils/icons.js';
+import { noteDiff } from '../utils/noteDiff.js';
+import { ago } from '../utils/time.js';
+import { editedAt } from './noteService.js';
 
 /** Element mit Eigenschaften und Kindern. Texte werden nie als HTML eingesetzt. */
 function h(tag, props, ...children) {
@@ -58,6 +61,8 @@ class DialogService {
    * @param {boolean} [danger] die Hauptaktion löscht etwas, den Fokus bekommt dann „Cancel"
    * @param {string|null} [cancel] null: es gibt nur etwas zu bestätigen
    * @param {string} [other] Wahl neben der Hauptaktion, bei der etwas verloren geht
+   * @param {boolean} [otherDanger] false, wenn beide Wege gleich viel verwerfen
+   * @param {boolean} [wide] zwei Spalten
    * @param {Function} [submit] läuft bei offenem Dialog. Scheitert sie, steht dort der Grund
    * @returns {Promise<any>} false bei Abbruch, 'other', sonst das Ergebnis von `submit` oder true
    */
@@ -71,12 +76,24 @@ class DialogService {
     return asked;
   }
 
-  _show({ title, message = '', body = [], ok, danger = false, cancel = 'Cancel', other, submit }) {
+  _show({
+    title,
+    message = '',
+    body = [],
+    ok,
+    danger = false,
+    cancel = 'Cancel',
+    other,
+    otherDanger = true,
+    wide = false,
+    submit,
+  }) {
     this._ensureDialog();
+    this.dialog.classList.toggle('dialog-wide', wide);
     return new Promise((resolve) => {
       const okBtn = button('dialog-confirm-btn', danger ? 'btn-danger' : 'btn-primary', ok, 'submit');
       const cancelBtn = cancel && button('dialog-cancel-btn', 'btn-secondary', cancel);
-      const otherBtn = other && button('dialog-other-btn', 'btn-danger', other);
+      const otherBtn = other && button('dialog-other-btn', otherDanger ? 'btn-danger' : 'btn-secondary', other);
       const buttons = [cancelBtn, otherBtn, okBtn].filter(Boolean);
       const error = h('p', { id: 'dialog-error', className: 'dialog-error' });
       error.setAttribute('role', 'alert');
@@ -285,6 +302,49 @@ class DialogService {
       ok: 'Take notes along',
     });
     return choice === 'other' ? 'replace' : choice ? 'migrate' : null;
+  }
+
+  /**
+   * Beide Fassungen eines Konflikts nebeneinander, mit derselben Wahl wie im Hinweis über der Notiz.
+   * @returns {Promise<'keep_mine'|'use_server'|null>}
+   */
+  async compareVersions(mine, server) {
+    const [mineLines, serverLines] = noteDiff(mine, server);
+    const same = ![...mineLines, ...serverLines].some((line) => line.differs);
+    const version = (label, note, lines) => {
+      const box = h(
+        'section',
+        { tabIndex: 0 }, // sonst mit der Tastatur nicht zu scrollen
+        h('header', {}, h('b', {}, label), h('small', {}, `Edited ${ago(editedAt(note))}`)),
+        ...lines.map(({ text, checked, level, title, differs }) => {
+          const line = h('p', { className: [title && 'title', differs && 'differs'].filter(Boolean).join(' ') }, text);
+          if (level) line.style.marginLeft = '20px';
+          if (checked !== undefined) line.insertAdjacentHTML('afterbegin', icon(checked ? 'boxon' : 'box', 15));
+          return line;
+        }),
+      );
+      box.setAttribute('aria-label', label);
+      return box;
+    };
+    const choice = await this._ask({
+      title: 'Compare versions',
+      message: same
+        ? 'The text is the same in both versions. Something else was changed, like the order, the color or the folder.'
+        : 'Lines that differ are highlighted.',
+      body: [
+        h(
+          'div',
+          { className: 'versions' },
+          version('Your version', mine, mineLines),
+          version('Server version', server, serverLines),
+        ),
+      ],
+      other: 'Use server version',
+      otherDanger: false,
+      ok: 'Keep mine',
+      wide: true,
+    });
+    return choice === 'other' ? 'use_server' : choice ? 'keep_mine' : null;
   }
 
   /** `meta` kommt aus `get_image_metadata`, verkleinerte Bilder haben keine Kameradaten mehr. */

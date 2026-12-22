@@ -286,6 +286,15 @@ export async function sync() {
 }
 
 /**
+ * The server's copy of a note in conflict, to compare. Changes nothing.
+ * @param {string} id - Note ID
+ * @returns {Promise<Object>} Note object
+ */
+export async function getServerVersion(id) {
+  return await invoke('get_server_version', { id });
+}
+
+/**
  * Resolve a sync conflict for a note.
  * @param {string} id - Note ID
  * @param {'keep_mine'|'use_server'} resolution - Which version to keep

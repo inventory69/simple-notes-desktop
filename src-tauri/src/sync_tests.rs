@@ -562,6 +562,36 @@ async fn using_the_server_version_takes_its_folder_too() {
     assert_eq!(a.get(&id).folder_name.as_deref(), Some("Work"));
 }
 
+#[tokio::test]
+async fn comparing_shows_the_server_version_and_decides_nothing() {
+    let (server, a, b, id) = shared_note(None).await;
+    b.create_folder("Work", false).await;
+    a.edit(&id, "from a").await;
+    b.edit(&id, "from b").await;
+    b.move_to(&id, Some("Work")).await;
+    b.sync().await;
+    b.sync().await; // räumt die Datei am alten Platz weg
+    a.sync().await;
+    server.take_writes();
+    let compare = || crate::get_server_version(id.clone(), a.handle(), a.app.state());
+
+    let theirs = compare().await.unwrap();
+    assert_eq!(theirs.content, "from b");
+    assert_eq!(theirs.folder_name.as_deref(), Some("Work"));
+    assert_eq!(a.get(&id).content, "from a");
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Conflict);
+    assert_eq!(server.take_writes(), Vec::<String>::new());
+
+    server.dav().files.remove(&format!("/notes/Work/{id}.json"));
+    assert!(matches!(compare().await, Err(AppError::GoneFromServer)));
+    a.resolve(&id, "keep_mine").await.unwrap();
+    a.sync().await;
+    assert_eq!(
+        server.note_at(&format!("/notes/{id}.json")).content,
+        "from a"
+    );
+}
+
 // ── Schutz vor Massenlöschung ────────────────────────────────────────────────
 
 #[tokio::test]
