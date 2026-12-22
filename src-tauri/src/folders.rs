@@ -42,7 +42,8 @@ pub fn is_dot_segment(name: &str) -> bool {
 /// Validiert einen Ordnernamen (Port von `FolderNameValidator.kt`)
 pub fn validate_folder_name(name: &str) -> bool {
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
+    // Einheiten wie in Kotlin und JS, sonst wäre ein langer Name mit Umlauten nur hier ungültig.
+    if trimmed.is_empty() || trimmed.encode_utf16().count() > 64 {
         return false;
     }
     if is_dot_segment(trimmed) {
@@ -169,6 +170,7 @@ mod tests {
         assert!(validate_folder_name("My Project"));
         assert!(validate_folder_name("notes-2024"));
         assert!(validate_folder_name(&"a".repeat(64)));
+        assert!(validate_folder_name(&"ä".repeat(64)));
     }
 
     #[test]
@@ -186,6 +188,7 @@ mod tests {
     #[test]
     fn test_validate_too_long() {
         assert!(!validate_folder_name(&"a".repeat(65)));
+        assert!(!validate_folder_name(&"ä".repeat(65)));
     }
 
     #[test]

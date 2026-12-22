@@ -59,7 +59,7 @@ pub fn is_local_only(app: &AppHandle<impl Runtime>, folder: Option<&str>) -> boo
     };
     load_folders(app)
         .iter()
-        .any(|f| !f.deleted && f.local_only && f.name.eq_ignore_ascii_case(name))
+        .any(|f| !f.deleted && f.local_only && same_name(&f.name, name))
 }
 
 /// Alle aktiven (nicht tombstoneten) lokalen Ordner.
