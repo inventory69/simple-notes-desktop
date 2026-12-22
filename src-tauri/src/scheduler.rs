@@ -1,7 +1,7 @@
 use crate::store::StoreExt;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::Notify;
 
 pub struct SyncTrigger(pub Arc<Notify>);
@@ -60,8 +60,8 @@ pub async fn run_once(app: &AppHandle) {
             Err(_) => return,
         }
     };
-    crate::sync_engine::run_sync(&client, app, &dev, crate::TRASH_RETENTION_MS).await;
-    let _ = app.emit("notes-synced", ());
+    let summary = crate::sync_engine::run_sync(&client, app, &dev, crate::TRASH_RETENTION_MS).await;
+    summary.emit(app);
 }
 
 fn settings_offline(app: &AppHandle) -> bool {

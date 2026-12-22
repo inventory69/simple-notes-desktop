@@ -574,8 +574,12 @@ async fn a_failing_server_deletes_nothing() {
         "GET /notes-e2ee/e2ee.json".to_string(),
     ] {
         server.fail(&request, 500);
-        a.sync().await;
+        let summary = a.sync().await;
         server.recover();
+        // Ohne die Auflistung oder das Gate wurde nichts abgeglichen, das muss die Fußzeile erfahren
+        if request == "PROPFIND /notes/" || request.contains("e2ee") {
+            assert!(summary.gate_error.is_some(), "{request}");
+        }
         for note in [&id, &other] {
             assert!(a.get(note).trashed_at.is_none(), "{request}");
             assert_eq!(a.get(note).sync_status, SyncStatus::Synced, "{request}");

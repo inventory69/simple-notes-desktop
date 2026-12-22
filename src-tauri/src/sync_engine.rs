@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::activity_log::{self, Op, Src};
 use crate::error::AppError;
@@ -40,8 +40,19 @@ pub struct SyncSummary {
     pub conflicts_detected: usize,
     pub notes_deleted_on_server: usize,
     pub notes_healed: usize,
-    /// E2EE-Sperre ([`AppError::e2ee_why`]) oder Prüffehler: der Lauf hat keine Notiz abgeglichen.
+    /// E2EE-Sperre ([`AppError::e2ee_why`]), Prüffehler oder gescheiterte Auflistung: der Lauf hat
+    /// keine Notiz abgeglichen.
     pub gate_error: Option<AppError>,
+}
+
+impl SyncSummary {
+    /// Meldet dem Frontend das Ende des Laufs, mit dem Fehlertext oder `null`.
+    pub fn emit(&self, app: &AppHandle<impl Runtime>) {
+        let _ = app.emit(
+            "notes-synced",
+            self.gate_error.as_ref().map(ToString::to_string),
+        );
+    }
 }
 
 // ── Cache-Zugriff (für Migration) ───────────────────────────────────────────
@@ -658,6 +669,7 @@ pub async fn run_sync(
                 None,
                 Some(&e.to_string()),
             );
+            summary.gate_error = Some(e);
             return summary;
         }
     };

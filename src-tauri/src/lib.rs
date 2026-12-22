@@ -29,7 +29,7 @@ use store::StoreExt;
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, Runtime, State,
+    AppHandle, Manager, Runtime, State,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use uuid::Uuid;
@@ -1101,7 +1101,7 @@ async fn sync(
     };
     let device_id = get_or_create_device_id(&app, &device_id_state)?;
     let summary = sync_engine::run_sync(&client, &app, &device_id, TRASH_RETENTION_MS).await;
-    let _ = app.emit("notes-synced", ());
+    summary.emit(&app);
     // Sonst meldete der Sync-Knopf grün „synchronisiert", obwohl nichts passiert ist.
     if let Some(e) = summary.gate_error {
         return Err(e);
@@ -1259,8 +1259,8 @@ async fn replace_with_new_target<R: Runtime>(
         *lock = Some(client.clone());
     }
     let device_id = get_or_create_device_id(&app, &device_id_state)?;
-    sync_engine::run_sync(&client, &app, &device_id, TRASH_RETENTION_MS).await;
-    let _ = app.emit("notes-synced", ());
+    let summary = sync_engine::run_sync(&client, &app, &device_id, TRASH_RETENTION_MS).await;
+    summary.emit(&app);
     Ok(())
 }
 
