@@ -8,7 +8,7 @@ const BLOCKED = {
     label: 'Unlock',
   },
   e2ee_marker_gone: {
-    text: 'The encryption file e2ee.json is missing on the server. Was encryption turned off on another device?',
+    text: 'The encryption file e2ee.json is missing on the server. Was encryption turned off, here or on another device?',
     action: 'leave',
     label: 'Sync without encryption',
   },
@@ -17,36 +17,80 @@ const BLOCKED = {
   },
 };
 
-/** Was nach einem Halt weiterhilft, steht hinter dem Grund. */
+/** Was nach einem Halt weiterhilft, steht hinter dem Grund: beim Einschalten, beim Ausschalten. */
 const REMEDIES = [
-  [/^Network error/, 'This continues by itself once it answers.'],
-  [/^Invalid credentials$/, 'Enter the current password under Connection, then choose Connect.'],
+  [/^Network error/, 'This continues by itself once it answers.', 'Try again once it answers.'],
+  [
+    /^Invalid credentials$/,
+    'Enter the current password under Connection, then choose Connect.',
+    'Enter the current password under Connection, then try again.',
+  ],
   [
     /^The server has no space left/,
     'The encrypted copy needs as much space again as your notes and images. Free some space, then continue, or cancel.',
+    'The readable copy needs as much space again as your notes and images. Free some space, then try again.',
   ],
-  [REDIRECT, 'Cancel, enter that address under Connection, then turn on encryption again.'],
-  [/^These files on the server can't be read/, 'Check them there, then continue.'],
-  [/^The disk is full/, 'Free some space on this computer, then continue.'],
+  [
+    REDIRECT,
+    'Cancel, enter that address under Connection, then turn on encryption again.',
+    'Enter that address under Connection, then turn off encryption again.',
+  ],
+  [/^These files on the server can't be read/, 'Check them there, then continue.', 'Check them there, then try again.'],
+  [
+    /^The disk is full/,
+    'Free some space on this computer, then continue.',
+    'Free some space on this computer, then try again.',
+  ],
 ];
 
-const COUNTED = { COPY: 'Encrypting', VERIFY: 'Checking' };
-const UNCOUNTED = { COPY: 'Encrypting files', VERIFY: 'Checking files', PUBLISH: 'Finishing' };
+/** `reason` als Satz und was hilft. */
+function withRemedy(reason, off) {
+  const sentence = errorText(reason);
+  const remedy = REMEDIES.find(([pattern]) => pattern.test(reason) || pattern.test(sentence));
+  return remedy ? `${sentence} ${remedy[off ? 2 : 1]}` : sentence;
+}
 
-/** Dieses Gerät schaltet gerade ein, `migration` aus `e2ee_status`. */
-function describeMigration({ running, phase, done, total, error, ask }, syncError) {
-  if (running) {
-    const verb = COUNTED[phase];
-    const count = verb && total > 0 ? `${verb} ${done} of ${total}` : null;
-    const last = phase === 'PUBLISH';
+const TURNING_ON = {
+  title: 'Encrypting your notes',
+  verb: 'Encrypting',
+  begin: 'Preparing the encrypted folder',
+  end: 'Finishing',
+};
+const TURNING_OFF = {
+  title: 'Turning off encryption',
+  verb: 'Decrypting',
+  begin: 'Reading the encrypted notes',
+  end: 'Removing the encrypted copy',
+};
+
+function describeProgress({ off, phase, done, total }) {
+  const { title, verb, begin, end } = off ? TURNING_OFF : TURNING_ON;
+  const doing = { COPY: verb, VERIFY: 'Checking' }[phase];
+  const count = doing && total > 0 ? `${doing} ${done} of ${total}` : null;
+  const last = phase === 'PUBLISH';
+  return {
+    title,
+    text: 'You can keep writing. New changes are uploaded when this is done.',
+    progress: doing ? `${count ?? doing} files` : last ? end : begin,
+    short: count ?? (last ? 'Finishing…' : `${verb}…`), // für die Fußzeile, dort ist wenig Platz
+    done,
+    total: count ? total : 0,
+    cancel: !last, // dort ist es zu spät, solange der Server antwortet
+  };
+}
+
+/** Dieses Gerät schaltet gerade ein oder aus, `migration` aus `e2ee_status`. */
+function describeMigration(migration, syncError) {
+  const { off, running, phase, error, ask } = migration;
+  if (running) return describeProgress(migration);
+  if (off) {
     return {
-      title: 'Encrypting your notes',
-      text: 'You can keep writing. New changes are uploaded when this is done.',
-      progress: count ? `${count} files` : (UNCOUNTED[phase] ?? 'Preparing the encrypted folder'),
-      short: count ?? (last ? 'Finishing…' : 'Encrypting…'), // für die Fußzeile, dort ist wenig Platz
-      done,
-      total: count ? total : 0,
-      cancel: !last, // dort ist es zu spät, solange der Server antwortet
+      title: 'Encryption is still on',
+      text: withRemedy(error, off),
+      paused: false, // verschlüsselt geht es normal weiter
+      cancel: true,
+      action: 'retry_off',
+      label: 'Try again',
     };
   }
   if (!phase) {
@@ -71,11 +115,9 @@ function describeMigration({ running, phase, done, total, error, ask }, syncErro
       ...next,
     };
   }
-  const sentence = errorText(reason);
-  const remedy = REMEDIES.find(([pattern]) => pattern.test(reason) || pattern.test(sentence));
   return {
     title: 'Encryption has stopped',
-    text: remedy ? `${sentence} ${remedy[1]}` : sentence,
+    text: withRemedy(reason),
     short: 'Encryption stopped',
     cancel: true,
     ...next,
@@ -101,16 +143,22 @@ export function encryptionWarning({ blocked, undecryptable, migration }, syncErr
   };
 }
 
-/** The same for the settings, where the normal state is shown too. Offline there is only an unfinished job. */
+/** The same for the settings, where the normal state is shown too. Offline there is only unfinished encryption. */
 export function describeEncryption(status, { offline = false, syncError } = {}) {
   if (offline) {
-    if (!status.migration) return null;
+    if (!status.migration || status.migration.off) return null;
     return { title: 'Encryption is not finished yet', text: 'It continues when you turn off offline mode.', state: '' };
   }
   const warning = encryptionWarning(status, syncError);
-  if (warning) return { ...warning, state: status.encrypted ? 'On' : '' };
+  if (warning?.paused) return { ...warning, state: status.encrypted ? 'On' : '' };
   return status.encrypted
-    ? { state: 'On', text: 'Notes, folders and images are encrypted before they are uploaded' }
+    ? {
+        state: 'On',
+        text: 'Notes, folders and images are encrypted before they are uploaded',
+        action: 'turn_off',
+        label: 'Turn off',
+        ...warning,
+      }
     : {
         state: 'Off',
         text: 'Your notes are stored readable on the server',
@@ -143,7 +191,8 @@ export function showEncryption({ title, text, progress, button, cancel }, view, 
   const focused = document.activeElement;
   put(button, view.label ?? '');
   button.hidden = !view.action;
-  button.className = ['unlock', 'continue', 'replace'].includes(view.action) ? 'btn-primary' : 'btn-secondary';
+  const main = ['unlock', 'continue', 'replace', 'retry_off'].includes(view.action);
+  button.className = main ? 'btn-primary' : 'btn-secondary';
   button.onclick = () => onAction(view.action);
   if (!cancel) return;
   cancel.hidden = !view.cancel;
@@ -188,7 +237,7 @@ export function questionText({ ask, text }, folder) {
   }[ask];
 }
 
-/** Warum das Einschalten nicht begann. Eine Umleitung fällt schon vor dem Auftrag auf. */
+/** Warum das Ein- oder Ausschalten nicht begann. Eine Umleitung fällt schon vorher auf. */
 export function startError(error) {
   const hint = redirectHint(error);
   return `${errorText(error)}${hint && `${hint} Nothing was changed.`}`;

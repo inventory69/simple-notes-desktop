@@ -1,7 +1,7 @@
 //! E2EE-Zustand des Sync-Ziels: gespeicherter Masterkey plus Marker auf dem Server. Dazu der Wechsel:
 //! einem verschlüsselten Ordner beitreten und zurück auf Klartext, wenn anderswo ausgeschaltet wurde.
 //! Gegenstück zu Androids `E2eeKeyStore`, `E2eeState`, `E2eeGate.state` und `E2eeSwitch`. Das Format
-//! selbst steht in `crypto.rs`, das Einschalten in `e2ee_migration.rs`. Ausschalten kann nur Android.
+//! selbst steht in `crypto.rs`, das Ein- und Ausschalten in `e2ee_migration.rs`.
 
 use crate::crypto::{CryptoError, Marker};
 use crate::e2ee_migration::Progress;
@@ -565,7 +565,7 @@ pub struct Status {
     pub encrypted: bool,
     /// Notizen auf dem Server, die sich nicht entschlüsseln ließen.
     pub undecryptable: usize,
-    /// Dieses Gerät schaltet die Verschlüsselung gerade ein.
+    /// Dieses Gerät schaltet die Verschlüsselung gerade ein oder aus.
     pub migration: Option<Progress>,
 }
 
@@ -579,8 +579,10 @@ pub fn status(app: &AppHandle<impl Runtime>, client: Option<&WebDavClient>) -> S
             status.undecryptable = sync_engine::undecryptable(app).len();
         }
     }
-    status.migration = e2ee_migration::progress(app);
-    if status.migration.is_some() {
+    // Der Halt beim Ausschalten gilt nur für dieses Ziel, und eine Sperre ist wichtiger.
+    let halted = |p: &Progress| !p.off || (status.encrypted && status.blocked.is_none());
+    status.migration = e2ee_migration::progress(app).filter(halted);
+    if status.migration.as_ref().is_some_and(|p| !p.off) {
         status.blocked = AppError::E2eeMigrating.e2ee_why().map(str::to_string);
     }
     status

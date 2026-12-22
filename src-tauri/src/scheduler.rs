@@ -56,7 +56,7 @@ pub enum SyncOutcome {
     Offline,
 }
 
-/// Ein Lauf: erst ein offener Auftrag „Verschlüsselung einschalten", dann der normale Sync. Der holt
+/// Ein Lauf: erst die Verschlüsselung ein- oder ausschalten, falls das ansteht, dann der normale Sync. Der holt
 /// gleich nach, was währenddessen getippt wurde. `replace_leftover` wie in
 /// [`crate::e2ee_migration::Confirmed`].
 pub async fn run(app: &AppHandle<impl Runtime>, replace_leftover: bool) -> Result<SyncOutcome> {
@@ -68,6 +68,10 @@ pub async fn run(app: &AppHandle<impl Runtime>, replace_leftover: bool) -> Resul
         return Ok(SyncOutcome::Offline);
     };
     let device_id = crate::get_or_create_device_id(app, &app.state())?;
+    e2ee_migration::run_off(app, &client).await;
+    if is_offline(app) {
+        return Ok(SyncOutcome::Offline);
+    }
     let summary = match e2ee_migration::run(app, replace_leftover).await {
         Ok(()) => sync_engine::run_sync(&client, app, &device_id, crate::TRASH_RETENTION_MS).await,
         Err(e) => SyncSummary {

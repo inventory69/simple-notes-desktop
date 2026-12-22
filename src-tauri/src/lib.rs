@@ -499,7 +499,7 @@ async fn save_credentials<R: Runtime>(credentials: Credentials, app: AppHandle<R
 
 #[tauri::command]
 async fn clear_credentials<R: Runtime>(app: AppHandle<R>) -> Result<()> {
-    e2ee_migration::ensure_none(&app)?;
+    e2ee_migration::leave_target(&app)?;
     let store = app.store("settings.json")?;
 
     store.delete("server_url");
@@ -1176,7 +1176,7 @@ async fn count_unsynced(app: AppHandle) -> Result<UnsyncedCounts> {
 /// anstößt — nichts wird hier gelöscht oder heruntergeladen.
 #[tauri::command]
 async fn migrate_to_new_target<R: Runtime>(app: AppHandle<R>) -> Result<()> {
-    e2ee_migration::ensure_none(&app)?;
+    e2ee_migration::leave_target(&app)?;
     local_store::queue_upload(&app, |_| true)?;
     sync_engine::clear_bases(&app);
     Ok(())
@@ -1218,7 +1218,7 @@ async fn replace_with_new_target<R: Runtime>(
     state: State<'_, WebDavState>,
     sync_lock: State<'_, SyncLockState>,
 ) -> Result<()> {
-    e2ee_migration::ensure_none(&app)?;
+    e2ee_migration::ensure_idle(&app)?;
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
     e2ee::check_connection(&client, &app, markdown_export_enabled(&app)).await?;
@@ -1234,8 +1234,8 @@ async fn replace_with_new_target<R: Runtime>(
     }
 
     let _guard = sync_lock.0.lock().await;
-    // Noch einmal: Während des Wartens kann das Einschalten begonnen haben, und ab hier ist alles weg.
-    e2ee_migration::ensure_none(&app)?;
+    // Noch einmal: Während des Wartens kann das Ein- oder Ausschalten begonnen haben, und ab hier ist alles weg.
+    e2ee_migration::leave_target(&app)?;
 
     local_store::clear_all_notes(&app);
     local_store::clear_all_folders(&app);
@@ -1264,7 +1264,7 @@ fn keep_target_while_migrating(
     username: &str,
     folder: &str,
 ) -> Result<()> {
-    let Err(migrating) = e2ee_migration::ensure_none(app) else {
+    let Err(migrating) = e2ee_migration::ensure_idle(app) else {
         return Ok(());
     };
     let client = WebDavClient::new(url, "", "", folder)?;
@@ -1420,6 +1420,18 @@ async fn cancel_encryption<R: Runtime>(
     // Der normale Sync holt alles nach. War es zu spät, läuft stattdessen der Auftrag weiter.
     scheduler::trigger_sync(&app);
     result
+}
+
+/// Verschlüsselung ausschalten. `Ok`: Geprüft und synchronisiert, zurückgeschrieben wird im Hintergrund,
+/// den Stand zeigen [`e2ee_status`] und das Event `e2ee-progress`. Nach einem Halt derselbe Befehl noch
+/// einmal, abbrechen geht mit [`cancel_encryption`].
+#[tauri::command]
+async fn turn_off_encryption<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    e2ee_migration::turn_off(&app).await?;
+    tauri::async_runtime::spawn(async move {
+        scheduler::run_once(&app).await;
+    });
+    Ok(())
 }
 
 /// Letzte lokale Aktivitätsprotokoll-Einträge, neueste zuerst (Tail-Read, kein Voll-Laden).
@@ -1825,6 +1837,7 @@ pub fn run() {
             start_encryption,
             continue_encryption,
             cancel_encryption,
+            turn_off_encryption,
             list_activity_log,
             clear_activity_log,
             show_main_window,

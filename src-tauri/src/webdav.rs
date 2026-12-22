@@ -78,8 +78,16 @@ static STATUS_OK_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)status(?:\s[^>]*)?>\s*HTTP/[\d.]+ 200\b").expect("status pattern is valid")
 });
 
+/// Größe in Bytes, die ein Server für eine Datei meldet.
+static LENGTH_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(?:[a-z][\w.-]*:)?getcontentlength(?:\s[^>]*)?>\s*(\d+)\s*<")
+        .expect("getcontentlength pattern is valid")
+});
+
 /// So lange darf eine Anfrage dauern, samt Antwort. Bilder bekommen Zeit nach Größe dazu.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Ebenso das Löschen eines ganzen Ordners: Der Server räumt darin jede Datei einzeln weg.
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Langsamste Leitung, über die ein Bild noch ankommen soll: 256 kbit/s.
 const MIN_BYTES_PER_SEC: u64 = 32 * 1024;
 
@@ -243,10 +251,16 @@ impl WebDavClient {
 
     /// Derselbe Client für das Einschalten der Verschlüsselung, siehe [`StrictClient`].
     pub fn strict(&self) -> Result<StrictClient> {
-        Ok(StrictClient(Self {
+        let client = Self {
             client: http_client(self.timeout, Policy::none())?,
             ..self.clone()
-        }))
+        };
+        Ok(StrictClient(client, false))
+    }
+
+    /// Ebenso für das Ausschalten: Nur dieser darf auch im Klartext-Ordner schreiben und löschen.
+    pub fn strict_plain(&self) -> Result<StrictClient> {
+        Ok(StrictClient(self.strict()?.0, true))
     }
 
     pub fn encrypted(&self) -> bool {
@@ -1236,6 +1250,7 @@ impl WebDavClient {
     <d:getcontenttype/>
     <d:resourcetype/>
     <d:getlastmodified/>
+    <d:getcontentlength/>
     <d:getetag/>
   </d:prop>
 </d:propfind>"#;
@@ -1283,6 +1298,9 @@ pub struct Entry {
     pub name: String,
     pub is_dir: bool,
     pub etag: Option<String>,
+    /// Letzte Änderung in ms, nach der Uhr des Servers.
+    pub modified: Option<i64>,
+    pub size: Option<u64>,
 }
 
 /// Eine Datei des Sync-Ordners. Die Reihenfolge ist die beim Kopieren: Bilder vor den Notizen, die sie
@@ -1290,19 +1308,22 @@ pub struct Entry {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum File {
     Asset(String),
-    Note(String),
+    /// Ordner und ID. Verschlüsselt immer ohne Ordner, dort liegen alle in der Wurzel.
+    Note(Option<String>, String),
     Folders,
     Deletions,
 }
 
-/// Zugriff für das Einschalten der Verschlüsselung (Android: `WebDavClient.forMigration`). Dort ist
+/// Zugriff für das Ein- und Ausschalten der Verschlüsselung (Android: `WebDavClient.forMigration`). Dort ist
 /// die Antwort ein Beweis, „frei" oder „leer" kostet sonst Notizen. Der normale Sync darf raten, die
 /// Leser in [`WebDavClient`] bleiben deshalb nachsichtig.
 ///
 /// Hier gilt: `None` heißt 404 und nichts anderes, `Ok` heißt eindeutig, alles Übrige ist ein Fehler.
 /// Umleitungen folgt der Client nicht. Ein PUT landete sonst anderswo oder würde zum GET, dessen 200
 /// wie Erfolg aussieht.
-pub struct StrictClient(WebDavClient);
+///
+/// Das zweite Feld erlaubt Änderungen im Klartext-Ordner, siehe [`WebDavClient::strict_plain`].
+pub struct StrictClient(WebDavClient, bool);
 
 impl StrictClient {
     /// Antwort nur mit einem Code aus `accept`. 404 kommt als `FolderNotFound`, keine Antwort als
@@ -1415,9 +1436,56 @@ impl StrictClient {
             .0
             .client
             .delete(&url)
-            .header("Authorization", &self.0.auth_header);
+            .header("Authorization", &self.0.auth_header)
+            .timeout(REMOVE_TIMEOUT);
         // 207 heißt: Ein Teil ist noch da.
         self.gone(&url, request).await
+    }
+
+    /// Nur der Marker. Danach hält jedes Gerät an.
+    pub async fn remove_marker(&self) -> Result<()> {
+        self.delete(&self.0.e2ee_marker_url()).await
+    }
+
+    /// Unterordner im Klartext-Layout. Gibt es ihn schon, ist das auch recht (405).
+    pub async fn create_folder(&self, folder: &str) -> Result<()> {
+        let url = self.0.folder_json_dir_url(folder);
+        self.ensure_writable(&url)?;
+        let request = self
+            .0
+            .client
+            .request(MKCOL.clone(), &url)
+            .header("Authorization", &self.0.auth_header);
+        self.send(&format!("MKCOL {url}"), request, &[201, 405])
+            .await?;
+        Ok(())
+    }
+
+    /// Löscht den Unterordner, falls nichts mehr darin liegt.
+    pub async fn remove_empty_folder(&self, folder: &str) -> Result<()> {
+        let url = self.0.folder_json_dir_url(folder);
+        match self.list_url(&url).await? {
+            Some(entries) if entries.is_empty() => self.delete(&url).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// Beim Einschalten bleibt der Klartext, wie er ist.
+    fn ensure_writable(&self, url: &str) -> Result<()> {
+        if self.0.encrypted() || self.1 {
+            return Ok(());
+        }
+        Err(AppError::WebDav(format!("Refused to change {url}")))
+    }
+
+    async fn delete(&self, url: &str) -> Result<()> {
+        self.ensure_writable(url)?;
+        let request = self
+            .0
+            .client
+            .delete(url)
+            .header("Authorization", &self.0.auth_header);
+        self.gone(url, request).await
     }
 
     async fn gone(&self, url: &str, request: RequestBuilder) -> Result<()> {
@@ -1446,10 +1514,21 @@ impl StrictClient {
 
     /// Alle Notizdateien samt Unterordnern. Ist einer davon nicht lesbar, ist es die ganze Liste nicht.
     pub async fn list_notes(&self) -> Result<Option<Vec<NoteFile>>> {
+        let folders = self.list_folders().await?;
+        Ok(folders.map(|folders| {
+            let folders = folders.iter();
+            let files =
+                folders.flat_map(|(folder, entries)| note_entries(entries, folder.as_deref()));
+            files.map(|(file, _)| file).collect()
+        }))
+    }
+
+    /// Die Wurzel (`None`) und ihre Unterordner mit allem, was darin liegt.
+    pub async fn list_folders(&self) -> Result<Option<Vec<(Option<String>, Vec<Entry>)>>> {
         let Some(root) = self.list(Dir::Notes).await? else {
             return Ok(None);
         };
-        let mut files = strict_note_files(&root, None);
+        let mut folders = Vec::new();
         for dir in root.iter().filter(|e| e.is_dir && !self.0.encrypted()) {
             // Versteckte Ordner legt der Server an, dort sucht auch der normale Sync nicht.
             let Some(folder) = sanitize_folder_name(&dir.name) else {
@@ -1461,9 +1540,10 @@ impl StrictClient {
                 None
             };
             let entries = entries.ok_or_else(|| AppError::FolderNotFound(dir.name.clone()))?;
-            files.extend(strict_note_files(&entries, Some(&folder)));
+            folders.push((Some(folder), entries));
         }
-        Ok(Some(files))
+        folders.insert(0, (None, root));
+        Ok(Some(folders))
     }
 
     /// Notiz aus [`Self::list_notes`]. `ParseError` heißt: Die Datei ist da, aber nicht diese Notiz.
@@ -1489,11 +1569,14 @@ impl StrictClient {
         self.0.read_deletions_strict().await
     }
 
-    /// Adresse und Kontext der Verschlüsselung. Eine Notiz liegt hier immer in der Wurzel.
+    /// Adresse und Kontext der Verschlüsselung.
     fn place(&self, file: &File) -> (String, String) {
         match file {
             File::Asset(name) => (self.0.asset_url(name), crypto::asset_context(name)),
-            File::Note(id) => (self.0.note_json_url(None, id), crypto::note_context(id)),
+            File::Note(folder, id) => (
+                self.0.note_json_url(folder.as_deref(), id),
+                crypto::note_context(id),
+            ),
             File::Folders => (self.0.folders_file_url(), crypto::FOLDERS.to_string()),
             File::Deletions => (self.0.deletions_file_url(), crypto::DELETIONS.to_string()),
         }
@@ -1520,28 +1603,15 @@ impl StrictClient {
         self.0.open(&context, body).map(Some)
     }
 
-    /// Löscht eine Datei im verschlüsselten Ordner. Schon weg ist auch recht.
+    /// Löscht eine Datei. Schon weg ist auch recht.
     pub async fn remove(&self, file: &File) -> Result<()> {
-        let (url, _) = self.place(file);
-        if !self.0.encrypted() {
-            return Err(AppError::WebDav(format!("Refused to delete {url}")));
-        }
-        let request = self
-            .0
-            .client
-            .delete(&url)
-            .header("Authorization", &self.0.auth_header);
-        self.gone(&url, request).await
+        self.delete(&self.place(file).0).await
     }
 
-    /// Schreibt oder ersetzt eine Datei im verschlüsselten Ordner. Ob alles ankam, sagt erst
-    /// [`Self::read`].
+    /// Schreibt oder ersetzt eine Datei. Ob alles ankam, sagt erst [`Self::read`].
     pub async fn write(&self, file: &File, content: Vec<u8>) -> Result<()> {
         let (url, context) = self.place(file);
-        // Der Klartext bleibt beim Einschalten, wie er ist.
-        if !self.0.encrypted() {
-            return Err(AppError::WebDav(format!("Refused to write {url}")));
-        }
+        self.ensure_writable(&url)?;
         let content = self.0.seal(&context, content)?;
         let request = self
             .0
@@ -1558,16 +1628,24 @@ impl StrictClient {
     }
 }
 
-fn strict_note_files(entries: &[Entry], folder: Option<&str>) -> Vec<NoteFile> {
+/// Die Notizdateien unter den Einträgen von `folder`, je mit dem Eintrag selbst.
+pub fn note_entries<'a>(entries: &'a [Entry], folder: Option<&str>) -> Vec<(NoteFile, &'a Entry)> {
     let notes = entries.iter().filter(|e| !e.is_dir).filter_map(|e| {
         let id = UUID_PATTERN.captures(&e.name)?;
-        (id[0] == e.name).then(|| NoteFile {
+        let file = NoteFile {
             id: id[1].to_string(),
             folder: folder.map(str::to_string),
             etag: e.etag.clone(),
-        })
+        };
+        (id[0] == e.name).then_some((file, e))
     });
     notes.collect()
+}
+
+fn last_modified(props: &str) -> Option<i64> {
+    let found = LAST_MODIFIED_PATTERN.captures(props)?;
+    let time = chrono::DateTime::parse_from_rfc2822(found[1].trim()).ok()?;
+    Some(time.timestamp_millis())
 }
 
 /// Einträge der PROPFIND-Antwort auf `dir`, ohne `dir` selbst. [`note_files`] und
@@ -1614,6 +1692,10 @@ fn parse_listing(dir: &str, text: &str) -> Result<Vec<Entry>> {
                     .captures(&props)
                     .map(|c| c[1].trim().to_string())
                     .filter(|e| !e.is_empty()),
+                modified: last_modified(&props),
+                size: LENGTH_PATTERN
+                    .captures(&props)
+                    .and_then(|c| c[1].parse().ok()),
             }),
             _ => return Err(unusable("entry from elsewhere")),
         }
@@ -1775,11 +1857,7 @@ fn parse_server_assets(text: &str) -> Vec<(String, Option<i64>)> {
         let Some(name) = decoded.rsplit('/').next().filter(|s| !s.is_empty()) else {
             continue;
         };
-        let mtime = LAST_MODIFIED_PATTERN
-            .captures(block)
-            .and_then(|c| chrono::DateTime::parse_from_rfc2822(c[1].trim()).ok())
-            .map(|dt| dt.timestamp_millis());
-        result.push((name.to_string(), mtime));
+        result.push((name.to_string(), last_modified(block)));
     }
     result
 }
@@ -2968,6 +3046,8 @@ mod tests {
             name: name.to_string(),
             is_dir,
             etag: etag.map(str::to_string),
+            modified: None,
+            size: None,
         }
     }
 
@@ -3011,8 +3091,57 @@ mod tests {
             ),
         ];
         for (dir, body, expected) in cases {
-            assert_eq!(parse_listing(dir, body).unwrap(), expected, "{dir}");
+            let mut found = parse_listing(dir, body).unwrap();
+            for entry in &mut found {
+                assert!(entry.modified.is_some(), "{dir}");
+                (entry.modified, entry.size) = (None, None);
+            }
+            assert_eq!(found, expected, "{dir}");
         }
+    }
+
+    /// Apache mit eigenem Präfix, Nextcloud ohne, IIS mit Typangabe.
+    #[test]
+    fn test_parse_listing_reads_time_and_size() {
+        for (open, close) in [("lp1:", "lp1:"), ("d:", "d:"), ("D:", "D:")] {
+            for types in ["", " xmlns:b=\"urn:uuid:c2f41010/\" b:dt=\"int\""] {
+                let props = format!(
+                    "<d:resourcetype/><{open}getcontentlength{types}>1234</{close}getcontentlength>\
+                     <{open}getlastmodified>Sun, 04 Oct 2026 15:54:21 GMT</{close}getlastmodified>"
+                );
+                let body = format!(
+                    "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/notes/</d:href>\
+                     <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>\
+                     <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
+                     <d:response><d:href>/notes/a.png</d:href><d:propstat><d:prop>{props}</d:prop>\
+                     <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+                );
+                let found = parse_listing("http://server/notes/", &body).unwrap();
+                assert_eq!(found[0].size, Some(1234), "{open}{types}");
+                assert_eq!(found[0].modified, Some(1_791_129_261_000), "{open}");
+            }
+        }
+    }
+
+    /// Nur das Ausschalten darf im Klartext-Ordner etwas ändern.
+    #[tokio::test]
+    async fn test_strict_changes_plaintext_only_with_permission() {
+        let (server, plain) = strict_against(ResponseTemplate::new(204)).await;
+        let note = File::Note(Some("A & B".to_string()), "id".to_string());
+        assert!(plain.write(&note, b"{}".to_vec()).await.is_err());
+        assert!(plain.remove(&note).await.is_err());
+        assert!(plain.create_folder("A & B").await.is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let writer = plain.0.strict_plain().unwrap();
+        writer.write(&note, b"{}".to_vec()).await.unwrap();
+        writer.remove(&note).await.unwrap();
+        // Alle Notizen auf einmal löscht auch er nicht.
+        assert!(writer.remove_dir(Dir::Notes).await.is_err());
+        assert!(writer.remove_dir(Dir::Assets).await.is_err());
+        let sent = server.received_requests().await.unwrap();
+        let sent: Vec<&str> = sent.iter().map(|r| r.url.path()).collect();
+        assert_eq!(sent, ["/notes/A%20%26%20B/id.json"; 2]);
     }
 
     /// Antwort auf `/dav/notes/`, `extra` sind weitere `<d:response>`.

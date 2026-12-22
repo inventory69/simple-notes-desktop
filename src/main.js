@@ -545,11 +545,13 @@ export class App {
     this._renderEncryption();
   }
 
-  /** Stand beim Einschalten der Verschlüsselung, für jede Datei einmal. `null`: Der Auftrag ist weg. */
+  /** Stand beim Ein- und Ausschalten der Verschlüsselung, für jede Datei einmal. `null`: Es ist vorbei. */
   showMigration(migration) {
-    // Solange der letzte Dialog noch wartet, sähe der angefangene Auftrag dahinter wie angehalten aus
-    if (this._turningOn) return;
-    if (!migration || migration.running) this.syncState.error = null; // galt dem letzten Versuch
+    // Solange der Dialog noch wartet, sähe es dahinter schon angefangen oder angehalten aus
+    if (this._starting) return;
+    // Beim Einschalten galt der Fehler dem letzten Versuch. Beim Ausschalten kommt er immer vom Sync selbst.
+    const { off } = migration ?? this._encryption?.migration ?? {};
+    if (!off && (!migration || migration.running)) this.syncState.error = null;
     if (!migration) {
       this.settingsDialog.refresh();
       this.refreshSyncBlocked();
@@ -562,7 +564,9 @@ export class App {
 
   _renderEncryption() {
     const warning = this.online && this._encryption ? encryptionWarning(this._encryption, this.syncState.error) : null;
-    this.migration = this._encryption?.migration ? warning : null;
+    // Nach einem Halt beim Ausschalten läuft der normale Sync weiter, den zeigt die Fußzeile
+    const { migration } = this._encryption ?? {};
+    this.migration = migration && (migration.running || !migration.off) ? warning : null;
     this.syncState.paused = !!warning?.paused;
     this.renderSyncState();
     this.syncBlockedBanner.hidden = !warning;
@@ -632,6 +636,12 @@ export class App {
     const { migration } = this._encryption ?? {};
     if (action === 'turn_on') {
       await this._turnOnEncryption();
+    } else if (action === 'turn_off') {
+      await this._turnOffEncryption();
+    } else if (action === 'retry_off') {
+      await this._retryTurningOff();
+    } else if (action === 'cancel' && migration?.off) {
+      await tauri.cancelEncryption(); // ohne Rückfrage, dabei geht nichts verloren
     } else if (action === 'continue') {
       await this._continueEncryption();
     } else if (action === 'replace') {
@@ -646,20 +656,23 @@ export class App {
     await this.refreshSyncBlocked();
   }
 
+  /** Vor dem Ein- und Ausschalten: kein offener Konflikt, und der Server antwortet. Sonst sagt ein Dialog, was fehlt. */
+  async _readyTo(what) {
+    const conflicts = noteService.getNotes().filter((note) => note.syncStatus === 'CONFLICT');
+    if (conflicts.length === 0) return this._reachServer();
+    const notes = conflicts.length === 1 ? '1 note was' : `${conflicts.length} notes were`;
+    const show = await dialogService.confirm({
+      title: 'Resolve the conflicts first',
+      message: `${notes} changed on two devices. Decide which version to keep, then ${what}.`,
+      confirmText: 'Show note',
+    });
+    if (show) this._showNote(conflicts[0].id);
+    return false;
+  }
+
   /** Bis zur letzten Antwort ist nichts passiert. Danach kopiert das Backend im Hintergrund. */
   async _turnOnEncryption() {
-    const conflicts = noteService.getNotes().filter((note) => note.syncStatus === 'CONFLICT');
-    if (conflicts.length > 0) {
-      const notes = conflicts.length === 1 ? '1 note was' : `${conflicts.length} notes were`;
-      const show = await dialogService.confirm({
-        title: 'Resolve the conflicts first',
-        message: `${notes} changed on two devices. Decide which version to keep, then turn on encryption.`,
-        confirmText: 'Show note',
-      });
-      if (show) this._showNote(conflicts[0].id);
-      return;
-    }
-    if (!(await this._reachServer())) return;
+    if (!(await this._readyTo('turn on encryption'))) return;
 
     const secrets = await dialogService.newPassphrase(async (passphrase) => ({
       passphrase,
@@ -667,7 +680,7 @@ export class App {
     }));
     if (!secrets) return;
     const start = async (confirmed) => {
-      this._turningOn = true;
+      this._starting = true;
       try {
         return await tauri.startEncryption(secrets.passphrase, secrets.code, confirmed);
       } catch (error) {
@@ -675,7 +688,7 @@ export class App {
         if (String(error).startsWith('Sync paused')) this.handleSync();
         throw new Error(startError(error));
       } finally {
-        this._turningOn = false;
+        this._starting = false;
       }
     };
     let answer;
@@ -684,6 +697,42 @@ export class App {
       answer = await dialogService.typeRecoveryCode(secrets.code, () => start({}));
     } while (answer === 'back');
     await this._answerQuestions(answer, start);
+  }
+
+  /** Der Dialog wartet auf Sync und Prüfung. Danach schreibt das Backend im Hintergrund alles zurück. */
+  async _turnOffEncryption() {
+    if (!(await this._readyTo('turn off encryption'))) return;
+    await dialogService.confirmAsync({
+      title: 'Turn off encryption?',
+      message: [
+        'Your notes, folders and images will be stored readable on the server again. The encrypted copy is deleted once everything is written and checked.',
+        'Your other devices stop syncing until you confirm there that encryption was turned off. The passphrase and the recovery code no longer apply.',
+        'If this is interrupted, encryption stays on. Readable files written so far stay on the server.',
+      ].join('\n\n'),
+      confirmText: 'Turn off',
+      danger: true,
+      submit: async () => {
+        this._starting = true;
+        try {
+          await tauri.turnOffEncryption();
+        } catch (error) {
+          throw new Error(startError(error));
+        } finally {
+          this._starting = false;
+        }
+      },
+    });
+  }
+
+  /** „Try again" nach einem Halt. Woran es diesmal liegt, steht danach im Stand vom Backend. */
+  async _retryTurningOff() {
+    if (!(await this._readyTo('turn off encryption'))) return;
+    this.showMigration({ ...this._encryption.migration, running: true, phase: 'SOURCE', error: null });
+    try {
+      await tauri.turnOffEncryption();
+    } catch (error) {
+      console.error('Encryption is still on:', error);
+    }
   }
 
   async _cancelEncryption() {
@@ -760,7 +809,7 @@ export class App {
       ? ' Encrypted notes are still on the server, so the file was probably deleted by mistake. Restore it to keep the encryption.'
       : '';
     return dialogService.confirmAsync({
-      title: 'Was encryption turned off on another device?',
+      title: 'Was encryption turned off?',
       message: `If yes, your notes, folders and images will be stored readable on the server again. If not, cancel and check the server. Syncing then stays paused and nothing on the server is changed.${warning}`,
       confirmText: 'Sync without encryption',
       danger: true,

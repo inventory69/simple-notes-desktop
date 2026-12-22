@@ -1,5 +1,6 @@
 //! Auftrag „Verschlüsselung einschalten" (Android: `E2eeMigration`). Solange seine Datei da ist, läuft
-//! kein normaler Sync, und Server, Ordner und Nutzer bleiben, wie sie sind.
+//! kein normaler Sync, und Server, Ordner und Nutzer bleiben, wie sie sind. Der Weg zurück steht unten
+//! ([`turn_off`]), er kommt ohne Auftrag aus.
 //!
 //! Der Masterkey steht bis zum Abschluss nur hier. Aus `e2ee_key.json` gäbe er in `open_target` den
 //! Sync gegen den halb gefüllten Ordner frei, und der hielte fehlende Notizen für gelöscht.
@@ -8,16 +9,17 @@
 //! [`cancel_now`]: Sie nehmen den Lock, halten eine laufende Kopie an und sagen, was zu fragen ist.
 
 use crate::activity_log::{self, Op, Src};
-use crate::crypto::{generate_master_key, CryptoError, Marker, KEY_BYTES};
+use crate::crypto::{generate_master_key, CryptoError, Marker, KEY_BYTES, MIN_SEALED_BYTES};
 use crate::error::{AppError, Result};
-use crate::folders::FolderMeta;
+use crate::folders::{same_name, validate_folder_name, FolderMeta};
 use crate::models::{DeletionLedger, Note, SyncStatus};
 use crate::store::{remove_if_present, replace_file};
 use crate::sync_queue::{self, PendingDeletion};
-use crate::webdav::{etags_match, Dir, File, NoteFile, StrictClient, WebDavClient};
+use crate::webdav::{etags_match, note_entries, Dir, File, NoteFile, StrictClient, WebDavClient};
 use crate::{assets, e2ee, local_store, lock_recover, scheduler, sync_engine, SyncLockState};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -108,6 +110,25 @@ pub fn ensure_none(app: &AppHandle<impl Runtime>) -> Result<()> {
     Err(AppError::E2eeMigrating)
 }
 
+/// Ebenso, solange gerade ausgeschaltet wird: Server, Ordner und Nutzer müssen bleiben. Nach einem Halt
+/// nicht mehr.
+pub fn ensure_idle(app: &AppHandle<impl Runtime>) -> Result<()> {
+    ensure_none(app)?;
+    if turning_off(app) {
+        return Err(AppError::E2eeTurningOff);
+    }
+    Ok(())
+}
+
+/// Das Ziel wechselt, und der Grund für einen Halt beim Ausschalten gehört zum alten.
+pub fn leave_target(app: &AppHandle<impl Runtime>) -> Result<()> {
+    ensure_idle(app)?;
+    if lock_recover(&app.state::<MigrationState>().progress).off {
+        forget_progress(app);
+    }
+    Ok(())
+}
+
 // ── Beginnen ────────────────────────────────────────────────────────────────
 
 /// Was der Nutzer nach einer Rückfrage bestätigt hat, siehe [`Question`].
@@ -193,7 +214,7 @@ pub async fn check(
     notes.extend(source.notes.into_iter().map(|(_, note)| note));
     notes.retain(|n| {
         let mut names = assets::extract_asset_names(&n.content).into_iter();
-        names.any(|name| !source.images.contains(&name) && !assets::is_cached(app, &name))
+        names.any(|name| !source.images.contains_key(&name) && !assets::is_cached(app, &name))
     });
     if notes.is_empty() {
         return Ok(());
@@ -366,7 +387,7 @@ async fn copy(
     let mut plan = make_plan(app, job, &source)?;
     // Von einem früheren Versuch. Ob es noch stimmt, sagt die Prüfung.
     let notes = target.list_notes().await?.ok_or(AppError::E2eeTargetGone)?;
-    let mut present: BTreeSet<File> = notes.into_iter().map(|f| File::Note(f.id)).collect();
+    let mut present: BTreeSet<File> = notes.into_iter().map(|f| File::Note(None, f.id)).collect();
     // Inzwischen gelöscht oder verschoben. Halb angekommen hielte so eine Datei den Abschluss an.
     let mut stale: Vec<File> = present.iter().cloned().collect();
     stale.retain(|file| !plan.contains_key(file));
@@ -429,7 +450,8 @@ async fn copy(
             (source, plan) = (now, next);
         }
         if wrong.is_empty() && stale.is_empty() {
-            return deletions(app, source.deletions, &plan);
+            let copied = |id: &str| plan.contains_key(&File::Note(None, id.to_string()));
+            return deletions(app, source.deletions, copied);
         }
         open = wrong;
     }
@@ -437,14 +459,15 @@ async fn copy(
     Err(AppError::WebDav(error))
 }
 
-/// `{sync_folder}/`, streng gelesen.
+/// Der Ordner, aus dem kopiert wird, streng gelesen: Klartext beim Einschalten, verschlüsselt beim
+/// Ausschalten.
 #[derive(PartialEq)]
 struct Source {
     notes: Vec<(NoteFile, Note)>,
     folders: Vec<FolderMeta>,
     deletions: DeletionLedger,
-    /// Namen in `{sync_folder}-assets/`.
-    images: BTreeSet<String>,
+    /// Bilder dazu, je Name die Größe auf dem Server.
+    images: BTreeMap<String, Option<u64>>,
 }
 
 impl Source {
@@ -455,9 +478,25 @@ impl Source {
         client: &StrictClient,
         known: &[(NoteFile, Note)],
     ) -> Result<Self> {
+        for _ in 1..ROUNDS {
+            match Self::read_once(app, client, known).await {
+                // Ein anderes Gerät hat sie nach dem Auflisten gelöscht oder verschoben.
+                Err(AppError::NoteNotFound(_)) => {}
+                result => return result,
+            }
+        }
+        Self::read_once(app, client, known).await
+    }
+
+    async fn read_once(
+        app: &AppHandle<impl Runtime>,
+        client: &StrictClient,
+        known: &[(NoteFile, Note)],
+    ) -> Result<Self> {
         let files = client.list_notes().await?;
         let files = files.ok_or_else(|| AppError::FolderNotFound("sync folder".to_string()))?;
         let mut unreadable = Vec::new();
+        let mut undecryptable = Vec::new();
         let mut notes = Vec::new();
         for file in files {
             // ponytail: O(n²), aber ohne Request je Notiz. Ab einigen tausend Notizen eine HashMap.
@@ -467,6 +506,10 @@ impl Source {
                 continue;
             }
             let note = client.note(&file).await.map(Some);
+            if matches!(note, Err(AppError::Crypto(_))) {
+                undecryptable.push(file.id);
+                continue;
+            }
             let name = || file_name(app, &file);
             if let Some(note) = readable(note, name, &mut unreadable)? {
                 notes.push((file, note));
@@ -476,6 +519,9 @@ impl Source {
         let folders = readable(folders, || "folders.json".to_string(), &mut unreadable)?;
         let deletions = client.deletions().await;
         let deletions = readable(deletions, || "deletions.json".to_string(), &mut unreadable)?;
+        if !undecryptable.is_empty() {
+            return Err(AppError::E2eeUnreadable(titles_of(app, &undecryptable)));
+        }
         if !unreadable.is_empty() {
             return Err(AppError::E2eeSourceUnreadable(quoted(unreadable)));
         }
@@ -484,7 +530,7 @@ impl Source {
             notes,
             folders: folders.unwrap_or_default(),
             deletions: deletions.unwrap_or_default(),
-            images: images.into_iter().map(|e| e.name).collect(),
+            images: images.into_iter().map(|e| (e.name, e.size)).collect(),
         })
     }
 }
@@ -496,7 +542,7 @@ fn readable<T>(
     unreadable: &mut Vec<String>,
 ) -> Result<Option<T>> {
     match result {
-        Err(AppError::ParseError(_)) => {
+        Err(AppError::ParseError(_) | AppError::Crypto(_)) => {
             unreadable.push(name());
             Ok(None)
         }
@@ -583,7 +629,7 @@ fn make_plan(
     for (id, note) in notes {
         for name in assets::extract_asset_names(&note.content) {
             let here = !private(note) && assets::is_cached(app, &name);
-            if here || source.images.contains(&name) {
+            if here || source.images.contains_key(&name) {
                 files.insert(File::Asset(name), Vec::new());
             } else {
                 // Schon vorher verloren. Hat es ein anderes Gerät noch, lädt es das nach dem Beitritt hoch.
@@ -591,7 +637,7 @@ fn make_plan(
             }
         }
         let text = serde_json::to_vec_pretty(&e2ee::with_status(note, SyncStatus::Synced));
-        files.insert(File::Note(id.to_string()), text.map_err(storage)?);
+        files.insert(File::Note(None, id.to_string()), text.map_err(storage)?);
     }
     let folders = local_store::folders_for_new_target(app, source.folders.clone());
     let folders = serde_json::to_vec_pretty(&folders).map_err(storage)?;
@@ -610,17 +656,17 @@ async fn image(app: &AppHandle<impl Runtime>, from: &StrictClient, name: &str) -
 }
 
 /// Löschliste für den neuen Ordner. Androids strenger Leser lehnt sie ohne Version und mit leeren Feldern
-/// ab. Was dort liegt, ist nicht gelöscht.
+/// ab. Was dort liegt (`copied`), ist nicht gelöscht.
 fn deletions(
     app: &AppHandle<impl Runtime>,
     mut ledger: DeletionLedger,
-    plan: &BTreeMap<File, Vec<u8>>,
+    copied: impl Fn(&str) -> bool,
 ) -> Result<DeletionLedger> {
     let device_id = crate::get_or_create_device_id(app, &app.state())?;
     ledger.version = 1;
     ledger
         .deleted_notes
-        .retain(|r| !r.id.trim().is_empty() && !plan.contains_key(&File::Note(r.id.clone())));
+        .retain(|r| !r.id.trim().is_empty() && !copied(&r.id));
     for record in &mut ledger.deleted_notes {
         record.deleted_at = record.deleted_at.max(0);
         if record.device_id.trim().is_empty() {
@@ -700,6 +746,8 @@ pub struct MigrationState {
 /// Stand des offenen Auftrags für die Oberfläche.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Progress {
+    /// Es geht zurück auf Klartext, siehe [`turn_off`]. Dafür gibt es keinen Auftrag auf der Platte.
+    pub off: bool,
     pub running: bool,
     /// `None`: Der Auftrag ist unlesbar, weiter geht es nur mit „Cancel".
     pub phase: Option<Phase>,
@@ -734,14 +782,14 @@ impl Question {
     }
 }
 
-/// `None`: kein Auftrag. Ohne Request.
+/// `None`: kein Auftrag, und es wird auch nicht ausgeschaltet. Ohne Request.
 pub fn progress(app: &AppHandle<impl Runtime>) -> Option<Progress> {
+    let known = lock_recover(&app.state::<MigrationState>().progress).clone();
     let phase = match load(app) {
-        Ok(None) => return None,
+        Ok(None) => return known.off.then_some(known),
         Ok(Some(job)) => Some(job.phase),
         Err(_) => None,
     };
-    let known = lock_recover(&app.state::<MigrationState>().progress).clone();
     Some(Progress { phase, ..known })
 }
 
@@ -851,10 +899,22 @@ pub async fn cancel_now(
     app: &AppHandle<impl Runtime>,
     confirmed: Confirmed,
 ) -> Result<Option<Question>> {
+    let state = app.state::<MigrationState>();
+    // Das Ausschalten hat auf dem Server nichts, was aufzuräumen wäre, und „Cancel" schließt auch nur den
+    // Grund nach einem Halt.
+    if lock_recover(&state.progress).off {
+        state.cancelling.store(true, Ordering::Relaxed);
+        let lock = app.state::<SyncLockState>();
+        let _guard = lock.0.lock().await;
+        state.cancelling.store(false, Ordering::Relaxed);
+        if lock_recover(&state.progress).off {
+            forget_progress(app);
+        }
+        return Ok(None);
+    }
     if scheduler::is_offline(app) {
         return Err(AppError::NotConnected);
     }
-    let state = app.state::<MigrationState>();
     state.cancelling.store(true, Ordering::Relaxed);
     let lock = app.state::<SyncLockState>();
     let _guard = lock.0.lock().await;
@@ -884,6 +944,423 @@ pub async fn cancel_now(
     }
     forget_progress(app);
     Ok(None)
+}
+
+// ── Ausschalten ─────────────────────────────────────────────────────────────
+
+// Android: `E2eeSwitch.disable`. Einen Auftrag auf der Platte gibt es dafür nicht: Bis zum DELETE gilt der
+// verschlüsselte Ordner, und ein neuer Versuch vergleicht, was schon lesbar daliegt. Endet die App
+// zwischen dem DELETE und [`e2ee::leave`], fehlt beim nächsten Start der Marker, und es kommt die Frage,
+// die auch die anderen Geräte stellen.
+
+fn turning_off(app: &AppHandle<impl Runtime>) -> bool {
+    let state = app.state::<MigrationState>();
+    let progress = lock_recover(&state.progress);
+    progress.off && progress.running
+}
+
+/// „Turn off" und „Try again": normal synchronisieren und prüfen. `Ok`: Den Rest macht [`run_off`].
+pub async fn turn_off(app: &AppHandle<impl Runtime>) -> Result<()> {
+    let lock = app.state::<SyncLockState>();
+    let _guard = lock.0.lock().await;
+    let again = lock_recover(&app.state::<MigrationState>().progress).off;
+    let begin = || {
+        update(app, |p| {
+            *p = Progress {
+                off: true,
+                running: true,
+                phase: Some(Phase::Source),
+                ..Default::default()
+            };
+        });
+    };
+    if again {
+        begin();
+    }
+    let checked = ready_to_turn_off(app).await;
+    match &checked {
+        Ok(()) => begin(),
+        Err(e) if again => stopped(app, e),
+        Err(_) => {}
+    }
+    checked
+}
+
+/// Alles hochgeladen, nichts zu entscheiden, alles lesbar.
+async fn ready_to_turn_off(app: &AppHandle<impl Runtime>) -> Result<()> {
+    let client = scheduler::online_client(app).ok_or(AppError::NotConnected)?;
+    let device_id = crate::get_or_create_device_id(app, &app.state())?;
+    let retention = crate::TRASH_RETENTION_MS;
+    let summary = sync_engine::run_sync(&client, app, &device_id, retention).await;
+    summary.emit(app);
+    if let Some(e) = summary.gate_error {
+        return Err(e);
+    }
+    ensure_no_conflicts(app)?;
+    let mut open = local_store::list_notes(app);
+    open.retain(|n| {
+        matches!(n.sync_status, SyncStatus::Pending | SyncStatus::LocalOnly)
+            && !local_store::is_local_only(app, n.folder_name.as_deref())
+    });
+    if !open.is_empty() {
+        return Err(AppError::E2eeNotUploaded(titles(&open)));
+    }
+    let unreadable = sync_engine::undecryptable(app);
+    if !unreadable.is_empty() {
+        return Err(AppError::E2eeUnreadable(titles_of(app, &unreadable)));
+    }
+    Ok(())
+}
+
+/// Nach [`turn_off`], vor dem normalen Sync: alles lesbar zurückschreiben, den verschlüsselten Ordner löschen
+/// und hier umstellen. Der Aufrufer hält den `SyncLockState`. Scheitert es, geht es verschlüsselt weiter, und
+/// einen neuen Versuch gibt es nur auf Wunsch.
+pub async fn run_off(app: &AppHandle<impl Runtime>, client: &WebDavClient) {
+    if !turning_off(app) {
+        return;
+    }
+    let restored = tokio::select! {
+        biased;
+        () = halted(app) => return forget_progress(app),
+        restored = restore(app, client) => restored,
+    };
+    // Ab hier hält nichts mehr an, der Klartext ist vollständig.
+    let result = match restored {
+        Ok(Some(from)) => finish_off(app, client, &from).await,
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    let Err(e) = result else {
+        return forget_progress(app);
+    };
+    let (op, error) = (Op::SyncFail, e.to_string());
+    activity_log::log(app, op, Src::Local, None, None, None, None, Some(&error));
+    stopped(app, &e);
+}
+
+/// Angehalten. Ist es eine Sperre, zeigt sie sich nach dem nächsten Sync selbst.
+fn stopped(app: &AppHandle<impl Runtime>, e: &AppError) {
+    if e.e2ee_why().is_some() {
+        return forget_progress(app);
+    }
+    update(app, |p| {
+        p.running = false;
+        p.error = Some(e.to_string());
+    });
+}
+
+/// Schreibt alles lesbar zurück, bis es nachweislich dort steht und sich der verschlüsselte Ordner nicht mehr
+/// ändert. Danach darf er weg. `None`: Hier ist schon nichts mehr verschlüsselt.
+///
+/// Es zählt nur, was auf dem Server liegt. Nichts davon kommt aus dem lokalen Bestand, dort steht auch, was in
+/// nur lokalen Ordnern bleiben soll.
+async fn restore(
+    app: &AppHandle<impl Runtime>,
+    client: &WebDavClient,
+) -> Result<Option<StrictClient>> {
+    let encrypted = e2ee::open_target(client, app).await?;
+    if !encrypted.encrypted() {
+        return Ok(None);
+    }
+    let from = encrypted.strict()?;
+    let to = client.strict_plain()?;
+    // Fehlt er im Listing, ist auch der Rest davon nichts wert.
+    let root = from.list(Dir::Notes).await?.unwrap_or_default();
+    let marker = root.into_iter().find(|e| e.name == "e2ee.json");
+    let since = marker.ok_or(AppError::E2eeMarkerGone)?.modified;
+
+    let mut source = Source::read(app, &from, &[]).await?;
+    let mut plan = BTreeMap::new();
+    let mut right = BTreeSet::new();
+    for _ in 0..ROUNDS {
+        let next = plain_copy(app, &source, &to).await?;
+        right.retain(|file| next.get(file) == plan.get(file));
+        plan = next;
+        write_plain(app, &from, &to, &source, &plan, &mut right).await?;
+        remove_stale(&to, &source, &plan, since).await?;
+        let now = Source::read(app, &from, &source.notes).await?;
+        if now == source && right.len() == plan.len() {
+            e2ee::open_target(client, app).await?;
+            return Ok(Some(from));
+        }
+        source = now;
+    }
+    if right.len() == plan.len() {
+        return Err(AppError::E2eeBusy);
+    }
+    let error = format!("The readable copy is still incomplete after {ROUNDS} attempts");
+    Err(AppError::WebDav(error))
+}
+
+/// Was im Klartext-Layout stehen soll. Bilder ohne Inhalt, den holt erst [`saved_image`].
+async fn plain_copy(
+    app: &AppHandle<impl Runtime>,
+    source: &Source,
+    to: &StrictClient,
+) -> Result<BTreeMap<File, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    for name in source.images.keys() {
+        files.insert(File::Asset(name.clone()), Vec::new());
+    }
+    for (file, note) in &source.notes {
+        let place = File::Note(note.folder_name.clone(), file.id.clone());
+        let text = serde_json::to_vec_pretty(&e2ee::with_status(note, SyncStatus::Synced));
+        files.insert(place, text.map_err(storage)?);
+    }
+    let folders = serde_json::to_vec_pretty(&source.folders).map_err(storage)?;
+    files.insert(File::Folders, folders);
+
+    // Je Notiz der neueste Eintrag aus beiden Listen.
+    let mut ledger = source.deletions.clone();
+    let before = match to.deletions().await {
+        // Von einem abgebrochenen Versuch halb geschrieben.
+        Err(AppError::ParseError(_)) => None,
+        before => before?,
+    };
+    for record in before.unwrap_or_default().deleted_notes {
+        match ledger.deleted_notes.iter_mut().find(|r| r.id == record.id) {
+            Some(known) if known.deleted_at >= record.deleted_at => {}
+            Some(known) => *known = record,
+            None => ledger.deleted_notes.push(record),
+        }
+    }
+    let live: HashSet<&str> = source.notes.iter().map(|(f, _)| f.id.as_str()).collect();
+    let ledger = deletions(app, ledger, |id| live.contains(id))?;
+    let ledger = serde_json::to_vec_pretty(&ledger).map_err(storage)?;
+    files.insert(File::Deletions, ledger);
+    Ok(files)
+}
+
+/// Schreibt aus `plan`, was noch nicht in `right` steht und auch nicht schon so daliegt, und liest es zurück.
+/// In `right` kommt, was stimmt, und Bilder, die es nicht mehr gibt.
+async fn write_plain(
+    app: &AppHandle<impl Runtime>,
+    from: &StrictClient,
+    to: &StrictClient,
+    source: &Source,
+    plan: &BTreeMap<File, Vec<u8>>,
+    right: &mut BTreeSet<File>,
+) -> Result<()> {
+    let folders = to.list_folders().await?;
+    if folders.is_none() {
+        to.create_dir(Dir::Notes).await?;
+    }
+    let folders = folders.unwrap_or_default();
+    for folder in folders_of(source, plan) {
+        if !folders.iter().any(|(f, _)| f.as_deref() == Some(folder)) {
+            to.create_folder(folder).await?;
+        }
+    }
+    let images = to.list(Dir::Assets).await?;
+    if images.is_none() && !source.images.is_empty() {
+        to.create_dir(Dir::Assets).await?;
+    }
+    let images = images.into_iter().flatten();
+    let images: HashMap<String, Option<u64>> = images.map(|e| (e.name, e.size)).collect();
+    let mut present = BTreeSet::from([File::Folders, File::Deletions]);
+    present.extend(images.keys().cloned().map(File::Asset));
+    for (folder, entries) in &folders {
+        let notes = note_entries(entries, folder.as_deref()).into_iter();
+        present.extend(notes.map(|(f, _)| File::Note(f.folder, f.id)));
+    }
+
+    step(app, Phase::Copy, plan.len());
+    let mut open: Vec<&File> = plan.keys().collect();
+    open.retain(|file| !right.contains(file));
+    let mut written = Vec::new();
+    for (i, file) in open.iter().enumerate() {
+        count(app, plan.len(), open.len() - i);
+        let content = match file {
+            File::Asset(name) => {
+                // Der Name steht für den Inhalt: Stimmt auch die Größe, ist es dieses Bild, und zwar ganz.
+                let size = images.get(name).copied().flatten();
+                let sealed = size.map(|n| n + MIN_SEALED_BYTES as u64);
+                let complete = sealed.is_some() && sealed == source.images[name];
+                match saved_image(app, from, name, complete).await? {
+                    Some(bytes) => bytes,
+                    None => {
+                        right.insert((*file).clone());
+                        continue;
+                    }
+                }
+            }
+            _ => plan[*file].clone(),
+        };
+        if present.contains(file) && same_content(file, to.read(file).await?.as_deref(), &content) {
+            right.insert((*file).clone());
+            continue;
+        }
+        written.push((*file, Sha256::digest(&content)));
+        to.write(file, content).await?;
+    }
+    count(app, plan.len(), 0);
+
+    step(app, Phase::Verify, plan.len());
+    for (i, (file, expected)) in written.iter().enumerate() {
+        count(app, plan.len(), written.len() - i);
+        let found = to.read(file).await?;
+        if found.is_some_and(|found| Sha256::digest(&found) == *expected) {
+            right.insert((*file).clone());
+        }
+    }
+    count(app, plan.len(), 0);
+    Ok(())
+}
+
+/// Schon so vorhanden. Bei einer Notiz zählen weder Formatierung noch Status, die schreibt jedes Gerät anders.
+fn same_content(file: &File, found: Option<&[u8]>, content: &[u8]) -> bool {
+    let note = |bytes| serde_json::from_slice::<Note>(bytes).ok();
+    match (file, found) {
+        (_, None) => false,
+        (File::Note(..), Some(found)) => note(found)
+            .zip(note(content))
+            .is_some_and(|(found, wanted)| e2ee::same_note(&found, &wanted)),
+        (_, Some(found)) => found == content,
+    }
+}
+
+/// Bild von hier oder entschlüsselt vom Server. `None`: Es liegt schon da (`complete`), oder es ist nicht zu
+/// retten. Daran darf das Ausschalten nicht scheitern, verschlüsselt käme es auch nicht wieder.
+async fn saved_image(
+    app: &AppHandle<impl Runtime>,
+    from: &StrictClient,
+    name: &str,
+    complete: bool,
+) -> Result<Option<Vec<u8>>> {
+    if complete {
+        return Ok(None);
+    }
+    if assets::is_cached(app, name) {
+        return image(app, from, name).await.map(Some);
+    }
+    match from.read(&File::Asset(name.to_string())).await {
+        Ok(None) | Err(AppError::Crypto(_)) => {
+            eprintln!("[e2ee] image {name} is lost, continuing without it");
+            Ok(None)
+        }
+        found => found,
+    }
+}
+
+/// Unterordner, die es im Klartext geben soll.
+fn folders_of<'a>(source: &'a Source, plan: &'a BTreeMap<File, Vec<u8>>) -> BTreeSet<&'a str> {
+    let used = plan.keys().filter_map(|file| match file {
+        File::Note(folder, _) => folder.as_deref(),
+        _ => None,
+    });
+    let active = source.folders.iter().filter(|f| !f.deleted);
+    let active = active.map(|f| f.name.as_str());
+    used.chain(active.filter(|name| validate_folder_name(name)))
+        .collect()
+}
+
+/// Entfernt Klartext, der überholt ist: Notizen, die inzwischen woanders liegen oder endgültig gelöscht
+/// sind, und Ordner, in denen dann nichts mehr ist.
+///
+/// Was hier niemand kennt und jünger ist als der Marker, bleibt (`since`): Das hat ein Gerät geschrieben, das die
+/// Verschlüsselung nicht mitbekam, und es kommt wieder dazu.
+async fn remove_stale(
+    to: &StrictClient,
+    source: &Source,
+    plan: &BTreeMap<File, Vec<u8>>,
+    since: Option<i64>,
+) -> Result<()> {
+    let folders = to.list_folders().await?.unwrap_or_default();
+    let listed = folders.iter();
+    let listed: Vec<_> = listed
+        .flat_map(|(folder, entries)| note_entries(entries, folder.as_deref()))
+        .map(|(file, entry)| {
+            let place = File::Note(file.folder.clone(), file.id.clone());
+            (file, place, entry.modified)
+        })
+        .collect();
+    let places: HashMap<&str, &File> = plan
+        .keys()
+        .filter_map(|file| match file {
+            File::Note(_, id) => Some((id.as_str(), file)),
+            _ => None,
+        })
+        .collect();
+    for (file, place, modified) in &listed {
+        let stale = match places.get(file.id.as_str()) {
+            // Nur wenn auch der richtige Platz im Listing steht. Wo „Work" und „work" derselbe Ordner sind, wäre
+            // es sonst die gerade geschriebene Datei.
+            Some(right) => *right != place && listed.iter().any(|(_, p, _)| p == *right),
+            None => {
+                let older = modified.zip(since).is_some_and(|(m, since)| m <= since);
+                older || purged(to, source, file).await?
+            }
+        };
+        if stale {
+            to.remove(place).await?;
+        }
+    }
+    let wanted = folders_of(source, plan);
+    for folder in folders.iter().filter_map(|(folder, _)| folder.as_deref()) {
+        if !wanted.iter().any(|name| same_name(name, folder)) {
+            to.remove_empty_folder(folder).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Verschlüsselt endgültig gelöscht: Dann stammt die Datei aus einem früheren Versuch und käme sonst zurück.
+// ponytail: Die Löschliste reicht 30 Tage zurück. Liegt der frühere Versuch länger zurück, kommt die Notiz
+// wieder, verloren geht nichts. Sonst müsste sich jeder Versuch merken, was er geschrieben hat.
+async fn purged(to: &StrictClient, source: &Source, file: &NoteFile) -> Result<bool> {
+    let mut records = source.deletions.deleted_notes.iter();
+    let Some(record) = records.find(|r| r.id == file.id) else {
+        return Ok(false);
+    };
+    match to.note(file).await {
+        Ok(note) => Ok(record.deleted_at >= note.updated_at),
+        Err(AppError::ParseError(_)) => Ok(true),
+        Err(AppError::NoteNotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Der verschlüsselte Ordner geht samt Marker in einem DELETE, erst danach die Bilder und die lokale Hälfte.
+async fn finish_off(
+    app: &AppHandle<impl Runtime>,
+    client: &WebDavClient,
+    from: &StrictClient,
+) -> Result<()> {
+    step(app, Phase::Publish, 0);
+    remove_encrypted_notes(from).await?;
+    if let Err(e) = from.remove_dir(Dir::Assets).await {
+        // Ohne Notizen liest sie niemand mehr. Beim nächsten Einschalten kommt die Frage nach dem Rest.
+        eprintln!("[e2ee] encrypted images are left on the server: {e}");
+    }
+    let write_markdown = crate::markdown_export_enabled(app);
+    if let Err(e) = e2ee::leave(client, app, write_markdown).await {
+        // Auf dem Server ist es aus. Hier fragt der nächste Sync noch einmal nach.
+        eprintln!("[e2ee] turned off, but not on this computer yet: {e}");
+        return Err(AppError::E2eeMarkerGone);
+    }
+    let op = Op::EncryptionOff;
+    activity_log::log(app, op, Src::Local, None, None, None, None, None);
+    Ok(())
+}
+
+async fn remove_encrypted_notes(from: &StrictClient) -> Result<()> {
+    let Err(e) = from.remove_dir(Dir::Notes).await else {
+        return Ok(());
+    };
+    // Ging nur die Antwort verloren, ist er jetzt weg.
+    if from.remove_dir(Dir::Notes).await.is_ok() {
+        return Ok(());
+    }
+    // Vielleicht fehlt schon ein Teil, und jedes Gerät hielte diese Notizen für gelöscht. Ohne Marker halten
+    // alle an, und der Klartext ist vollständig.
+    from.remove_marker().await.map_err(|_| e)
+}
+
+/// Neuer Abschnitt, für den es keinen Auftrag zu speichern gibt.
+fn step(app: &AppHandle<impl Runtime>, phase: Phase, total: usize) {
+    update(app, |p| {
+        (p.phase, p.done, p.total) = (Some(phase), 0, total);
+    });
 }
 
 // ── Gemeinsames ─────────────────────────────────────────────────────────────
@@ -933,6 +1410,15 @@ fn file_name(app: &AppHandle<impl Runtime>, file: &NoteFile) -> String {
         Some(note) if !note.title.trim().is_empty() => format!("{} ({path})", note.title),
         _ => path,
     }
+}
+
+/// Titel zu diesen IDs, soweit sie hier bekannt sind.
+fn titles_of(app: &AppHandle<impl Runtime>, ids: &[String]) -> String {
+    let title = |id: &String| match local_store::get_note(app, id) {
+        Some(note) if !note.title.trim().is_empty() => note.title,
+        _ => id.clone(),
+    };
+    quoted(ids.iter().map(title).collect())
 }
 
 fn quoted(names: Vec<String>) -> String {

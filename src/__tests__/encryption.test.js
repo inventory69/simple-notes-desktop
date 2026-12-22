@@ -6,7 +6,9 @@ const state = (over) => ({ blocked: null, encrypted: false, undecryptable: 0, ..
 describe('encryption state', () => {
   it('should name every reason and only offer what helps', () => {
     expect(encryptionWarning(state({ blocked: 'e2ee_active' })).action).toBe('unlock');
-    expect(encryptionWarning(state({ blocked: 'e2ee_marker_gone' })).action).toBe('leave');
+    const gone = encryptionWarning(state({ blocked: 'e2ee_marker_gone' }));
+    expect(gone.action).toBe('leave');
+    expect(gone.text).toMatch(/Was encryption turned off, here or on another device\?$/);
     const newer = encryptionWarning(state({ blocked: 'e2ee_newer_version' }));
     expect(newer.text).toContain('Update the app');
     expect(newer.action).toBeUndefined();
@@ -146,6 +148,14 @@ describe('while encryption is being turned on', () => {
     });
   });
 
+  it('can be turned off where it is on, also with notes that do not decrypt', () => {
+    const off = { state: 'On', action: 'turn_off', label: 'Turn off' };
+    expect(describeEncryption(state({ encrypted: true }))).toMatchObject(off);
+    expect(describeEncryption(state({ encrypted: true, undecryptable: 1 }))).toMatchObject(off);
+    expect(describeEncryption(state({ encrypted: true, blocked: 'e2ee_newer_version' })).action).toBeUndefined();
+    expect(encryptionWarning(state({ undecryptable: 1 })).action).toBeUndefined();
+  });
+
   it('reads a recovery code like the backend', () => {
     const code = '01AB-CDEF-GHJK-MNPQ-RSTV-WXYZ';
     expect(normalizeCode('oiab cdef ghjk mnpq rstv wxyz')).toBe(normalizeCode(code));
@@ -175,5 +185,75 @@ describe('while encryption is being turned on', () => {
     expect(folders).toBeGreaterThan(passphrase);
     expect(message).toContain('Only if the app then says that the other device hasn’t finished encrypting yet');
     expect(message).toContain('“work-e2ee-assets”');
+  });
+});
+
+describe('while encryption is being turned off', () => {
+  const job = (over) =>
+    state({
+      encrypted: true,
+      migration: { off: true, running: true, phase: 'COPY', done: 0, total: 0, error: null, ask: null, ...over },
+    });
+
+  it('counts files and has a short form for the footer', () => {
+    const seen = (over) => {
+      const view = describeEncryption(job(over));
+      expect(view).toMatchObject({ state: 'On', title: 'Turning off encryption', paused: true });
+      expect(view.text).toBe('You can keep writing. New changes are uploaded when this is done.');
+      expect(view.action).toBeUndefined();
+      return [view.progress, view.short, view.cancel];
+    };
+    expect(seen({ phase: 'SOURCE' })).toEqual(['Reading the encrypted notes', 'Decrypting…', true]);
+    expect(seen({ phase: 'COPY' })).toEqual(['Decrypting files', 'Decrypting…', true]);
+    const counted = { done: 120, total: 340 };
+    expect(seen({ phase: 'COPY', ...counted })).toEqual(['Decrypting 120 of 340 files', 'Decrypting 120 of 340', true]);
+    expect(seen({ phase: 'VERIFY', ...counted })).toEqual(['Checking 120 of 340 files', 'Checking 120 of 340', true]);
+    expect(seen({ phase: 'PUBLISH' })).toEqual(['Removing the encrypted copy', 'Finishing…', false]);
+  });
+
+  it('names the reason of a stop and what helps, while sync goes on', () => {
+    for (const [error, text] of [
+      ['Network error: timed out', 'The server could not be reached. Try again once it answers.'],
+      [
+        'Invalid credentials',
+        'The username or password is wrong. Enter the current password under Connection, then try again.',
+      ],
+      [
+        'WebDAV error: PUT http://nas/notes/a.json: 507 Insufficient Storage',
+        'The server has no space left. The readable copy needs as much space again as your notes and images. Free some space, then try again.',
+      ],
+      [
+        'The server redirects to https://nas.example/dav.',
+        'The server redirects to https://nas.example/dav. Enter that address under Connection, then turn off encryption again.',
+      ],
+      [
+        'These files on the server can\'t be read: "A".',
+        'These files on the server can\'t be read: "A". Check them there, then try again.',
+      ],
+      [
+        'Storage error: local.json: No space left on device (os error 28)',
+        'The disk is full. Free some space on this computer, then try again.',
+      ],
+      [
+        'Another device keeps changing notes. Try again in a moment.',
+        'Another device keeps changing notes. Try again in a moment.',
+      ],
+    ]) {
+      const view = describeEncryption(job({ running: false, error }));
+      expect(view).toMatchObject({
+        state: 'On',
+        title: 'Encryption is still on',
+        text,
+        action: 'retry_off',
+        label: 'Try again',
+        cancel: true,
+        paused: false,
+      });
+      expect(view.progress).toBeUndefined();
+    }
+  });
+
+  it('is not shown in offline mode, there is nothing left to finish', () => {
+    expect(describeEncryption(job({ running: false, error: 'Network error: x' }), { offline: true })).toBeNull();
   });
 });

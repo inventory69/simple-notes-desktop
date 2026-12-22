@@ -515,7 +515,7 @@ describe('settings', () => {
       $('encryption-btn').click();
       await vi.waitFor(() => expect($('encryption-state').textContent).toBe('On'));
       expect(onAction).toHaveBeenCalledWith('unlock');
-      expect($('encryption-btn').hidden).toBe(true);
+      expect($('encryption-btn').textContent).toBe('Turn off');
     });
 
     const job = (over) => ({ running: true, phase: 'COPY', done: 0, total: 0, error: null, ask: null, ...over });
@@ -573,6 +573,40 @@ describe('settings', () => {
       expect(buttons()).toEqual(['Cancel', 'Continue']);
       dialog.showMigration(job({ phase: null, running: false }));
       expect(buttons()).toEqual(['Cancel']);
+    });
+
+    it('offers to turn it off and to dismiss a stop', async () => {
+      const onAction = vi.fn().mockResolvedValue(undefined);
+      dialog.onEncryptionAction(onAction);
+      const on = { blocked: null, encrypted: true, undecryptable: 0, migration: null };
+      tauri.e2eeStatus.mockResolvedValue(on);
+      await online();
+      await vi.waitFor(() => expect(buttons()).toEqual(['Turn off']));
+      expect($('encryption-btn').className).toBe('btn-secondary');
+      $('encryption-btn').click();
+      expect(onAction).toHaveBeenLastCalledWith('turn_off');
+
+      const off = (over) => job({ off: true, ...over });
+      dialog.showMigration(off({ done: 1, total: 4 }));
+      expect($('encryption-state').textContent).toBe('On');
+      expect($('encryption-progress').textContent).toContain('Decrypting 1 of 4 files');
+      expect(buttons()).toEqual(['Cancel']);
+      dialog.showMigration(off({ phase: 'PUBLISH' }));
+      expect(buttons()).toEqual([]);
+
+      tauri.e2eeStatus.mockResolvedValue({ ...on, migration: off({ running: false, error: 'Network error: x' }) });
+      dialog.refresh();
+      await vi.waitFor(() => expect(buttons()).toEqual(['Cancel', 'Try again']));
+      expect($('encryption-text').textContent).toBe(
+        'Encryption is still on. The server could not be reached. Try again once it answers.',
+      );
+      $('encryption-btn').click();
+      expect(onAction).toHaveBeenLastCalledWith('retry_off');
+      tauri.e2eeStatus.mockResolvedValue(on);
+      $('encryption-cancel-btn').focus();
+      $('encryption-cancel-btn').click();
+      await vi.waitFor(() => expect(buttons()).toEqual(['Turn off']));
+      expect(document.activeElement).toBe($('encryption-btn'));
     });
 
     it('drops the old error of the connection as soon as it runs again', async () => {

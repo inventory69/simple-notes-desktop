@@ -38,6 +38,7 @@ const ACTIVITY_OP_LABELS = {
   SYNC_UNBLOCKED: 'Sync resumed',
   DECRYPT_FAIL: "Couldn't decrypt",
   ENCRYPTION_ON: 'Encryption turned on',
+  ENCRYPTION_OFF: 'Encryption turned off',
 };
 
 const NO_TARGET = { url: '', username: '', password: '', folder: 'notes' };
@@ -552,11 +553,11 @@ export class SettingsDialog {
     this._renderEncryption();
   }
 
-  /** Fortschritt beim Einschalten, für jede Datei einmal. */
+  /** Fortschritt beim Ein- und Ausschalten, für jede Datei einmal. */
   showMigration(migration) {
     if (!this.isOpen || !this._encryption) return;
     this._encryption = { ...this._encryption, migration };
-    if (migration.running && this._syncError) {
+    if (migration.running && !migration.off && this._syncError) {
       this._syncError = null; // galt dem letzten Versuch
       this._refreshState();
     }

@@ -111,6 +111,16 @@ pub enum AppError {
     #[error("The encrypted copy is complete and other devices may already use it. It can't be cancelled any more.")]
     E2eeCancelTooLate,
 
+    // Ausschalten
+    #[error("These notes are not uploaded yet: {0}. Sync first, then try again.")]
+    E2eeNotUploaded(String),
+
+    #[error("Another device keeps changing notes. Try again in a moment.")]
+    E2eeBusy,
+
+    #[error("Encryption is being turned off. Wait until that is done, or cancel it first.")]
+    E2eeTurningOff,
+
     /// Der Auftrag ist unlesbar, und auf dem Server liegt eine unfertige Kopie. Löschen nur nach Rückfrage.
     #[error("There is an unfinished encrypted copy on the server. It may be from this computer, or another device is turning on encryption right now.")]
     E2eeUnproven,

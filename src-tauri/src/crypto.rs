@@ -22,7 +22,8 @@ const MAGIC: &[u8] = b"SNC1";
 const VERSION: u8 = 1;
 const NONCE_BYTES: usize = 12;
 const HEADER_BYTES: usize = 4 + 1 + NONCE_BYTES;
-const MIN_SEALED_BYTES: usize = HEADER_BYTES + 16;
+/// So viel länger als der Klartext ist eine versiegelte Datei.
+pub const MIN_SEALED_BYTES: usize = HEADER_BYTES + 16;
 /// Geschrieben wird immer dieser Wert, weniger nimmt [`Marker::parse`] nicht an.
 const MIN_ITERATIONS: u32 = 600_000;
 const MAX_ITERATIONS: u64 = 10_000_000;

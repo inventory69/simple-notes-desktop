@@ -392,6 +392,139 @@ describe('continuing', () => {
   });
 });
 
+describe('turning off encryption', () => {
+  const ON = { ...OFF, encrypted: true };
+  const off = (over) => ({ ...ON, migration: job({ off: true, ...over }) });
+  const halted = off({ running: false, error: 'Network error: timed out' });
+
+  beforeEach(() => tauri.e2eeStatus.mockResolvedValue(ON));
+
+  it('asks first, with the focus on “Cancel”', async () => {
+    const done = app.handleEncryption('turn_off');
+    await title('Turn off encryption?');
+    const paragraphs = [...$('dialog-message').children].map((p) => p.textContent);
+    expect(paragraphs).toHaveLength(3);
+    expect(paragraphs[0]).toContain('stored readable on the server again');
+    expect(paragraphs[1]).toContain('Your other devices stop syncing until you confirm there');
+    expect(paragraphs[2]).toContain('If this is interrupted, encryption stays on.');
+    expect([$('dialog-cancel-btn').textContent, $('dialog-confirm-btn').textContent]).toEqual(['Cancel', 'Turn off']);
+    expect(document.activeElement).toBe($('dialog-cancel-btn'));
+    expect(tauri.turnOffEncryption).not.toHaveBeenCalled();
+    pressEscape();
+    await done;
+    expect(tauri.turnOffEncryption).not.toHaveBeenCalled();
+    expect(tauri.sync).not.toHaveBeenCalled();
+  });
+
+  it('waits for the check and then shows the progress', async () => {
+    let finish;
+    tauri.turnOffEncryption.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+    const done = app.handleEncryption('turn_off');
+    await title('Turn off encryption?');
+    ok();
+    await vi.waitFor(() => expect(tauri.turnOffEncryption).toHaveBeenCalledTimes(1));
+    app.showMigration(job({ off: true, phase: 'SOURCE' }));
+    expect($('sync-blocked-banner').hidden).toBe(true);
+    expect(dialogService.isOpen).toBe(true);
+    tauri.e2eeStatus.mockResolvedValue(off({ done: 1, total: 4 }));
+    finish();
+    await done;
+    expect(dialogService.isOpen).toBe(false);
+    expect($('sync-blocked-title').textContent).toBe('Turning off encryption');
+    expect($('sync-label').textContent).toBe('Decrypting 1 of 4');
+    expect(tauri.sync).not.toHaveBeenCalled();
+  });
+
+  it('says in the dialog what is in the way', async () => {
+    const reason = 'These notes are not uploaded yet: “A”. Sync first, then try again.';
+    tauri.turnOffEncryption.mockRejectedValueOnce(reason).mockResolvedValueOnce();
+    const done = app.handleEncryption('turn_off');
+    await title('Turn off encryption?');
+    ok();
+    await error(reason);
+    ok();
+    await done;
+    expect(tauri.turnOffEncryption).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends to an open conflict first', async () => {
+    noteService.notes = [{ id: 'b', syncStatus: 'CONFLICT' }];
+    const done = app.handleEncryption('turn_off');
+    await title('Resolve the conflicts first');
+    expect($('dialog-message').textContent).toBe(
+      '1 note was changed on two devices. Decide which version to keep, then turn off encryption.',
+    );
+    ok();
+    await done;
+    expect(app.notesList.selectNote).toHaveBeenCalledWith('b');
+    expect(tauri.turnOffEncryption).not.toHaveBeenCalled();
+  });
+
+  it('needs the server before the question', async () => {
+    connected = false;
+    const done = app.handleEncryption('turn_off');
+    await title('Server not reachable');
+    ok();
+    await done;
+    expect(tauri.turnOffEncryption).not.toHaveBeenCalled();
+  });
+
+  it('keeps showing the normal sync after a stop, because it goes on', async () => {
+    tauri.e2eeStatus.mockResolvedValue(halted);
+    await app.refreshSyncBlocked();
+    expect($('sync-blocked-title').textContent).toBe('Encryption is still on');
+    expect($('sync-blocked-btn').textContent).toBe('Try again');
+    expect($('sync-blocked-btn').className).toBe('btn-primary');
+    expect($('sync-label').textContent).toBe('Not synced yet');
+    expect(app.syncState.paused).toBe(false);
+  });
+
+  it('tries again without the question and shows at once that something happens', async () => {
+    tauri.e2eeStatus.mockResolvedValue(halted);
+    await app.refreshSyncBlocked();
+    let fail;
+    tauri.turnOffEncryption.mockImplementation(() => new Promise((_, reject) => (fail = reject)));
+    const done = app.handleEncryption('retry_off');
+    await vi.waitFor(() => expect(tauri.turnOffEncryption).toHaveBeenCalledTimes(1));
+    expect($('sync-label').textContent).toBe('Decrypting…');
+    expect(dialogService.isOpen).toBe(false);
+    // Den neuen Grund kennt das Backend.
+    tauri.e2eeStatus.mockResolvedValue(off({ running: false, error: 'Invalid credentials' }));
+    fail('Invalid credentials');
+    await done;
+    expect($('sync-blocked-text').textContent).toContain('password is wrong');
+  });
+
+  it('does not hide that the sync failed, that has nothing to do with it', async () => {
+    tauri.e2eeStatus.mockResolvedValue(halted);
+    await app.refreshSyncBlocked();
+    app._syncFinished('Network error: timed out');
+    app.showMigration(null);
+    await vi.waitFor(() => expect(app.settingsDialog.refresh).toHaveBeenLastCalledWith());
+    expect($('sync-label').textContent).toBe('Sync failed');
+  });
+
+  it('is cancelled without a question, nothing is lost by it', async () => {
+    tauri.e2eeStatus.mockResolvedValue(halted);
+    await app.refreshSyncBlocked();
+    tauri.e2eeStatus.mockResolvedValue(ON);
+    await app.handleEncryption('cancel');
+    expect(dialogService.isOpen).toBe(false);
+    expect(tauri.cancelEncryption).toHaveBeenCalledTimes(1);
+    expect(tauri.sync).not.toHaveBeenCalled();
+    expect($('sync-blocked-banner').hidden).toBe(true);
+  });
+
+  it('asks on this computer too if the end was not seen', async () => {
+    tauri.encryptedNotesLeft.mockResolvedValue(false);
+    const done = app.handleEncryption('leave');
+    await title('Was encryption turned off?');
+    pressEscape();
+    await done;
+    expect(tauri.leaveEncryption).not.toHaveBeenCalled();
+  });
+});
+
 describe('the sync button', () => {
   const label = () => $('sync-label').textContent;
 

@@ -343,10 +343,10 @@ export async function replaceWithNewTarget(url, username, password, syncFolder =
 /**
  * Encryption of the configured sync folder as of the last sync. No request.
  *
- * `migration` is there while this computer turns encryption on, the event 'e2ee-progress' has the same content
- * (`null` when it is over). `phase` is `null` if the saved progress is unreadable, then only cancelling helps.
- * @returns {Promise<{blocked: ?string, encrypted: boolean, undecryptable: number, migration: ?{running: boolean,
- *   phase: ?string, done: number, total: number, error: ?string, ask: ?string}}>}
+ * `migration` is there while this computer turns encryption on or `off`, the event 'e2ee-progress' has the same
+ * content (`null` when it is over). `phase` is `null` if the saved progress is unreadable, then only cancelling helps.
+ * @returns {Promise<{blocked: ?string, encrypted: boolean, undecryptable: number, migration: ?{off: boolean,
+ *   running: boolean, phase: ?string, done: number, total: number, error: ?string, ask: ?string}}>}
  */
 export async function e2eeStatus() {
   return await invoke('e2ee_status');
@@ -370,7 +370,7 @@ export async function encryptedNotesLeft() {
 }
 
 /**
- * Continue without encryption after it was turned off on another device. Ask the user first.
+ * Continue without encryption after it was turned off elsewhere. Ask the user first.
  * @returns {Promise<void>}
  */
 export async function leaveEncryption() {
@@ -412,7 +412,16 @@ export async function continueEncryption(replaceLeftover = false) {
 }
 
 /**
- * Cancel turning on encryption, also in the middle of copying. The question `only_here` means that the server
+ * Turn off encryption for the configured sync folder. Resolves after a sync and the checks, writing everything back
+ * then goes on in the background, see `migration` in {@link e2eeStatus}. Rejects with what is in the way.
+ * @returns {Promise<void>}
+ */
+export async function turnOffEncryption() {
+  return await invoke('turn_off_encryption');
+}
+
+/**
+ * Cancel turning encryption on or off, also in the middle of copying. The question `only_here` means that the server
  * can't be reached: only the state on this computer is dropped then.
  * @param {Object} confirmed - as in {@link startEncryption}
  * @returns {Promise<?{ask: string, text: string}>} what to confirm before calling this again, `null` if cancelled
