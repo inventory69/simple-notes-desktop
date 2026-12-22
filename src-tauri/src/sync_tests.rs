@@ -2,9 +2,10 @@
 //! Speicher. Gegenstück zu Androids `SyncHarness.kt`/`FakeWebDav`, die Szenarien sind von dort.
 
 use crate::activity_log::{self, Op};
-use crate::e2ee_migration::{self, Confirmed, Migration, Phase};
+use crate::e2ee_migration::{self, Confirmed, Migration, MigrationState, Phase, Progress};
 use crate::error::AppError;
 use crate::models::{ChecklistItem, Note, SyncStatus};
+use crate::scheduler::SyncOutcome;
 use crate::store::StoreExt;
 use crate::sync_engine::{load_bases, run_sync, save_bases, SyncSummary};
 use crate::webdav::{Dir, File, WebDavClient};
@@ -16,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
-use tauri::{App, AppHandle, Manager};
+use tauri::{App, AppHandle, Listener, Manager};
 use wiremock::{matchers, Mock, MockServer, Request, Respond, ResponseTemplate};
 
 // ── WebDAV im Speicher ───────────────────────────────────────────────────────
@@ -61,6 +62,8 @@ struct Dav {
     cut: Option<Cut>,
     /// Ein Server, der keine ETags kennt.
     no_etags: bool,
+    /// Je `"METHOD /pfad"`: Die Anfrage wirkt, die Antwort kommt erst nach einer Stunde.
+    stuck: BTreeSet<String>,
     requests: Vec<String>,
     etag_counter: u32,
 }
@@ -252,8 +255,16 @@ impl Server {
         })
         .mount(&http)
         .await;
+        let answers = dav.clone();
         Mock::given(matchers::any())
-            .respond_with(dav.clone())
+            .respond_with(move |req: &Request| {
+                let response = answers.respond(req);
+                let hour = std::time::Duration::from_secs(3600);
+                match answers.0.lock().unwrap().stuck.contains(&request_key(req)) {
+                    true => response.set_delay(hour),
+                    false => response,
+                }
+            })
             .mount(&http)
             .await;
         Self { http, dav }
@@ -293,6 +304,7 @@ impl Server {
         let mut dav = self.dav();
         dav.forced.clear();
         dav.lost.clear();
+        dav.stuck.clear();
         dav.at = None;
         dav.cut = None;
     }
@@ -382,6 +394,7 @@ impl Device {
         app.manage(WebDavState(Mutex::new(Some(client.clone()))));
         app.manage(DeviceIdState(Mutex::new(None)));
         app.manage(SyncLockState(tokio::sync::Mutex::new(())));
+        app.manage(MigrationState::default());
         Self { app, client, dir }
     }
 
@@ -488,10 +501,17 @@ impl Device {
         self.set_setting("username", "u");
         self.set_setting("password", "p");
         self.set_setting("sync_folder", "notes");
+        self.set_setting("offline_mode", false);
+    }
+
+    /// Der Schalter in den Einstellungen.
+    async fn go_offline(&self) {
+        self.set_setting("offline_mode", true);
+        crate::disconnect(self.app.state()).await.unwrap();
     }
 
     fn e2ee_status(&self) -> e2ee::Status {
-        e2ee::status(self.app.handle(), &self.client)
+        e2ee::status(self.app.handle(), Some(&self.client))
     }
 
     fn find(&self, id: &str) -> Option<Note> {
@@ -2016,8 +2036,6 @@ async fn no_command_gets_past_an_open_job() {
     let servers = [&server, &elsewhere];
     let mut open = Refusals::default();
 
-    let result = crate::sync(a.handle(), a.app.state(), a.app.state(), a.app.state()).await;
-    open.check(&servers, "sync", result);
     let result = crate::get_server_version(id.clone(), a.handle(), a.app.state()).await;
     open.check(&servers, "get_server_version", result);
     let result = a.resolve(&id, "use_server").await;
@@ -2090,26 +2108,52 @@ async fn the_sync_folder_stays_while_a_job_is_open() {
 }
 
 #[tokio::test]
-async fn the_background_sync_waits_for_an_open_job_and_catches_up_afterwards() {
+async fn an_open_job_without_a_connection_sends_nothing_and_everything_is_caught_up() {
     let (server, a, id) = migrating_desktop().await;
-    a.set_setting("offline_mode", false);
-    for _ in 0..2 {
+    let job = std::fs::read(job_file(&a)).unwrap();
+    let start = || {
+        let (secret, code) = (PASSPHRASE.to_string(), RECOVERY_CODE.to_string());
+        crate::start_encryption(secret, code, Confirmed::default(), a.handle())
+    };
+    // Offline eingestellt, aber noch verbunden. Online, aber nach dem Start noch nie verbunden.
+    for (offline, connected) in [(true, true), (false, false), (true, false)] {
+        a.set_setting("offline_mode", offline);
+        let client = connected.then(|| a.client.clone());
+        *a.app.state::<WebDavState>().0.lock().unwrap() = client;
         crate::scheduler::run_once(a.app.handle()).await;
+        assert_eq!(crate::sync(a.handle()).await.unwrap(), SyncOutcome::Offline);
+        let result = crate::continue_encryption(true, a.handle()).await;
+        assert_eq!(result.unwrap(), SyncOutcome::Offline);
+        assert!(matches!(start().await, Err(AppError::NotConnected)));
+        if offline {
+            // Der Server ist vielleicht da, nur fragen darf ihn niemand.
+            let result = cancel_in_app(&a, ONLY_HERE).await;
+            assert!(matches!(result, Err(AppError::NotConnected)), "{result:?}");
+        }
+        assert_eq!(server.dav().requests, [""; 0], "{offline} {connected}");
+        assert_eq!(std::fs::read(job_file(&a)).unwrap(), job);
     }
-    assert_eq!(server.dav().requests, [""; 0]);
     assert_eq!(a.get(&id).sync_status, SyncStatus::Pending);
     // „Meine behalten" entscheidet nur lokal.
     a.resolve(&id, "keep_mine").await.unwrap();
-    assert_eq!(server.dav().requests, [""; 0]);
-    assert_eq!(a.e2ee_status().blocked.as_deref(), Some("e2ee_migrating"));
+    let status = crate::e2ee_status(a.handle()).await.unwrap();
+    assert_eq!(status.blocked.as_deref(), Some("e2ee_migrating"));
+    let waiting = Progress {
+        phase: Some(Phase::Copy),
+        ..Default::default()
+    };
+    assert_eq!(status.migration, Some(waiting));
     let (url, user, password) = (server.http.uri(), "u".to_string(), "p".to_string());
     let status = crate::e2ee_check(url, user, password, None, a.handle()).await;
     assert_eq!(status.unwrap().blocked.as_deref(), Some("e2ee_migrating"));
     assert_eq!(server.dav().requests, [""; 0]);
 
     std::fs::remove_file(job_file(&a)).unwrap();
-    crate::scheduler::run_once(a.app.handle()).await;
-    assert_eq!(a.e2ee_status().blocked, None);
+    a.set_setting("offline_mode", false);
+    *a.app.state::<WebDavState>().0.lock().unwrap() = Some(a.client.clone());
+    assert_eq!(crate::sync(a.handle()).await.unwrap(), SyncOutcome::Done);
+    let status = a.e2ee_status();
+    assert_eq!((status.blocked, status.migration), (None, None));
     let path = format!("/notes/Work/{id}.json");
     assert_eq!(server.note_at(&path).content, "typed meanwhile");
     // Auch Gelöschtes und Verschobenes holt er nach.
@@ -2120,14 +2164,6 @@ async fn the_background_sync_waits_for_an_open_job_and_catches_up_afterwards() {
         .collect();
     assert_eq!(titles.len(), 2, "{titles:?}");
     assert!(server.notes().iter().all(|p| p.starts_with("/notes/Work/")));
-
-    let log = activity_log::read_tail(a.app.handle(), 50);
-    let gate = log
-        .iter()
-        .filter(|e| matches!(e.op, Op::SyncBlocked | Op::SyncUnblocked));
-    let gate: Vec<_> = gate.map(|e| (e.op, e.why.as_deref().unwrap())).collect();
-    let why = "e2ee_migrating";
-    assert_eq!(gate, [(Op::SyncBlocked, why), (Op::SyncUnblocked, why)]);
 }
 
 /// Der Auftrag kann beginnen, während „nicht mitnehmen" noch auf den laufenden Sync wartet.
@@ -2181,8 +2217,14 @@ async fn an_unreadable_job_locks_like_an_open_one() {
         }
         let name = content.unwrap_or_else(|| "directory".to_string());
         assert!(e2ee_migration::load(a.app.handle()).is_err(), "{name}");
-        let result = crate::sync(a.handle(), a.app.state(), a.app.state(), a.app.state()).await;
+        let mut result = crate::sync(a.handle()).await;
+        // Der Lauf, den `connect` in der Runde davor angestoßen hat.
+        while matches!(result, Ok(SyncOutcome::Busy)) {
+            tick();
+            result = crate::sync(a.handle()).await;
+        }
         open.check(&[&server], &format!("sync {name}"), result);
+        assert!(a.e2ee_status().migration.unwrap().phase.is_none(), "{name}");
         let result = a.replace_with(&server, None).await;
         open.check(&[&server], &format!("replace {name}"), result);
         let other = credentials(server.http.uri(), "other", "p");
@@ -3878,10 +3920,29 @@ async fn cancel(device: &Device, delete_unproven: bool) -> Outcome {
     e2ee_migration::cancel(device.app.handle(), delete_unproven).await
 }
 
+const NOTHING: Confirmed = Confirmed {
+    replace_leftover: false,
+    skip_missing_images: false,
+    delete_unproven: false,
+    only_here: false,
+};
 const REPLACE: Confirmed = Confirmed {
     replace_leftover: true,
-    skip_missing_images: false,
+    ..NOTHING
 };
+const ONLY_HERE: Confirmed = Confirmed {
+    only_here: true,
+    ..NOTHING
+};
+
+/// „Cancel" in der App: die Rückfrage, falls es eine gibt.
+async fn cancel_in_app(
+    device: &Device,
+    confirmed: Confirmed,
+) -> crate::error::Result<Option<&'static str>> {
+    let question = crate::cancel_encryption(confirmed, device.handle()).await?;
+    Ok(question.map(|q| q.ask))
+}
 
 #[tokio::test]
 async fn turning_on_syncs_first_and_then_claims_the_folder() {
@@ -6127,4 +6188,572 @@ async fn the_strict_client_refuses_plaintext_and_doubtful_answers() {
     server.fail(&format!("PUT {LEDGER}"), 202);
     let accepted = encrypted.write(&File::Deletions, b"{}".to_vec()).await;
     assert!(matches!(accepted, Err(AppError::WebDav(_))), "{accepted:?}");
+}
+
+// ── Verschlüsselung einschalten: im Betrieb ─────────────────────────────────
+
+/// „Turn on" in der App: die Rückfrage, falls es eine gibt.
+async fn start_in_app(
+    device: &Device,
+    confirmed: Confirmed,
+) -> crate::error::Result<Option<&'static str>> {
+    let (passphrase, code) = (PASSPHRASE.to_string(), RECOVERY_CODE.to_string());
+    let question = crate::start_encryption(passphrase, code, confirmed, device.handle()).await?;
+    Ok(question.map(|q| q.ask))
+}
+
+/// Wie beim Start der App: mit den gespeicherten Daten verbinden, alles Weitere läuft im Hintergrund.
+async fn connect_at_start(device: &Device, server: &Server) {
+    let to = credentials(server.http.uri(), "u", "p");
+    assert!(connect(device, to, "notes").await.unwrap());
+}
+
+/// Wartet auf etwas, das im Hintergrund passiert.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..4000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("still waiting for {what}");
+}
+
+/// Bis der Auftrag erledigt und auch der Sync danach durch ist.
+async fn finished(device: &Device) {
+    until("the end of the job", || !job_file(device).exists()).await;
+    let lock = device.app.state::<SyncLockState>();
+    drop(lock.0.lock().await);
+}
+
+/// Einträge im Protokoll, die nicht einzelne Notizen betreffen.
+fn log_of(device: &Device) -> Vec<Op> {
+    let log = activity_log::read_tail(device.app.handle(), 200);
+    log.into_iter()
+        .filter(|e| e.id.is_none())
+        .map(|e| e.op)
+        .collect()
+}
+
+#[tokio::test]
+async fn turning_on_in_the_app_finishes_by_itself_and_syncs_right_after() {
+    let (server, a, id) = plain_desktop().await;
+    activity_log::clear_local(a.app.handle());
+    let events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let heard = events.clone();
+    a.app.listen("e2ee-progress", move |event| {
+        let payload = serde_json::from_str(event.payload()).unwrap();
+        heard.lock().unwrap().push(payload);
+    });
+    // Getippt, wenn die Notiz schon kopiert ist.
+    let (app, note_id) = (a.handle(), id.clone());
+    let typing: Hook = Box::new(move |_| {
+        let mut note = local_store::get_note(&app, &note_id).unwrap();
+        note.content = "typed meanwhile".to_string();
+        tick();
+        at_once(crate::save_note(note, app.clone()));
+    });
+    let folders = "PUT /notes-e2ee/folders.json".to_string();
+    server.dav().during.insert(folders, typing);
+
+    assert_eq!(start_in_app(&a, NOTHING).await.unwrap(), None);
+    finished(&a).await;
+    let on = e2ee::Status {
+        encrypted: true,
+        ..Default::default()
+    };
+    assert_eq!(crate::e2ee_status(a.handle()).await.unwrap(), on);
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Synced);
+    // Einmal eingetragen, und angehalten hat ja nichts.
+    assert_eq!(log_of(&a), [Op::EncryptionOn, Op::SyncOk]);
+
+    let b = Device::offline(&server);
+    b.join(PASSPHRASE).await.unwrap();
+    b.sync().await;
+    assert_eq!(b.get(&id).content, "typed meanwhile");
+    assert_eq!((conflicts(&a), conflicts(&b)), (vec![], vec![]));
+
+    let mut events = std::mem::take(&mut *events.lock().unwrap());
+    assert_eq!(events.pop(), Some(serde_json::Value::Null));
+    for phase in ["COPY", "VERIFY"] {
+        let steps = events.iter().filter(|e| e["phase"] == phase);
+        let steps: Vec<_> = steps
+            .filter(|e| e["total"] != 0)
+            .map(|e| (e["done"].as_u64().unwrap(), e["total"].as_u64().unwrap()))
+            .collect();
+        // Die Notiz und `folders.json`.
+        assert_eq!(steps, [(0, 2), (1, 2), (2, 2)], "{phase}");
+    }
+    assert!(events.iter().all(|e| e["error"].is_null()), "{events:?}");
+}
+
+#[tokio::test]
+async fn every_question_names_the_answer_that_goes_with_it() {
+    let (server, a, _id) = plain_desktop().await;
+    let lost = a.write("Lost image", None).await;
+    a.edit(&lost, &format!("![](.assets/{IMAGE})")).await;
+    server.dav().dirs.insert("/notes-e2ee/".to_string());
+    // So kommen die Antworten aus der Oberfläche.
+    let mut confirmed = serde_json::json!({});
+    for expected in ["replace_leftover", "skip_missing_images"] {
+        let answers: Confirmed = serde_json::from_value(confirmed.clone()).unwrap();
+        assert_eq!(start_in_app(&a, answers).await.unwrap(), Some(expected));
+        assert!(phase(&a).is_none());
+        confirmed[expected] = true.into();
+    }
+    // Geht die Antwort auf den Anspruch verloren, steht der Auftrag schon. Was fehlt, sagt der Zustand.
+    server.dav().lost.insert(CLAIM.to_string(), None);
+    let answers = serde_json::from_value(confirmed).unwrap();
+    assert_eq!(start_in_app(&a, answers).await.unwrap(), None);
+    let ask = || a.e2ee_status().migration.and_then(|m| m.ask);
+    until("the question", || ask() == Some("replace_leftover")).await;
+    drop(a.app.state::<SyncLockState>().0.lock().await);
+    server.recover();
+
+    let again = start_in_app(&a, REPLACE).await;
+    assert!(matches!(again, Err(AppError::E2eeMigrating)), "{again:?}");
+    let result = crate::continue_encryption(false, a.handle()).await;
+    assert!(matches!(result, Err(AppError::E2eeLeftover)), "{result:?}");
+    let halted = a.e2ee_status().migration.unwrap();
+    assert_eq!(halted.error, Some(AppError::E2eeLeftover.to_string()));
+    assert!(!halted.running && halted.phase == Some(Phase::Prepared));
+    let result = crate::continue_encryption(true, a.handle()).await;
+    assert_eq!(result.unwrap(), SyncOutcome::Done);
+    assert!(a.e2ee_status().encrypted);
+    assert_eq!(a.e2ee_status().migration, None);
+}
+
+#[tokio::test]
+async fn a_failure_is_shown_until_the_next_attempt_and_other_errors_end_the_start() {
+    let (server, a, id) = plain_desktop().await;
+    e2ee_migration::begin(a.app.handle(), new_job(&a), false)
+        .await
+        .unwrap();
+    activity_log::clear_local(a.app.handle());
+    server.fail(&format!("PUT /notes-e2ee/{id}.json"), 507);
+    crate::scheduler::run_once(a.app.handle()).await;
+    let halted = a.e2ee_status().migration.unwrap();
+    assert!(halted.error.unwrap().contains("507"));
+    assert_eq!((halted.running, halted.ask), (false, None));
+    assert_eq!(log_of(&a), [Op::SyncFail]);
+    server.recover();
+    a.app.listen("e2ee-progress", |event| {
+        assert!(!event.payload().contains("507"), "still shown: {event:?}");
+    });
+    crate::scheduler::run_once(a.app.handle()).await;
+    assert_eq!(a.e2ee_status().migration, None);
+    assert!(a.e2ee_status().encrypted);
+
+    let (server, a, id) = plain_desktop().await;
+    let mut note = a.get(&id);
+    note.sync_status = SyncStatus::Conflict;
+    local_store::put_note(a.app.handle(), &note);
+    let result = start_in_app(&a, NOTHING).await;
+    assert!(
+        matches!(result, Err(AppError::E2eeConflicts(_))),
+        "{result:?}"
+    );
+    assert!(phase(&a).is_none());
+    assert_eq!(server.take_changes(), [""; 0]);
+}
+
+/// Macht etwas, während ein Lauf an dieser Anfrage hängt. Er muss danach von selbst aufhören.
+async fn while_stuck<T>(
+    server: &Server,
+    device: &Device,
+    request: &str,
+    action: impl std::future::Future<Output = T>,
+) -> T {
+    server.dav().requests.clear();
+    server.dav().stuck.insert(request.to_string());
+    let arrived = || server.dav().requests.iter().any(|r| r == request);
+    let other = async {
+        until(request, arrived).await;
+        action.await
+    };
+    let both = async { tokio::join!(crate::sync(device.handle()), other) };
+    let limit = std::time::Duration::from_secs(20);
+    let both = tokio::time::timeout(limit, both).await;
+    let (stopped, result) = both.expect("the run did not stop");
+    assert!(
+        matches!(stopped, Err(AppError::E2eeMigrating)),
+        "{stopped:?}"
+    );
+    server.recover();
+    result
+}
+
+/// Ohne Unterbrechung wartete „Cancel" bis zum Ende und meldete dann „zu spät".
+#[tokio::test]
+async fn cancelling_stops_a_running_copy() {
+    let (server, a, id) = plain_desktop().await;
+    let before = server.contents();
+    let begin = async || {
+        let begun = e2ee_migration::begin(a.app.handle(), new_job(&a), false).await;
+        begun.unwrap();
+    };
+    begin().await;
+    let copying = Progress {
+        running: true,
+        phase: Some(Phase::Copy),
+        total: 2,
+        ..Default::default()
+    };
+    let put = format!("PUT /notes-e2ee/{id}.json");
+    let cancelled = while_stuck(&server, &a, &put, async {
+        assert_eq!(a.e2ee_status().migration, Some(copying));
+        let second = crate::sync(a.handle()).await;
+        assert_eq!(second.unwrap(), SyncOutcome::Busy);
+        cancel_in_app(&a, NOTHING).await
+    });
+    assert_eq!(cancelled.await.unwrap(), None);
+    assert!(no_job_left(&a));
+    assert_eq!(server.contents(), before);
+    assert_eq!(a.e2ee_status(), e2ee::Status::default());
+    crate::sync(a.handle()).await.unwrap();
+
+    // Mit der Löschliste ist es zu spät, und der Auftrag läuft beim nächsten Mal weiter.
+    begin().await;
+    let put = format!("PUT {LEDGER}");
+    let cancelled = while_stuck(&server, &a, &put, async {
+        cancel_in_app(&a, ONLY_HERE).await
+    });
+    let cancelled = cancelled.await;
+    assert!(matches!(cancelled, Err(AppError::E2eeCancelTooLate)));
+    assert!(phase(&a) == Some(Phase::Publish));
+    crate::sync(a.handle()).await.unwrap();
+    assert!(a.e2ee_status().encrypted);
+
+    // Fertig geworden, während „Cancel" noch wartete: Abgebrochen ist dann nichts.
+    let result = cancel_in_app(&a, NOTHING).await;
+    assert!(matches!(result, Err(AppError::E2eeCancelTooLate)));
+}
+
+/// Der normale Sync holt nach, was liegen blieb. War es zu spät, geht der Auftrag weiter.
+#[tokio::test]
+async fn cancelling_starts_the_next_run_whatever_comes_out() {
+    let (server, a, _id) = plain_desktop().await;
+    let trigger = Arc::new(tokio::sync::Notify::new());
+    a.app.manage(crate::scheduler::SyncTrigger(trigger.clone()));
+    let triggered = async || {
+        let limit = std::time::Duration::from_secs(5);
+        let run = tokio::time::timeout(limit, trigger.notified()).await;
+        run.expect("no run was requested");
+    };
+    // Ohne Auftrag ist nichts zu tun, auch nicht auf dem Server.
+    assert_eq!(cancel_in_app(&a, ONLY_HERE).await.unwrap(), None);
+    triggered().await;
+    assert_eq!(server.dav().requests, [""; 0]);
+    half_copied(&server, &new_job(&a).marker);
+    job_in(&a, Phase::Publish);
+    cancel_in_app(&a, NOTHING).await.unwrap_err();
+    triggered().await;
+
+    // Läuft gerade einer, versucht es der Hintergrund später noch einmal.
+    let lock = a.app.state::<SyncLockState>();
+    let running = lock.0.lock().await;
+    crate::scheduler::run_once(a.app.handle()).await;
+    triggered().await;
+    drop(running);
+}
+
+#[tokio::test]
+async fn offline_mode_stops_a_running_copy_and_it_goes_on_afterwards() {
+    let world = World::new().await;
+    let (server, desktop) = (&world.server, &world.desktop);
+    e2ee_migration::begin(desktop.app.handle(), new_job(desktop), false)
+        .await
+        .unwrap();
+    activity_log::clear_local(desktop.app.handle());
+    let put = format!("PUT /notes-e2ee/{}.json", world.id("Work"));
+    while_stuck(server, desktop, &put, desktop.go_offline()).await;
+    // Angehalten, nicht gescheitert.
+    let paused = Progress {
+        phase: Some(Phase::Copy),
+        ..Default::default()
+    };
+    let halted = desktop.e2ee_status().migration.unwrap();
+    assert_eq!(
+        Progress {
+            done: 0,
+            total: 0,
+            ..halted
+        },
+        paused
+    );
+    assert_eq!(log_of(desktop), [Op::SyncFail; 0]);
+    server.dav().requests.clear();
+    crate::scheduler::run_once(desktop.app.handle()).await;
+    desktop.edit(world.id("Plain"), "typed offline").await;
+    assert_eq!(server.dav().requests, [""; 0]);
+
+    desktop.set_setting("offline_mode", false);
+    connect_at_start(desktop, server).await;
+    finished(desktop).await;
+    let plain = encrypted_note(server, world.id("Plain")).unwrap();
+    assert_eq!(plain.content, "typed offline");
+    both_agree(&world, "online again").await;
+    everything_kept(&world, "online again");
+}
+
+#[tokio::test]
+async fn a_restart_at_any_request_goes_on_by_itself() {
+    let first = World::new().await;
+    let base = first.base();
+    let cases: Vec<usize> = (0..base.requests().await.len()).collect();
+    let seen = Mutex::new(BTreeSet::new());
+    base.for_each(&cases, async |mut world, &n| {
+        Fault::Cut(Cut::Before).arm(&world, n);
+        turn_on(&world.desktop).await.unwrap_err();
+        world.server.recover();
+        world
+            .desktop
+            .edit(world.id("Plain"), "before the restart")
+            .await;
+        world.desktop = world.desktop.restarted(&world.server);
+        let desktop = &world.desktop;
+        let phase = phase(desktop);
+        seen.lock().unwrap().insert(format!("{:?}", phase.unwrap()));
+        let waiting = Progress {
+            phase,
+            ..Default::default()
+        };
+        assert_eq!(desktop.e2ee_status().migration, Some(waiting), "at {n}");
+
+        connect_at_start(desktop, &world.server).await;
+        finished(desktop).await;
+        // Der normale Sync kam gleich danach.
+        let plain = desktop.get(world.id("Plain"));
+        assert_eq!(plain.sync_status, SyncStatus::Synced, "at {n}");
+        let there = encrypted_note(&world.server, world.id("Plain")).unwrap();
+        assert_eq!(there.content, "before the restart", "at {n}");
+        let turned_on = |op: &Op| *op == Op::EncryptionOn;
+        let entries = log_of(desktop).into_iter().filter(turned_on);
+        assert_eq!(entries.count(), 1, "at {n}");
+        both_agree(&world, "after a restart").await;
+        everything_kept(&world, "after a restart");
+    });
+    let all = ["Claimed", "Copy", "Prepared", "Publish", "Source", "Verify"];
+    assert_eq!(seen.into_inner().unwrap(), all.map(String::from).into());
+}
+
+#[tokio::test]
+async fn a_foreign_marker_ends_the_job_and_the_normal_lock_takes_over() {
+    let (server, a, _id) = plain_desktop().await;
+    half_copied(&server, &foreign_marker().0);
+    job_in(&a, Phase::Copy);
+    activity_log::clear_local(a.app.handle());
+    let before = server.contents();
+    let result = crate::sync(a.handle()).await;
+    assert!(matches!(result, Err(AppError::E2eeBlocked)), "{result:?}");
+    assert!(no_job_left(&a));
+    let status = a.e2ee_status();
+    assert_eq!(status.blocked.as_deref(), Some("e2ee_active"));
+    assert_eq!(status.migration, None);
+    assert_eq!(log_of(&a), [Op::SyncBlocked]);
+    assert_eq!(server.contents(), before);
+}
+
+// ── Der Server ist für immer weg ─────────────────────────────────────────────
+
+/// Der Hinweis zur Rückfrage gilt in jeder Phase: Kommt der Server zurück, erst die Passphrase versuchen,
+/// und nur bei „noch nicht fertig" die zwei Ordner löschen.
+#[tokio::test]
+async fn a_lost_server_can_be_given_up_at_any_request() {
+    let first = World::new().await;
+    let base = first.base();
+    let requests = base.requests().await;
+    let cuts = [Cut::Before, Cut::After, Cut::Half];
+    let every_n = |cut| {
+        let requests = &requests;
+        let sensible = move |n: &usize| cut != Cut::Half || requests[*n].starts_with("PUT");
+        (0..requests.len()).filter(sensible).map(move |n| (n, cut))
+    };
+    let cases: Vec<(usize, Cut)> = cuts.into_iter().flat_map(every_n).collect();
+    let ends = Mutex::new(BTreeSet::new());
+    base.for_each(&cases, async |mut world, &(n, cut)| {
+        let context = format!("{cut:?} at {n}: {}", requests[n]);
+        let own = own_state(&world.desktop);
+        Fault::Cut(cut).arm(&world, n);
+        turn_on(&world.desktop).await.unwrap_err();
+        world.server.recover();
+        // Bevor er wegbleibt, kann ein anderes Gerät schon beigetreten sein und geschrieben haben.
+        let ready = matches!(decrypted(&world.server).get(LEDGER), Some(Some(_)));
+        if ready {
+            phone_joins(&world.phone).await.unwrap();
+            world.phone.sync().await;
+            world.phone.edit(world.id("Plain"), "phone later").await;
+            world.phone.sync().await;
+        }
+        world.server.dav().cut = Some(Cut::Before);
+        world.desktop = world.desktop.restarted(&world.server);
+        let desktop = &world.desktop;
+
+        let prepared = phase(desktop) == Some(Phase::Prepared);
+        let asked = cancel_in_app(desktop, NOTHING).await.unwrap();
+        assert_eq!(asked, (!prepared).then_some("only_here"), "{context}");
+        assert_eq!(phase(desktop).is_some(), !prepared, "{context}");
+        assert_eq!(cancel_in_app(desktop, ONLY_HERE).await.unwrap(), None);
+        assert!(no_job_left(desktop), "{context}");
+        assert_eq!(own_state(desktop), own, "{context}");
+        assert_eq!(conflicts(desktop), [""; 0], "{context}");
+        everything_kept(&world, &context);
+
+        world.server.recover();
+        let marker = world.server.dav().files.get(MARKER).cloned();
+        let locked = desktop.sync().await.gate_error;
+        let blocked = matches!(locked, Some(AppError::E2eeBlocked));
+        assert_eq!(blocked, marker.is_some(), "{context}: {locked:?}");
+        let joined = phone_joins(desktop).await;
+        assert_eq!(joined.is_ok(), ready, "{context}: {joined:?}");
+        let end = match joined {
+            Ok(()) => "joined",
+            Err(AppError::E2eeNotReady) => "not ready",
+            // Nur die halbe Löschliste passt nicht zum Hinweis.
+            Err(AppError::Crypto(_)) if requests[n].ends_with(LEDGER) => "half",
+            Err(e) => panic!("{context}: {e}"),
+        };
+        ends.lock().unwrap().insert(end);
+        if !ready {
+            let mut dav = world.server.dav();
+            dav.files.retain(|p, _| !p.starts_with("/notes-e2ee"));
+            dav.dirs.retain(|d| !d.starts_with("/notes-e2ee"));
+        }
+        for device in [desktop, &world.phone, desktop, &world.phone] {
+            let error = device.sync().await.gate_error;
+            assert!(error.is_none(), "{context}: {error:?}");
+            assert_eq!(conflicts(device), [""; 0], "{context}");
+        }
+        everything_kept(&world, &context);
+        for title in ["Plain", "Typed", "New", "Phone types", "Work"] {
+            let (here, there) = (
+                desktop.get(world.id(title)),
+                world.phone.get(world.id(title)),
+            );
+            assert_eq!(here.content, there.content, "{context}: {title}");
+        }
+        let plain = desktop.get(world.id("Plain")).content;
+        assert_eq!(plain == "phone later", ready, "{context}");
+        nothing_private(&world, &context);
+    });
+    let all = ["half", "joined", "not ready"];
+    assert_eq!(ends.into_inner().unwrap(), all.into());
+}
+
+/// Solange der Server antwortet, wird aufgeräumt oder abgelehnt, auch wenn die Rückfrage schon bejaht ist.
+#[tokio::test]
+async fn giving_up_only_here_never_overrules_the_server() {
+    let (server, a, _id) = plain_desktop().await;
+    let plain = server.contents();
+    let marker = new_job(&a).marker;
+
+    // Inzwischen ist er zurück.
+    half_copied(&server, &marker);
+    job_in(&a, Phase::Copy);
+    assert_eq!(cancel_in_app(&a, ONLY_HERE).await.unwrap(), None);
+    assert_eq!(server.contents(), plain);
+    assert!(no_job_left(&a));
+
+    // Fertig, oder vielleicht fertig.
+    half_copied(&server, &marker);
+    job_in(&a, Phase::Publish);
+    let result = cancel_in_app(&a, ONLY_HERE).await;
+    assert!(matches!(result, Err(AppError::E2eeCancelTooLate)));
+    server.dav().put(LEDGER, b"SNC1".to_vec());
+    let copy = server.contents();
+    job_in(&a, Phase::Verify);
+    let result = cancel_in_app(&a, ONLY_HERE).await;
+    assert!(matches!(result, Err(AppError::E2eeCancelTooLate)));
+    assert!(phase(&a) == Some(Phase::Verify));
+
+    // Nicht nachweislich die eigene Kopie: Das ist eine andere Frage.
+    server.dav().files.remove(LEDGER);
+    std::fs::write(job_file(&a), "{").unwrap();
+    let asked = cancel_in_app(&a, ONLY_HERE).await.unwrap();
+    assert_eq!(asked, Some("delete_unproven"));
+    assert!(job_file(&a).exists());
+    server.dav().put(LEDGER, b"SNC1".to_vec());
+    assert_eq!(
+        server.contents().1.keys().collect::<Vec<_>>(),
+        copy.1.keys().collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn a_server_without_a_usable_answer_counts_as_lost() {
+    let (server, a, id) = plain_desktop().await;
+    half_copied(&server, &new_job(&a).marker);
+    let copy = server.contents();
+    let get_marker = format!("GET {MARKER}");
+    let everything = [&get_marker, "PROPFIND /notes-e2ee/", "PROPFIND /notes/"];
+    // Konto gelöscht, Ordner gesperrt, Server kaputt, alles weg, nicht einmal eine Verbindung.
+    for code in [Some(401), Some(403), Some(503), Some(404), None] {
+        for unreadable in [false, true] {
+            job_in(&a, Phase::Copy);
+            if unreadable {
+                std::fs::write(job_file(&a), "{").unwrap();
+            }
+            match code {
+                Some(code) => everything.iter().for_each(|r| server.fail(r, code)),
+                None => server.dav().cut = Some(Cut::Before),
+            }
+            let asked = cancel_in_app(&a, NOTHING).await.unwrap();
+            assert_eq!(asked, Some("only_here"), "{code:?}");
+            assert!(job_file(&a).exists());
+            assert_eq!(cancel_in_app(&a, ONLY_HERE).await.unwrap(), None);
+            assert!(no_job_left(&a), "{code:?}");
+            assert_eq!(server.contents(), copy);
+            server.recover();
+        }
+    }
+
+    // Hier lässt er sich nicht löschen: Dann bleibt er, und mit ihm die Sperre.
+    server.dav().cut = Some(Cut::Before);
+    job_in(&a, Phase::Copy);
+    let tmp = job_file(&a).with_extension("tmp");
+    std::fs::remove_file(&tmp).unwrap();
+    std::fs::create_dir(&tmp).unwrap();
+    let result = cancel_in_app(&a, ONLY_HERE).await;
+    assert!(matches!(result, Err(AppError::StorageError(_))));
+    assert!(phase(&a).is_some());
+    // Vor dem Anspruch braucht es keinen Server, dann hilft auch die Rückfrage nicht.
+    let job = Migration {
+        phase: Phase::Prepared,
+        ..new_job(&a)
+    };
+    std::fs::write(job_file(&a), serde_json::to_vec(&job).unwrap()).unwrap();
+    let result = cancel_in_app(&a, NOTHING).await;
+    assert!(matches!(result, Err(AppError::StorageError(_))));
+    std::fs::remove_dir(&tmp).unwrap();
+
+    // Die Einstellungen zeigen woanders hin oder sind weg, und den alten Server gibt es nicht mehr.
+    server.dav().requests.clear();
+    let settings = a.app.handle().store("settings.json").unwrap();
+    for change in [Some("elsewhere"), None] {
+        job_in(&a, Phase::Copy);
+        match change {
+            Some(folder) => settings.set("sync_folder", folder),
+            None => settings.delete("server_url"),
+        }
+        let asked = cancel_in_app(&a, NOTHING).await.unwrap();
+        assert_eq!(asked, Some("only_here"), "{change:?}");
+        assert_eq!(cancel_in_app(&a, ONLY_HERE).await.unwrap(), None);
+        assert!(no_job_left(&a), "{change:?}");
+    }
+    assert_eq!(server.dav().requests, [""; 0]);
+
+    // Danach geht es mit einem anderen Server weiter, samt allen Notizen.
+    let elsewhere = Server::start().await;
+    let to = credentials(elsewhere.http.uri(), "u", "p");
+    settings.set("sync_folder", "notes");
+    crate::save_credentials(to.clone(), a.handle())
+        .await
+        .unwrap();
+    crate::migrate_to_new_target(a.handle()).await.unwrap();
+    connect_at_start(&a, &elsewhere).await;
+    let path = format!("/notes/{id}.json");
+    until("the new server", || {
+        elsewhere.dav().files.contains_key(&path)
+    })
+    .await;
 }

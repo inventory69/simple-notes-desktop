@@ -274,8 +274,9 @@ export async function listArchive() {
 }
 
 /**
- * Run a server sync: download/upload notes, detect conflicts and server-side deletions.
- * @returns {Promise<void>}
+ * Run a server sync: download/upload notes, detect conflicts and server-side deletions. While encryption is
+ * being turned on, continue with that first.
+ * @returns {Promise<'done'|'busy'|'offline'>} `busy`: one is already running, 'notes-synced' tells when it ends
  */
 export async function sync() {
   return await invoke('sync');
@@ -341,7 +342,11 @@ export async function replaceWithNewTarget(url, username, password, syncFolder =
 
 /**
  * Encryption of the configured sync folder as of the last sync. No request.
- * @returns {Promise<{blocked: string|null, encrypted: boolean, undecryptable: number}>}
+ *
+ * `migration` is there while this computer turns encryption on, the event 'e2ee-progress' has the same content
+ * (`null` when it is over). `phase` is `null` if the saved progress is unreadable, then only cancelling helps.
+ * @returns {Promise<{blocked: ?string, encrypted: boolean, undecryptable: number, migration: ?{running: boolean,
+ *   phase: ?string, done: number, total: number, error: ?string, ask: ?string}}>}
  */
 export async function e2eeStatus() {
   return await invoke('e2ee_status');
@@ -378,6 +383,42 @@ export async function leaveEncryption() {
  */
 export async function e2eeCheck(url, username, password, syncFolder = null) {
   return await invoke('e2ee_check', { url, username, password, syncFolder });
+}
+
+/**
+ * A new recovery code to write down. Nothing happens until it goes to {@link startEncryption}.
+ * @returns {Promise<string>}
+ */
+export async function createRecoveryCode() {
+  return await invoke('create_recovery_code');
+}
+
+/**
+ * Turn on encryption for the configured sync folder. Resolves once nothing is left to ask, the copying then
+ * goes on in the background, see `migration` in {@link e2eeStatus}.
+ * @param {Object} confirmed - `{ [ask]: true }` for every question the user said yes to
+ * @returns {Promise<?{ask: string, text: string}>} what to confirm before calling this again, `null` if it started
+ */
+export async function startEncryption(passphrase, recoveryCode, confirmed = {}) {
+  return await invoke('start_encryption', { passphrase, recoveryCode, confirmed });
+}
+
+/**
+ * Continue after a stop. `replaceLeftover` answers the question `replace_leftover` in `migration.ask`.
+ * @returns {Promise<'done'|'busy'|'offline'>}
+ */
+export async function continueEncryption(replaceLeftover = false) {
+  return await invoke('continue_encryption', { replaceLeftover });
+}
+
+/**
+ * Cancel turning on encryption, also in the middle of copying. The question `only_here` means that the server
+ * can't be reached: only the state on this computer is dropped then.
+ * @param {Object} confirmed - as in {@link startEncryption}
+ * @returns {Promise<?{ask: string, text: string}>} what to confirm before calling this again, `null` if cancelled
+ */
+export async function cancelEncryption(confirmed = {}) {
+  return await invoke('cancel_encryption', { confirmed });
 }
 
 /**

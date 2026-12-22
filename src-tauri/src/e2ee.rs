@@ -4,6 +4,7 @@
 //! selbst steht in `crypto.rs`, das Einschalten in `e2ee_migration.rs`. Ausschalten kann nur Android.
 
 use crate::crypto::{CryptoError, Marker};
+use crate::e2ee_migration::Progress;
 use crate::error::{AppError, Result};
 use crate::folders::same_name;
 use crate::models::{DeletionLedger, DeletionRecord, Note, SyncStatus};
@@ -554,7 +555,8 @@ pub(crate) fn same_folder(a: Option<&str>, b: Option<&str>) -> bool {
 
 // ── Anzeige ─────────────────────────────────────────────────────────────────
 
-/// Zustand für Banner und Einstellungen, vom letzten Sync. Ohne Request, also auch offline.
+/// Zustand für Banner und Einstellungen, vom letzten Sync. Ohne Request, also auch offline. Mit offenem
+/// Auftrag ist `blocked` immer `e2ee_migrating`.
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Status {
     /// [`AppError::e2ee_why`], `None` = der Sync läuft.
@@ -563,18 +565,23 @@ pub struct Status {
     pub encrypted: bool,
     /// Notizen auf dem Server, die sich nicht entschlüsseln ließen.
     pub undecryptable: usize,
+    /// Dieses Gerät schaltet die Verschlüsselung gerade ein.
+    pub migration: Option<Progress>,
 }
 
-pub fn status(app: &AppHandle<impl Runtime>, client: &WebDavClient) -> Status {
-    let url = client.e2ee_marker_url();
-    let encrypted = sync_engine::encrypts(app, &url);
-    Status {
-        blocked: sync_engine::blocked_why(app, &url),
-        encrypted,
-        undecryptable: if encrypted {
-            sync_engine::undecryptable(app).len()
-        } else {
-            0
-        },
+/// `client`: das gespeicherte Ziel, falls es eins gibt.
+pub fn status(app: &AppHandle<impl Runtime>, client: Option<&WebDavClient>) -> Status {
+    let mut status = Status::default();
+    if let Some(url) = client.map(WebDavClient::e2ee_marker_url) {
+        status.blocked = sync_engine::blocked_why(app, &url);
+        status.encrypted = sync_engine::encrypts(app, &url);
+        if status.encrypted {
+            status.undecryptable = sync_engine::undecryptable(app).len();
+        }
     }
+    status.migration = e2ee_migration::progress(app);
+    if status.migration.is_some() {
+        status.blocked = AppError::E2eeMigrating.e2ee_why().map(str::to_string);
+    }
+    status
 }

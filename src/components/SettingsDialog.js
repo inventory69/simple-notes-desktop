@@ -37,6 +37,7 @@ const ACTIVITY_OP_LABELS = {
   SYNC_BLOCKED: 'Sync paused',
   SYNC_UNBLOCKED: 'Sync resumed',
   DECRYPT_FAIL: "Couldn't decrypt",
+  ENCRYPTION_ON: 'Encryption turned on',
 };
 
 const NO_TARGET = { url: '', username: '', password: '', folder: 'notes' };

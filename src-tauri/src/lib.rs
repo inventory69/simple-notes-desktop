@@ -1052,33 +1052,10 @@ async fn set_folder_local_only<R: Runtime>(
     list_folders(app).await
 }
 
+/// Jetzt synchronisieren. Mit offenem Auftrag setzt es zuerst den fort.
 #[tauri::command]
-async fn sync<R: Runtime>(
-    app: AppHandle<R>,
-    device_id_state: State<'_, DeviceIdState>,
-    state: State<'_, WebDavState>,
-    sync_lock: State<'_, SyncLockState>,
-) -> Result<()> {
-    let _guard = match sync_lock.0.try_lock() {
-        Ok(g) => g,
-        Err(_) => return Ok(()),
-    };
-    let client = {
-        let lock = lock_recover(&state.0);
-        lock.clone()
-    };
-    let client = match client {
-        Some(c) => c,
-        None => return Ok(()),
-    };
-    let device_id = get_or_create_device_id(&app, &device_id_state)?;
-    let summary = sync_engine::run_sync(&client, &app, &device_id, TRASH_RETENTION_MS).await;
-    summary.emit(&app);
-    // Sonst meldete der Sync-Knopf grün „synchronisiert", obwohl nichts passiert ist.
-    if let Some(e) = summary.gate_error {
-        return Err(e);
-    }
-    Ok(())
+async fn sync<R: Runtime>(app: AppHandle<R>) -> Result<scheduler::SyncOutcome> {
+    scheduler::run(&app, false).await
 }
 
 /// Die fremde Fassung auf dem Server samt ETag, dazu Dateien mit der Fassung, die dieses Gerät schon
@@ -1215,7 +1192,7 @@ async fn backfill_markdown<R: Runtime>(app: AppHandle<R>) -> Result<()> {
     // Danach gibt es keinen Spiegel mehr, und „offen" gälte beim Abschluss als hier geändert.
     e2ee_migration::ensure_none(&app)?;
     // Verschlüsselt gibt es keinen Spiegel, es lüde nur jede Notiz neu hoch.
-    if configured_target(&app)?.is_some_and(|c| e2ee::status(&app, &c).encrypted) {
+    if e2ee::status(&app, configured_target(&app)?.as_ref()).encrypted {
         return Ok(());
     }
     local_store::queue_upload(&app, |status| status == SyncStatus::Synced)?;
@@ -1337,8 +1314,8 @@ fn saved_string(app: &AppHandle<impl Runtime>, key: &str) -> Result<Option<Strin
 
 /// Verschlüsselung des gespeicherten Ziels, Stand des letzten Syncs. Ohne Request.
 #[tauri::command]
-async fn e2ee_status(app: AppHandle) -> Result<e2ee::Status> {
-    Ok(configured_target(&app)?.map_or_else(e2ee::Status::default, |c| e2ee::status(&app, &c)))
+async fn e2ee_status<R: Runtime>(app: AppHandle<R>) -> Result<e2ee::Status> {
+    Ok(e2ee::status(&app, configured_target(&app)?.as_ref()))
 }
 
 /// Mit Passphrase oder Recovery-Code entsperren. Danach lädt das Frontend neu und synchronisiert.
@@ -1395,8 +1372,54 @@ async fn e2ee_check<R: Runtime>(
     Ok(e2ee::Status {
         blocked,
         encrypted,
-        undecryptable: 0,
+        ..Default::default()
     })
+}
+
+/// Neuer Recovery-Code zum Aufschreiben, noch ohne jede Wirkung. Er geht mit an [`start_encryption`].
+#[tauri::command]
+fn create_recovery_code() -> Result<String> {
+    Ok(crypto::generate_recovery_code()?)
+}
+
+/// Verschlüsselung einschalten. Kehrt zurück, sobald es keine Fragen mehr gibt und der Auftrag steht. Das
+/// Kopieren läuft im Hintergrund, auch nach einem Neustart, den Stand zeigen [`e2ee_status`] und das Event
+/// `e2ee-progress`.
+#[tauri::command]
+async fn start_encryption<R: Runtime>(
+    passphrase: String,
+    recovery_code: String,
+    confirmed: e2ee_migration::Confirmed,
+    app: AppHandle<R>,
+) -> Result<Option<e2ee_migration::Question>> {
+    let question = e2ee_migration::turn_on(&app, passphrase, recovery_code, confirmed).await?;
+    if question.is_none() {
+        tauri::async_runtime::spawn(async move {
+            scheduler::run_once(&app).await;
+        });
+    }
+    Ok(question)
+}
+
+/// Wie [`sync`], dazu die Antwort auf `replace_leftover`, falls der Auftrag danach fragt.
+#[tauri::command]
+async fn continue_encryption<R: Runtime>(
+    replace_leftover: bool,
+    app: AppHandle<R>,
+) -> Result<scheduler::SyncOutcome> {
+    scheduler::run(&app, replace_leftover).await
+}
+
+/// Zurück zum Klartext. Hält eine laufende Kopie an.
+#[tauri::command]
+async fn cancel_encryption<R: Runtime>(
+    confirmed: e2ee_migration::Confirmed,
+    app: AppHandle<R>,
+) -> Result<Option<e2ee_migration::Question>> {
+    let result = e2ee_migration::cancel_now(&app, confirmed).await;
+    // Der normale Sync holt alles nach. War es zu spät, läuft stattdessen der Auftrag weiter.
+    scheduler::trigger_sync(&app);
+    result
 }
 
 /// Letzte lokale Aktivitätsprotokoll-Einträge, neueste zuerst (Tail-Read, kein Voll-Laden).
@@ -1563,6 +1586,7 @@ pub fn run() {
         .manage(DeviceIdState(Mutex::new(None)))
         .manage(TraySettings(Mutex::new(false)))
         .manage(SyncLockState(tokio::sync::Mutex::new(())))
+        .manage(e2ee_migration::MigrationState::default())
         .manage(scheduler::SyncTrigger(notify_for_manage))
         .register_asynchronous_uri_scheme_protocol("snasset", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
@@ -1797,6 +1821,10 @@ pub fn run() {
             encrypted_notes_left,
             leave_encryption,
             e2ee_check,
+            create_recovery_code,
+            start_encryption,
+            continue_encryption,
+            cancel_encryption,
             list_activity_log,
             clear_activity_log,
             show_main_window,

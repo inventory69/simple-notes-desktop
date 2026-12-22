@@ -127,7 +127,6 @@ pub fn kek(secret: &str, salt: &[u8], iterations: u32) -> [u8; KEY_BYTES] {
 }
 
 /// Neuer Recovery-Code (120 Bit), wie er angezeigt wird: `ABCD-EFGH-JKMN-PQRS-TVWX-YZ01`.
-#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 6
 pub fn generate_recovery_code() -> Result<String, CryptoError> {
     Ok(recovery_code(&random()?))
 }

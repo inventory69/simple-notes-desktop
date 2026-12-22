@@ -4,8 +4,10 @@
 //! Der Masterkey steht bis zum Abschluss nur hier. Aus `e2ee_key.json` gäbe er in `open_target` den
 //! Sync gegen den halb gefüllten Ordner frei, und der hielte fehlende Notizen für gelöscht.
 //!
-//! [`start`], [`resume`] und [`cancel`] laufen unter `SyncLockState`.
+//! [`start`], [`resume`] und [`cancel`] laufen unter `SyncLockState`. Die App ruft [`turn_on`], [`run`] und
+//! [`cancel_now`]: Sie nehmen den Lock, halten eine laufende Kopie an und sagen, was zu fragen ist.
 
+use crate::activity_log::{self, Op, Src};
 use crate::crypto::{generate_master_key, CryptoError, Marker, KEY_BYTES};
 use crate::error::{AppError, Result};
 use crate::folders::FolderMeta;
@@ -13,17 +15,23 @@ use crate::models::{DeletionLedger, Note, SyncStatus};
 use crate::store::{remove_if_present, replace_file};
 use crate::sync_queue::{self, PendingDeletion};
 use crate::webdav::{etags_match, Dir, File, NoteFile, StrictClient, WebDavClient};
-use crate::{assets, e2ee, local_store, sync_engine};
+use crate::{assets, e2ee, local_store, lock_recover, scheduler, sync_engine, SyncLockState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager, Runtime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 const JOB_FILE: &str = "e2ee_migration.json";
 
 /// So oft wird nachgebessert, bevor der Auftrag auf den nächsten Versuch wartet.
 const ROUNDS: usize = 3;
+
+/// So schnell hält eine laufende Kopie an.
+const HALT_CHECK: Duration = Duration::from_millis(200);
 
 /// Namen wie Android (`MigrationPhase`). `SWITCHING` fehlt: Lokal stellt hier erst der Abschluss um.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -102,19 +110,23 @@ pub fn ensure_none(app: &AppHandle<impl Runtime>) -> Result<()> {
 
 // ── Beginnen ────────────────────────────────────────────────────────────────
 
-/// Was der Nutzer nach einer Rückfrage bestätigt hat.
-#[derive(Clone, Copy, Default)]
+/// Was der Nutzer nach einer Rückfrage bestätigt hat, siehe [`Question`].
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default)]
 pub struct Confirmed {
     /// Nach [`AppError::E2eeLeftover`]: den alten verschlüsselten Ordner löschen.
     pub replace_leftover: bool,
     /// Nach [`AppError::E2eeImagesMissing`]: ohne diese Bilder weitermachen.
     pub skip_missing_images: bool,
+    /// Nach [`AppError::E2eeUnproven`]: die unfertige Kopie löschen.
+    pub delete_unproven: bool,
+    /// Der Server ist weg: den Auftrag nur auf diesem Computer verwerfen.
+    pub only_here: bool,
 }
 
 /// Verschlüsselung einschalten: prüfen, normal synchronisieren, Auftrag speichern, Ordner und Marker
 /// anlegen. Kopiert wird erst mit [`resume`]. Bis zum Auftrag ist bei einem Fehler nichts passiert,
 /// danach geht es mit [`resume`] weiter oder mit [`cancel`] zurück.
-#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 6
 pub async fn start(
     app: &AppHandle<impl Runtime>,
     passphrase: String,
@@ -256,7 +268,11 @@ pub async fn claim(
 
 fn advance(app: &AppHandle<impl Runtime>, job: &mut Migration, phase: Phase) -> Result<()> {
     job.phase = phase;
-    save(app, job)
+    save(app, job)?;
+    update(app, |p| {
+        (p.phase, p.done, p.total) = (Some(phase), 0, 0);
+    });
+    Ok(())
 }
 
 /// Auf dem Server steht ein anderer Marker. Ist es wirklich einer, gehört der Ordner einem anderen
@@ -290,7 +306,6 @@ async fn ensure_ours(
 /// Den offenen Auftrag bis zum Ende ausführen, auch nach jedem Fehler und jedem Neustart. Der lokale
 /// Bestand und `{sync_folder}/` bleiben bis zum Abschluss, wie sie sind. `replace_leftover` wie in
 /// [`Confirmed`].
-#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 6
 pub async fn resume(app: &AppHandle<impl Runtime>, replace_leftover: bool) -> Result<()> {
     let Some(job) = load(app)? else {
         return Ok(());
@@ -311,7 +326,10 @@ pub async fn resume(app: &AppHandle<impl Runtime>, replace_leftover: bool) -> Re
         Err(e) => return Err(e),
     };
     e2ee::enter_own(&client, app, &job.key, ledger, job.copied).await?;
-    discard(app)
+    discard(app)?;
+    let op = Op::EncryptionOn;
+    activity_log::log(app, op, Src::Local, None, None, None, None, None);
+    Ok(())
 }
 
 /// Alles kopieren und prüfen, dann die Löschliste: Ab ihr dürfen andere Geräte beitreten.
@@ -368,18 +386,23 @@ async fn copy(
         for file in &stale {
             target.remove(file).await?;
         }
-        for file in open.iter().filter(|f| !present.contains(f)) {
+        let due: Vec<&File> = open.iter().filter(|f| !present.contains(f)).collect();
+        for (i, file) in due.iter().enumerate() {
+            count(app, plan.len(), due.len() - i);
             let content = match file {
                 File::Asset(name) => image(app, from, name).await?,
                 _ => plan[file].clone(),
             };
             target.write(file, content).await?;
         }
+        count(app, plan.len(), 0);
         present.clear();
         advance(app, job, Phase::Verify)?;
 
         let mut wrong = BTreeSet::new();
-        for file in open {
+        let unchecked = open.len();
+        for (i, file) in open.into_iter().enumerate() {
+            count(app, plan.len(), unchecked - i);
             let complete = match target.read(&file).await {
                 // Ein Bild, das sich entschlüsseln lässt, ist vollständig.
                 Ok(Some(found)) => matches!(file, File::Asset(_)) || found == plan[&file],
@@ -390,6 +413,7 @@ async fn copy(
                 wrong.insert(file);
             }
         }
+        count(app, plan.len(), 0);
         // Ein Handy, das beim Marker mitten im Sync war, kann noch geschrieben haben. Was hier inzwischen
         // getippt wurde, zählt dagegen nicht, das lädt der erste Sync danach hoch.
         stale.clear();
@@ -612,7 +636,6 @@ fn deletions(
 /// den Auftrag. Ist die Kopie nicht nachweislich die eigene, bleibt sie, und nur der Auftrag geht.
 ///
 /// `delete_unproven`: nach [`AppError::E2eeUnproven`] bestätigt.
-#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 6
 pub async fn cancel(app: &AppHandle<impl Runtime>, delete_unproven: bool) -> Result<()> {
     let job = match load(app) {
         Ok(None) => return Ok(()),
@@ -662,6 +685,205 @@ pub async fn cancel(app: &AppHandle<impl Runtime>, delete_unproven: bool) -> Res
         target.remove_dir(Dir::Assets).await?;
     }
     discard(app)
+}
+
+// ── In der App ──────────────────────────────────────────────────────────────
+
+/// Neben dem Auftrag auf der Platte. Nach einem Neustart zählt der nächste Lauf neu.
+#[derive(Default)]
+pub struct MigrationState {
+    progress: Mutex<Progress>,
+    /// „Cancel" wartet auf den Lock, der laufende Auftrag soll ihn hergeben.
+    cancelling: AtomicBool,
+}
+
+/// Stand des offenen Auftrags für die Oberfläche.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Progress {
+    pub running: bool,
+    /// `None`: Der Auftrag ist unlesbar, weiter geht es nur mit „Cancel".
+    pub phase: Option<Phase>,
+    /// Dateien, Bilder eingeschlossen: in `COPY` hochgeladen, in `VERIFY` geprüft.
+    pub done: usize,
+    pub total: usize,
+    /// Woran der letzte Lauf scheiterte. Offline angehalten ist kein Fehler.
+    pub error: Option<String>,
+    /// Die Frage dazu, siehe [`Question::ask`].
+    pub ask: Option<&'static str>,
+}
+
+/// Rückfrage statt eines Fehlers. Nach dem Ja derselbe Befehl noch einmal.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Question {
+    /// Feld in [`Confirmed`], das dann `true` ist.
+    pub ask: &'static str,
+    /// Was der Grund ist.
+    pub text: String,
+}
+
+impl Question {
+    fn about(e: &AppError) -> Option<Self> {
+        let ask = match e {
+            AppError::E2eeLeftover => "replace_leftover",
+            AppError::E2eeImagesMissing(_) => "skip_missing_images",
+            AppError::E2eeUnproven => "delete_unproven",
+            _ => return None,
+        };
+        let text = e.to_string();
+        Some(Self { ask, text })
+    }
+}
+
+/// `None`: kein Auftrag. Ohne Request.
+pub fn progress(app: &AppHandle<impl Runtime>) -> Option<Progress> {
+    let phase = match load(app) {
+        Ok(None) => return None,
+        Ok(Some(job)) => Some(job.phase),
+        Err(_) => None,
+    };
+    let known = lock_recover(&app.state::<MigrationState>().progress).clone();
+    Some(Progress { phase, ..known })
+}
+
+fn update(app: &AppHandle<impl Runtime>, change: impl FnOnce(&mut Progress)) {
+    let state = app.state::<MigrationState>();
+    let now = {
+        let mut progress = lock_recover(&state.progress);
+        change(&mut progress);
+        progress.clone()
+    };
+    let _ = app.emit("e2ee-progress", now);
+}
+
+fn count(app: &AppHandle<impl Runtime>, total: usize, left: usize) {
+    update(app, |p| (p.done, p.total) = (total - left, total));
+}
+
+/// Der Auftrag ist weg, fertig oder verworfen.
+fn forget_progress(app: &AppHandle<impl Runtime>) {
+    *lock_recover(&app.state::<MigrationState>().progress) = Progress::default();
+    let _ = app.emit("e2ee-progress", None::<Progress>);
+}
+
+/// „Turn on". `None`: Der Auftrag steht, alles Weitere macht [`run`].
+pub async fn turn_on(
+    app: &AppHandle<impl Runtime>,
+    passphrase: String,
+    recovery_code: String,
+    confirmed: Confirmed,
+) -> Result<Option<Question>> {
+    let lock = app.state::<SyncLockState>();
+    let _guard = lock.0.lock().await;
+    if scheduler::online_client(app).is_none() {
+        return Err(AppError::NotConnected);
+    }
+    // Ein offener hat eine andere Passphrase. Steht nachher einer, ist es dieser.
+    ensure_none(app)?;
+    match start(app, passphrase, recovery_code, confirmed).await {
+        Err(e) if ensure_none(app).is_ok() => Question::about(&e).map(Some).ok_or(e),
+        // Woran es danach noch hing, merkt der erste Lauf auch, und er fragt dann.
+        _ => Ok(None),
+    }
+}
+
+/// Vor jedem normalen Sync: einen offenen Auftrag fortsetzen, bis er fertig ist, scheitert oder
+/// angehalten wird. `Ok`: Es gibt keinen mehr. Der Aufrufer hält den `SyncLockState`.
+pub async fn run(app: &AppHandle<impl Runtime>, replace_leftover: bool) -> Result<()> {
+    let phase = match load(app) {
+        Ok(None) => return Ok(()),
+        Ok(Some(job)) => Some(job.phase),
+        Err(e) => {
+            eprintln!("[e2ee] {e}");
+            return Err(AppError::E2eeMigrating);
+        }
+    };
+    update(app, |p| {
+        *p = Progress {
+            running: true,
+            phase,
+            ..Default::default()
+        };
+    });
+    // Abgebrochen wird mitten in einer Anfrage, wie bei einem Absturz.
+    let result = tokio::select! {
+        biased;
+        () = halted(app) => Err(AppError::E2eeMigrating),
+        result = resume(app, replace_leftover) => result,
+    };
+    match result {
+        // Auch bei einem fremden Marker ist er weg. Dann meldet der Sync danach die normale Sperre.
+        Err(e) if !matches!(load(app), Ok(None)) => {
+            let failed = !matches!(e, AppError::E2eeMigrating);
+            let error = failed.then(|| e.to_string());
+            if let Some(error) = &error {
+                let op = Op::SyncFail;
+                activity_log::log(app, op, Src::Local, None, None, None, None, Some(error));
+            }
+            update(app, |p| {
+                p.running = false;
+                p.error = error;
+                p.ask = Question::about(&e).map(|q| q.ask);
+            });
+            Err(e)
+        }
+        _ => {
+            forget_progress(app);
+            Ok(())
+        }
+    }
+}
+
+/// Endet, sobald der Nutzer abbricht oder offline geht.
+async fn halted(app: &AppHandle<impl Runtime>) {
+    let state = app.state::<MigrationState>();
+    while !state.cancelling.load(Ordering::Relaxed) && scheduler::online_client(app).is_some() {
+        tokio::time::sleep(HALT_CHECK).await;
+    }
+}
+
+/// „Cancel", auch mitten im Kopieren. `None`: Der Auftrag ist weg.
+///
+/// Ist der Server für immer weg, führt nur `only_here` heraus. Davor wird es immer erst mit ihm versucht:
+/// Ein liegen gebliebener Marker sperrt alle anderen Geräte. Lokal geht dabei in keiner Phase etwas
+/// verloren. Kommt der Server zurück, gilt die normale Sperre, und falls andere Geräte schon beitreten
+/// konnten, hilft die Passphrase.
+pub async fn cancel_now(
+    app: &AppHandle<impl Runtime>,
+    confirmed: Confirmed,
+) -> Result<Option<Question>> {
+    if scheduler::is_offline(app) {
+        return Err(AppError::NotConnected);
+    }
+    let state = app.state::<MigrationState>();
+    state.cancelling.store(true, Ordering::Relaxed);
+    let lock = app.state::<SyncLockState>();
+    let _guard = lock.0.lock().await;
+    state.cancelling.store(false, Ordering::Relaxed);
+    // Während des Wartens fertig geworden.
+    let encrypts = |c: &WebDavClient| sync_engine::encrypts(app, &c.e2ee_marker_url());
+    if ensure_none(app).is_ok() && crate::saved_account(app).is_ok_and(|(c, _)| encrypts(&c)) {
+        return Err(AppError::E2eeCancelTooLate);
+    }
+
+    match cancel(app, confirmed.delete_unproven).await {
+        Ok(()) => {}
+        // Der Server hat geantwortet, oder hier lässt sich nichts löschen.
+        Err(
+            e @ (AppError::E2eeCancelTooLate | AppError::E2eeUnproven | AppError::StorageError(_)),
+        ) => return Question::about(&e).map(Some).ok_or(e),
+        Err(e) if confirmed.only_here => {
+            eprintln!("[e2ee] cancelled only on this computer: {e}");
+            discard(app)?;
+        }
+        Err(e) => {
+            return Ok(Some(Question {
+                ask: "only_here",
+                text: e.to_string(),
+            }))
+        }
+    }
+    forget_progress(app);
+    Ok(None)
 }
 
 // ── Gemeinsames ─────────────────────────────────────────────────────────────
