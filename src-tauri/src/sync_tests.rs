@@ -1629,6 +1629,30 @@ async fn leaving_stops_when_the_marker_is_back_or_the_server_fails() {
     assert!(matches!(blocked, Some(AppError::E2eeMarkerGone)));
 }
 
+/// Die `.tmp` bleibt nach einem Absturz vor dem Umbenennen, unter Windows auch bei gesperrter Datei.
+#[tokio::test]
+async fn leaving_removes_every_copy_of_the_key() {
+    for case in ["both", "only tmp", "other target"] {
+        let (server, desktop, phone, _id) = joined_desktop().await;
+        let file = desktop.dir.join("e2ee_key.json");
+        let tmp = file.with_extension("tmp");
+        std::fs::copy(&file, &tmp).unwrap();
+        match case {
+            "only tmp" => std::fs::remove_file(&file).unwrap(),
+            "other target" => {
+                let json = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, json.replace("/notes-e2ee/", "/other-e2ee/")).unwrap();
+            }
+            _ => {}
+        }
+        phone_decrypts(&server, &phone);
+        desktop.leave().await.unwrap();
+        assert!(!tmp.exists(), "{case}");
+        // Der Schlüssel eines anderen Ziels bleibt.
+        assert_eq!(file.exists(), case == "other target", "{case}");
+    }
+}
+
 #[tokio::test]
 async fn losing_key_file_and_marker_is_not_plaintext() {
     let (server, desktop, _phone, id) = joined_desktop().await;

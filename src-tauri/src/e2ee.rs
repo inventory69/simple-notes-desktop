@@ -59,11 +59,22 @@ pub fn save_key(app: &AppHandle<impl Runtime>, target: &str, key: &[u8]) -> Resu
     replace_file(&key_path(app)?, &json, true).map_err(storage)
 }
 
-fn delete_key(app: &AppHandle<impl Runtime>) -> Result<()> {
-    match std::fs::remove_file(key_path(app)?) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(storage(e)),
-        _ => Ok(()),
+/// Schlüssel für `target` löschen, der eines anderen Ziels bleibt. Die `.tmp` eines abgebrochenen
+/// Schreibens liest niemand, sie geht immer, auch ohne Schlüsseldatei. Zuerst: scheitert es, bleibt der
+/// Schlüssel und mit ihm die Sperre, und der Nutzer versucht es erneut.
+fn delete_key(app: &AppHandle<impl Runtime>, target: &str) -> Result<()> {
+    let path = key_path(app)?;
+    let mut files = vec![path.with_extension("tmp")];
+    if !matches!(load_key(app, target), Ok(None)) {
+        files.push(path);
     }
+    for file in files {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(storage(e)),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Marker lesen. Beschädigt: wie gesperrt, erst das andere Gerät kann ihn ersetzen.
@@ -238,10 +249,7 @@ pub async fn leave(
     sync_queue::enqueue_deletions(app, &purged);
     sync_engine::switch_target(app, &bases, None)?;
     let url = client.e2ee_marker_url();
-    // Der Schlüssel eines anderen Ziels bleibt.
-    if !matches!(load_key(app, &url), Ok(None)) {
-        delete_key(app)?;
-    }
+    delete_key(app, &url)?;
     if write_markdown {
         local_store::queue_upload(app, |status| status == SyncStatus::Synced)?;
     }

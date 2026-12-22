@@ -131,8 +131,13 @@ pub fn replace_file(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> 
     }
     drop(file);
     // Unter Windows kann ein Virenscanner die alte Datei gerade offen halten. Der neue Stand liegt dann
-    // schon vollständig daneben.
-    fs::rename(&tmp, path).or_else(|_| fs::write(path, bytes))?;
+    // schon vollständig daneben und bleibt dort, bis er sicher in der alten steht.
+    if fs::rename(&tmp, path).is_err() {
+        let mut file = fs::File::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let _ = fs::remove_file(&tmp);
+    }
     #[cfg(unix)]
     if durable {
         fs::File::open(dir)?.sync_all()?;
@@ -177,6 +182,36 @@ mod tests {
         assert!(load(&path).unwrap().is_empty());
         let kept = fs::read(path.with_extension("broken")).unwrap();
         assert_eq!(kept, b"{ \"notes\": {");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_open_is_overwritten_in_place() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+        const SHARE_WRITE: u32 = 2;
+        let path = temp_file();
+        let tmp = path.with_extension("tmp");
+        replace_file(&path, b"old", true).unwrap();
+        let hold = |share| {
+            let mut options = fs::OpenOptions::new();
+            options.read(true).share_mode(share).open(&path).unwrap()
+        };
+
+        // Ohne FILE_SHARE_DELETE lässt sich die Datei nicht ersetzen, nur beschreiben.
+        let held = hold(SHARE_READ | SHARE_WRITE);
+        replace_file(&path, b"new", true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert!(!tmp.exists());
+        drop(held);
+
+        // Auch nicht beschreiben: der neue Stand bleibt daneben liegen.
+        let held = hold(SHARE_READ);
+        assert!(replace_file(&path, b"newer", true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&tmp).unwrap(), b"newer");
+        drop(held);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
