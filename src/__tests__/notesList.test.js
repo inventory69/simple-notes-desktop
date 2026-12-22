@@ -15,6 +15,7 @@ vi.mock('../services/tauri.js', () => ({
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { NotesList } from '../components/NotesList.js';
 import noteService from '../services/noteService.js';
+import { onMenuKey } from '../utils/menu.js';
 
 const note = (id, updatedAt, extra = {}) => ({
   id,
@@ -207,5 +208,17 @@ describe('NotesList', () => {
     fire(item('b'), 'mousedown');
     vi.advanceTimersByTime(600);
     expect([...list.selectedIds]).toEqual(['b']);
+  });
+
+  it('opens the menu of a folder with the menu key', () => {
+    HTMLElement.prototype.showPopover ??= () => {};
+    noteService.folders = [{ name: 'Work' }];
+    noteService.notify();
+    document.querySelector('.folder-card').addEventListener('keydown', onMenuKey);
+    for (const init of [{ key: 'ContextMenu' }, { key: 'F10', shiftKey: true }]) {
+      document.getElementById('menu')?.replaceChildren();
+      document.querySelector('.folder-card').dispatchEvent(new KeyboardEvent('keydown', { ...init, bubbles: true }));
+      expect(document.getElementById('menu')?.textContent).toContain('Rename');
+    }
   });
 });

@@ -1,7 +1,7 @@
 import { undo as cmUndo } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { EditorState } from '@codemirror/state';
-import { EditorView } from '@codemirror/view';
+import { EditorView, keymap } from '@codemirror/view';
 import { writeHtml, writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { open } from '@tauri-apps/plugin-dialog';
 import { basicSetup } from 'codemirror';
@@ -84,6 +84,22 @@ const FORMATS = {
   checklist: applyChecklist,
   table: applyTable,
 };
+
+const format = (apply) => (view) => {
+  apply(view);
+  return true;
+};
+const nothing = () => true;
+
+/**
+ * Kürzel im Text, sie gehen denen von basicSetup vor. Strg+I markierte dort erst den ganzen Absatz, und
+ * Strg+F, F3, Strg+G, Strg+Alt+G und Strg+Umschalt+M öffneten Leisten von CodeMirror in der Notiz.
+ */
+const TEXT_KEYS = keymap.of([
+  { key: 'Mod-b', run: format(applyBold) },
+  { key: 'Mod-i', run: format(applyItalic) },
+  ...['Mod-f', 'F3', 'Mod-g', 'Mod-Alt-g', 'Mod-Shift-m'].map((key) => ({ key, run: nothing, shift: nothing })),
+]);
 
 /** Hinweise über dem Titel: [Überschrift, Erklärung, Knöpfe als [Wahl, Text], der erste ist der sichere]. */
 const NOTICES = {
@@ -352,26 +368,14 @@ export class NoteEditor {
 
     setInterval(() => this._updateMeta(), 60000);
 
-    // Ctrl+B / Ctrl+I shortcuts for bold and italic (text notes only)
-    document.addEventListener('keydown', (e) => {
-      if (!this.currentNote || this.currentNote.noteType !== 'TEXT') return;
-      if (!(e.ctrlKey || e.metaKey)) return;
-      if (e.key === 'b') {
-        e.preventDefault();
-        this._format(applyBold);
-      }
-      if (e.key === 'i') {
-        e.preventDefault();
-        this._format(applyItalic);
-      }
-    });
-
     // Ctrl+Z / Ctrl+Shift+Z keyboard shortcut
     document.addEventListener('keydown', (e) => {
       if (!(e.ctrlKey || e.metaKey)) return;
       if (e.key === 'z' && !e.shiftKey) {
         // Only intercept when a note is loaded
         if (!this.currentNote) return;
+        // Im Suchfeld gilt es dem Suchtext, und hinter den Einstellungen ist die Notiz nicht zu sehen
+        if (e.target.closest?.('.sidebar') || document.querySelector('.show-settings')) return;
         if (this.currentNote.noteType === 'CHECKLIST') {
           e.preventDefault();
           this._handleUndo();
@@ -416,6 +420,7 @@ export class NoteEditor {
     const startState = EditorState.create({
       doc: this.currentNote?.content || '',
       extensions: [
+        TEXT_KEYS,
         basicSetup,
         // Mit Tabellen, Aufgaben und Durchgestrichenem, wie die Vorschau
         markdown({ base: markdownLanguage }),
@@ -799,7 +804,9 @@ export class NoteEditor {
     });
 
     // Delete button
-    el.querySelector('.checklist-item-delete').addEventListener('click', () => {
+    el.querySelector('.checklist-item-delete').addEventListener('click', (e) => {
+      const rows = [...this.checklistContainer.querySelectorAll('.checklist-item')];
+      const at = rows.indexOf(el);
       this._pushSnapshot();
       // Unterpunkte eines gelöschten Oberpunkts werden Oberpunkte
       this.currentNote.checklistItems = remove(byOrder(this.currentNote.checklistItems), id);
@@ -807,6 +814,9 @@ export class NoteEditor {
       this._pushSnapshot();
       this.renderChecklist();
       this.scheduleSave();
+      // Mit der Tastatur entfernt (detail 0): weiter beim Nachbarn, der Knopf mit dem Fokus ist weg
+      const next = (rows[at + 1] ?? rows[at - 1])?.querySelector('.checklist-item-delete');
+      if (e.detail === 0) (next ?? this.checklistContainer.querySelector('#add-checklist-item')).focus();
     });
 
     // Add to calendar

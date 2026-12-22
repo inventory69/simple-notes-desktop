@@ -80,6 +80,17 @@ export function onRightClick(event, show) {
 }
 
 /**
+ * Für `keydown`: Menütaste und Umschalt+F10 öffnen das Menü des Elements mit dem Fokus. WebKitGTK löst dafür
+ * kein `contextmenu` aus. Unter Windows kommt es von selbst, dort wäre es doppelt.
+ */
+export function onMenuKey(event) {
+  if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
+  if (!/linux/i.test(navigator.userAgent)) return;
+  event.preventDefault();
+  event.target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+}
+
+/**
  * Menü aus Einträgen `{ icon, label, on, bad, run }`, `null` ist ein Abstand.
  * `on` (true/false) macht den Eintrag zur Auswahl mit Haken.
  */

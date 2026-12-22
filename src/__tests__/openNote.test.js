@@ -269,4 +269,47 @@ describe('open note', () => {
     await editor.flush();
     expect(store.get('new1').folderName).toBe('Work');
   });
+
+  const press = (target, key) =>
+    target.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true }));
+
+  it('undoes in the checklist, but not from the search field or behind the settings', async () => {
+    type(firstItem(), 'milk and eggs');
+    await vi.advanceTimersByTimeAsync(700);
+    press($('search-input'), 'z');
+    $('main-container').classList.add('show-settings');
+    press(document.body, 'z');
+    expect(firstItem().value).toBe('milk and eggs');
+
+    $('main-container').classList.remove('show-settings');
+    press(document.body, 'z'); // der entfernte Eintrag hatte den Fokus, jetzt hat ihn niemand
+    expect(firstItem().value).toBe('milk');
+  });
+
+  it('keeps the shortcuts of the text to the text, without the panels of CodeMirror', async () => {
+    store.set('t', { ...checklist('t', ''), noteType: 'TEXT', checklistItems: undefined, content: 'one two' });
+    await list.selectNote('t');
+    press($('search-input'), 'b');
+    expect(editor.editorView.state.doc.toString()).toBe('one two');
+
+    const text = document.querySelector('.cm-content');
+    for (const key of ['f', 'g']) press(text, key);
+    expect(document.querySelector('.cm-panel')).toBeNull();
+    press(text, 'i'); // ohne Markierung nur an der Stelle des Cursors, nicht um den ganzen Absatz
+    expect(editor.editorView.state.doc.toString()).toBe('**one two');
+  });
+
+  it('keeps the focus in the list when an item is removed with the keyboard', async () => {
+    const items = ['milk', 'bread', 'tea'].map((text, order) => ({ id: text, text, isChecked: false, order }));
+    store.set('c', checklist('c', '', { checklistItems: items }));
+    await list.selectNote('c');
+    const remove = (id) => document.querySelector(`[data-item-id="${id}"] .checklist-item-delete`).click(); // detail 0
+    const focused = () => document.activeElement.closest('.checklist-item')?.dataset.itemId;
+    remove('bread');
+    expect(focused()).toBe('tea');
+    remove('tea');
+    expect(focused()).toBe('milk');
+    remove('milk');
+    expect(document.activeElement.id).toBe('add-checklist-item');
+  });
 });

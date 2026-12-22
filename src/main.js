@@ -12,7 +12,7 @@ import { encryptionWarning } from './utils/encryption.js';
 import { errorText } from './utils/errorText.js';
 import { createFolder } from './utils/folderMenu.js';
 import { fillIcons, icon } from './utils/icons.js';
-import { closeMenu, menuIsOpen, openMenu, openPop } from './utils/menu.js';
+import { closeMenu, menuIsOpen, onMenuKey, openMenu, openPop } from './utils/menu.js';
 import { isNarrow } from './utils/narrow.js';
 import { ago } from './utils/time.js';
 
@@ -325,6 +325,8 @@ export class App {
       this.renderSyncState();
       this.reconnect();
     }, 60000);
+
+    document.addEventListener('keydown', onMenuKey);
 
     // F1: Global keyboard shortcuts
     document.addEventListener('keydown', (e) => {

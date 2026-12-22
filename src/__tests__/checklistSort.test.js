@@ -4,6 +4,7 @@ import { byOrder } from '../utils/checklistNesting.js';
 vi.mock('codemirror', () => ({ basicSetup: [] }));
 vi.mock('@codemirror/state', () => ({ EditorState: { create: vi.fn(() => ({})) } }));
 vi.mock('@codemirror/view', () => ({
+  keymap: { of: vi.fn(() => []) },
   EditorView: Object.assign(
     class {
       destroy() {}
