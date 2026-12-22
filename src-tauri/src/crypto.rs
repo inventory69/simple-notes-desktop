@@ -5,11 +5,9 @@
 //! Container für alles: `"SNC1" · 0x01 · Nonce (12) · Ciphertext ‖ Tag (16)`, AES-256-GCM,
 //! AAD = `0x01 ‖ UTF-8(Kontext)`. Der Kontext bindet den Inhalt an Dateiname und Zweck.
 
-// Einrichten und Recovery-Code erzeugen bleiben bei Android.
-
 use aes_gcm::aead::{Aead, Generate, KeyInit, Nonce, Payload};
 use aes_gcm::Aes256Gcm;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use sha2::Sha256;
 
 pub const KEY_BYTES: usize = 32;
@@ -25,11 +23,14 @@ const VERSION: u8 = 1;
 const NONCE_BYTES: usize = 12;
 const HEADER_BYTES: usize = 4 + 1 + NONCE_BYTES;
 const MIN_SEALED_BYTES: usize = HEADER_BYTES + 16;
-const MIN_ITERATIONS: u64 = 600_000;
+/// Geschrieben wird immer dieser Wert, weniger nimmt [`Marker::parse`] nicht an.
+const MIN_ITERATIONS: u32 = 600_000;
 const MAX_ITERATIONS: u64 = 10_000_000;
 const SALT_BYTES: usize = 16;
 const RECOVERY_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const RECOVERY_LENGTH: usize = 24;
+const RECOVERY_RANDOM_BYTES: usize = 15;
+const RECOVERY_GROUP: usize = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
@@ -60,10 +61,20 @@ fn aad(context: &str) -> Vec<u8> {
     [&[VERSION], context.as_bytes()].concat()
 }
 
+/// Zufall vom Betriebssystem, `T` ist ein Byte-Array.
+fn random<T: Generate>() -> Result<T, CryptoError> {
+    T::try_generate().map_err(|e| error(format!("no random bytes: {e}")))
+}
+
+/// Neuer Masterkey. Er entsteht einmal beim Einschalten und ändert sich nie.
+#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4
+pub fn generate_master_key() -> Result<[u8; KEY_BYTES], CryptoError> {
+    random()
+}
+
 /// Versiegelt mit einer Zufalls-Nonce. Derselbe Text ergibt jedes Mal andere Bytes.
 pub fn seal(key: &[u8], context: &str, plain: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    let nonce = Generate::try_generate().map_err(|e| error(format!("no random nonce: {e}")))?;
-    seal_with_nonce(key, context, plain, &nonce)
+    seal_with_nonce(key, context, plain, &random()?)
 }
 
 /// Mit fester Nonce direkt nur für die Testvektoren, sonst über [`seal`].
@@ -116,6 +127,26 @@ pub fn kek(secret: &str, salt: &[u8], iterations: u32) -> [u8; KEY_BYTES] {
     pbkdf2::pbkdf2_hmac_array::<Sha256, KEY_BYTES>(nfc.as_bytes(), salt, iterations)
 }
 
+/// Neuer Recovery-Code (120 Bit), wie er angezeigt wird: `ABCD-EFGH-JKMN-PQRS-TVWX-YZ01`.
+#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4
+pub fn generate_recovery_code() -> Result<String, CryptoError> {
+    Ok(recovery_code(&random()?))
+}
+
+/// Je 5 Bit von vorn, höchstes Bit zuerst: 15 Byte ergeben genau 24 Zeichen, ohne Bias.
+fn recovery_code(random: &[u8; RECOVERY_RANDOM_BYTES]) -> String {
+    let bits = random.iter().fold(0u128, |n, b| n << 8 | u128::from(*b));
+    let mut code = String::new();
+    for i in 0..RECOVERY_LENGTH {
+        if i > 0 && i % RECOVERY_GROUP == 0 {
+            code.push('-');
+        }
+        let index = (bits >> (5 * (RECOVERY_LENGTH - 1 - i))) & 31;
+        code.push(char::from(RECOVERY_ALPHABET[index as usize]));
+    }
+    code
+}
+
 /// Eingabe → kanonischer Recovery-Code (Crockford-Base32, 24 Zeichen), `None` bei falschem Format.
 /// Alles außer ASCII-Buchstaben und -Ziffern fällt weg, O wird 0, I und L werden 1.
 pub fn normalize_recovery_code(input: &str) -> Option<String> {
@@ -148,6 +179,53 @@ pub struct Marker {
 }
 
 impl Marker {
+    /// Text einer neuen `e2ee.json` für `master_key`, mit frischen Salts und Nonces. Rechnet
+    /// zweimal PBKDF2, also nicht auf einem async-Thread. Die Mindestlänge der Passphrase prüft der
+    /// Aufrufer, hier scheitert nur eine leere.
+    #[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4
+    pub fn create(
+        master_key: &[u8; KEY_BYTES],
+        passphrase: &str,
+        recovery_code: &str,
+    ) -> Result<String, CryptoError> {
+        let salts = [random()?, random()?];
+        let nonces = [random()?, random()?, random()?];
+        Self::create_with(master_key, passphrase, recovery_code, salts, nonces)
+    }
+
+    /// Mit festen Salts (Passphrase, Recovery) und Nonces (dazu die Canary) direkt nur für die
+    /// Testvektoren, sonst über [`Marker::create`].
+    fn create_with(
+        master_key: &[u8; KEY_BYTES],
+        passphrase: &str,
+        recovery_code: &str,
+        salts: [[u8; SALT_BYTES]; 2],
+        nonces: [[u8; NONCE_BYTES]; 3],
+    ) -> Result<String, CryptoError> {
+        if passphrase.is_empty() {
+            return Err(error("empty passphrase"));
+        }
+        let code = normalize_recovery_code(recovery_code)
+            .ok_or_else(|| error("invalid recovery code format"))?;
+        let wrap = |secret: &str, context: &str, i: usize| -> Result<Value, CryptoError> {
+            let kek = kek(secret, &salts[i], MIN_ITERATIONS);
+            Ok(json!({
+                "salt": hex::encode(salts[i]),
+                "iterations": MIN_ITERATIONS,
+                "wrap": hex::encode(seal_with_nonce(&kek, context, master_key, &nonces[i])?),
+            }))
+        };
+        let canary = seal_with_nonce(master_key, CANARY, FORMAT.as_bytes(), &nonces[2])?;
+        Ok(json!({
+            "format": FORMAT,
+            "version": VERSION,
+            "passphrase": wrap(passphrase, WRAP_PASSPHRASE, 0)?,
+            "recovery": wrap(&code, WRAP_RECOVERY, 1)?,
+            "canary": hex::encode(canary),
+        })
+        .to_string())
+    }
+
     pub fn parse(json: &str) -> Result<Self, CryptoError> {
         let root: Value =
             serde_json::from_str(json).map_err(|e| error(format!("e2ee.json is not JSON: {e}")))?;
@@ -222,7 +300,7 @@ fn parse_kek(root: &Map<String, Value>, name: &str, wrap_bytes: usize) -> Result
     let iterations = kek
         .get("iterations")
         .and_then(Value::as_u64)
-        .filter(|n| (MIN_ITERATIONS..=MAX_ITERATIONS).contains(n))
+        .filter(|n| (u64::from(MIN_ITERATIONS)..=MAX_ITERATIONS).contains(n))
         .ok_or_else(|| invalid(&format!("{name} iterations")))?;
     Ok(Kek {
         salt: hex_field(kek, "salt", SALT_BYTES)?,
@@ -304,8 +382,11 @@ mod tests {
             );
         }
         for v in list(&all, "recoveryCodes") {
+            let shown = recovery_code(&h(v, "random").try_into().unwrap());
+            assert_eq!(shown.len(), 29, "{shown}");
+            assert!(shown.split('-').all(|group| group.len() == 4), "{shown}");
             assert_eq!(
-                normalize_recovery_code(s(v, "code")).as_deref(),
+                normalize_recovery_code(&shown).as_deref(),
                 Some(s(v, "code"))
             );
         }
@@ -412,6 +493,78 @@ mod tests {
             .is_err());
         assert!(marker.unlock_with_recovery_code("ABCD-EFGH").is_err());
         assert!(marker.verify(&[0; KEY_BYTES]).is_err());
+    }
+
+    #[test]
+    fn a_marker_from_fixed_values_is_the_one_from_the_vectors() {
+        let all = vectors();
+        let case = &all["marker"];
+        let mut expected = case["json"].clone();
+        // Gehört nicht zum Format, die Vektoren prüfen damit nur die Leser.
+        expected.as_object_mut().unwrap().remove("createdBy");
+        let salt = s(&expected["recovery"], "salt").to_lowercase();
+        expected["recovery"]["salt"] = salt.into();
+
+        let nonce = |sealed: Vec<u8>| sealed[5..HEADER_BYTES].try_into().unwrap();
+        let made = Marker::create_with(
+            &h(case, "masterKey").try_into().unwrap(),
+            s(case, "passphrase"),
+            s(case, "recoveryInput"),
+            ["passphrase", "recovery"].map(|k| h(&expected[k], "salt").try_into().unwrap()),
+            [
+                nonce(h(&expected["passphrase"], "wrap")),
+                nonce(h(&expected["recovery"], "wrap")),
+                nonce(h(&expected, "canary")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&made).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_new_marker_opens_with_its_own_secrets_only() {
+        let key = generate_master_key().unwrap();
+        let code = generate_recovery_code().unwrap();
+        // „ü" zerlegt, wie es ein Mac tippt.
+        let json = Marker::create(&key, "Gru\u{308}n 🔐 ", &code).unwrap();
+        // Daran erkennen Desktop ab 0.15.0 und Android ab 2.20.0 den Ordner.
+        assert!(json.contains("\"simple-notes-e2ee\""));
+        assert!(!json.contains(&hex::encode(key)));
+
+        let marker = Marker::parse(&json).unwrap();
+        marker.verify(&key).unwrap();
+        for secret in ["Gr\u{fc}n 🔐 ", &code.to_lowercase().replace('-', " ")] {
+            assert_eq!(marker.unlock_with(secret).unwrap(), key, "{secret}");
+        }
+        // Ohne das Leerzeichen am Ende: Eine Passphrase wird nie zurechtgestutzt.
+        assert!(marker.unlock_with("Gr\u{fc}n 🔐").is_err());
+
+        for (passphrase, code) in [("", code.as_str()), ("Gr\u{fc}n", "ABCD-EFGH")] {
+            assert!(Marker::create(&key, passphrase, code).is_err());
+        }
+    }
+
+    #[test]
+    fn nothing_random_repeats() {
+        let key = generate_master_key().unwrap();
+        assert_ne!(key, generate_master_key().unwrap());
+        let code = generate_recovery_code().unwrap();
+        assert_ne!(code, generate_recovery_code().unwrap());
+
+        let made = || {
+            let json = Marker::create(&key, "same passphrase", &code).unwrap();
+            let marker = Marker::parse(&json).unwrap();
+            let sealed = [marker.passphrase.wrap, marker.recovery.wrap, marker.canary];
+            let nonces = sealed.map(|b| b[5..HEADER_BYTES].to_vec());
+            [marker.passphrase.salt, marker.recovery.salt]
+                .into_iter()
+                .chain(nonces)
+                .collect::<Vec<_>>()
+        };
+        let mut all = [made(), made()].concat();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 10);
     }
 
     #[test]
