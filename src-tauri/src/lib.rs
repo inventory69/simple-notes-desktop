@@ -389,11 +389,6 @@ async fn delete_note<R: Runtime>(id: String, app: AppHandle<R>) -> Result<()> {
 }
 
 #[tauri::command]
-async fn trash_note(id: String, app: AppHandle) -> Result<()> {
-    delete_note(id, app).await
-}
-
-#[tauri::command]
 async fn restore_note<R: Runtime>(id: String, app: AppHandle<R>) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
     if let Some(mut note) = local_store::get_note(&app, &id) {
@@ -1311,19 +1306,6 @@ async fn replace_with_new_target<R: Runtime>(
     Ok(())
 }
 
-/// Informativ für die Verbindungstest-Meldung: existiert der Markdown-Spiegelordner schon?
-#[tauri::command]
-async fn md_mirror_exists(
-    url: String,
-    username: String,
-    password: String,
-    sync_folder: Option<String>,
-) -> Result<bool> {
-    let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
-    let client = WebDavClient::new(&url, &username, &password, &folder)?;
-    client.md_mirror_exists().await
-}
-
 /// Gleicher Server und gleicher Ordner wie gespeichert?
 fn is_saved_target(app: &AppHandle<impl Runtime>, client: &WebDavClient) -> Result<bool> {
     let saved = configured_target(app)?;
@@ -1764,7 +1746,6 @@ pub fn run() {
             save_note,
             create_note,
             delete_note,
-            trash_note,
             restore_note,
             delete_note_permanent,
             list_trash,
@@ -1799,7 +1780,6 @@ pub fn run() {
             migrate_to_new_target,
             replace_with_new_target,
             backfill_markdown,
-            md_mirror_exists,
             e2ee_status,
             join_encryption,
             encrypted_notes_left,

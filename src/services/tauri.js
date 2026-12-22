@@ -244,10 +244,6 @@ export async function installUpdate() {
   return await invoke('install_update');
 }
 
-export async function trashNote(id) {
-  return await invoke('trash_note', { id });
-}
-
 export async function restoreNote(id) {
   return await invoke('restore_note', { id });
 }
@@ -341,14 +337,6 @@ export async function migrateToNewTarget() {
  */
 export async function replaceWithNewTarget(url, username, password, syncFolder = null, secret = null) {
   return await invoke('replace_with_new_target', { url, username, password, syncFolder, secret });
-}
-
-/**
- * Check whether the Markdown mirror folder ({syncFolder}-md/) already exists on the server.
- * @returns {Promise<boolean>}
- */
-export async function mdMirrorExists(url, username, password, syncFolder = null) {
-  return await invoke('md_mirror_exists', { url, username, password, syncFolder });
 }
 
 /**

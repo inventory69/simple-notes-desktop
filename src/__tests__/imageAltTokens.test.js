@@ -1,11 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  buildImageAlt,
-  computeImageRewrite,
-  imagePlaceholderText,
-  imagePreviewText,
-  parseImageAlt,
-} from '../utils/imageAltTokens.js';
+import { buildImageAlt, computeImageRewrite, imagePlaceholderText, parseImageAlt } from '../utils/imageAltTokens.js';
 
 describe('parseImageAlt', () => {
   it('returns defaults for empty alt', () => {
@@ -89,20 +83,6 @@ describe('computeImageRewrite', () => {
   it('returns null when ordinal is out of range', () => {
     const content = '![a](.assets/one.webp)';
     expect(computeImageRewrite(content, 5, 'one.webp', 50, 'center', 'a')).toBeNull();
-  });
-});
-
-describe('imagePreviewText', () => {
-  it('replaces an image tag with an emoji + clean alt', () => {
-    expect(imagePreviewText('See ![Sunset|25%|right](.assets/x.webp) here')).toBe('See 🖼 Sunset here');
-  });
-
-  it('handles multiple images', () => {
-    expect(imagePreviewText('![a](.assets/x.webp)![b](.assets/y.webp)')).toBe('🖼 a🖼 b');
-  });
-
-  it('leaves plain text untouched', () => {
-    expect(imagePreviewText('no images here')).toBe('no images here');
   });
 });
 

@@ -954,7 +954,7 @@ pub async fn run_sync(
                 bases.set(&n, put_etag);
                 uploaded_ids.push(n.id.clone());
                 summary.notes_uploaded += 1;
-                // Trash-Zustand wird schon lokal geloggt (Op::Trash bei trash_note) — hier nur
+                // Trash-Zustand wird schon lokal geloggt (Op::Trash bei delete_note) — hier nur
                 // echte Content-Uploads, sonst doppelt geloggt (Android-Parität NoteUploader).
                 if n.trashed_at.is_none() {
                     activity_log::log(
