@@ -2511,7 +2511,7 @@ select.dialog-input option {
   position: fixed;
   bottom: 20px;
   right: 20px;
-  z-index: 2000;
+  z-index: 900; /* unter .dialog */
   background: var(--color-bg);
   border: 1px solid var(--color-hover);
   border-radius: 8px;
