@@ -33,7 +33,7 @@ use tauri::{
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use uuid::Uuid;
-use webdav::WebDavClient;
+use webdav::{etags_match, NoteFile, WebDavClient};
 
 pub(crate) const TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -1120,29 +1120,44 @@ async fn sync(
     Ok(())
 }
 
-/// Die Fassung auf dem Server samt ETag. Lokal ändert sich nichts.
+/// Die fremde Fassung auf dem Server samt ETag, dazu Dateien mit der Fassung, die dieses Gerät schon
+/// kennt: Nach einem Verschieben kann beides nebeneinander liegen. Lokal ändert sich nichts.
 async fn fetch_server_version(
     id: &str,
     app: &AppHandle<impl Runtime>,
     state: &WebDavState,
-) -> Result<(Note, Option<String>)> {
+) -> Result<(Note, Option<String>, Vec<NoteFile>)> {
     let client = lock_recover(&state.0)
         .clone()
         .ok_or(AppError::NotConnected)?;
     // Direktpfad: frisch prüfen, fail-closed (kein nächster Lauf fasst hier nach).
     let client = e2ee::open_target(&client, app).await?;
-    let folder = local_store::get_note(app, id).and_then(|n| n.folder_name);
-    match client.get_note_with_etag(id, folder.as_deref()).await {
-        // Auf einem anderen Gerät verschoben: dort holen, wo sie jetzt liegt.
-        Err(AppError::NoteNotFound(_)) => {
-            let (locations, _, _) = client.list_notes_with_folders().await?;
-            let (_, place) = locations
-                .into_iter()
-                .find(|(found, _)| found.eq_ignore_ascii_case(id))
-                .ok_or(AppError::GoneFromServer)?;
-            client.get_note_with_etag(id, place.as_deref()).await
+    let listing = client.list_notes_with_folders().await?;
+    let base = sync_engine::load_bases(app).etags.remove(id);
+    let (mut known, mut foreign): (Vec<_>, Vec<_>) = listing
+        .files
+        .into_iter()
+        .filter(|f| f.id.eq_ignore_ascii_case(id))
+        .partition(|f| etags_match(f.etag.as_deref(), base.as_deref()));
+    if foreign.is_empty() {
+        std::mem::swap(&mut known, &mut foreign);
+    }
+    let mut newest: Option<(Note, Option<String>)> = None;
+    for file in &foreign {
+        match client.get_note_with_etag(id, file.folder.as_deref()).await {
+            Ok(copy)
+                if newest
+                    .as_ref()
+                    .is_some_and(|(n, _)| n.updated_at > copy.0.updated_at) => {}
+            Ok(copy) => newest = Some(copy),
+            Err(AppError::NoteNotFound(_)) => {}
+            Err(e) => return Err(e),
         }
-        result => result,
+    }
+    match newest {
+        Some((note, etag)) => Ok((note, etag, known)),
+        None if listing.failed.is_empty() => Err(AppError::GoneFromServer),
+        None => Err(AppError::WebDav("Folder listing is incomplete".to_string())),
     }
 }
 
@@ -1153,7 +1168,7 @@ async fn get_server_version<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, WebDavState>,
 ) -> Result<Note> {
-    let (mut note, _) = fetch_server_version(&id, &app, &state).await?;
+    let (mut note, ..) = fetch_server_version(&id, &app, &state).await?;
     note.fix_note_type();
     Ok(note)
 }
@@ -1179,13 +1194,17 @@ async fn resolve_conflict<R: Runtime>(
             }
         }
         "use_server" => {
-            let (mut note, etag) = fetch_server_version(&id, &app, &state).await?;
+            let (mut note, etag, known) = fetch_server_version(&id, &app, &state).await?;
             note.sync_status = SyncStatus::Synced;
             local_store::put_note(&app, &note);
             // Die lokale Kopie ist jetzt exakt diese Server-Fassung — sie ist die neue Basis.
             // Ohne ETag lieber keiner: dann läuft der nächste Upload ungeprüft durch, statt an einem
             // veralteten einen Konflikt zu erfinden.
             sync_engine::remember_base(&app, &note, etag);
+            if !known.is_empty() {
+                sync_queue::enqueue_outdated_files(&app, &known);
+                scheduler::trigger_sync(&app);
+            }
         }
         other => {
             return Err(AppError::WebDav(format!(

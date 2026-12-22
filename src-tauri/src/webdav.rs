@@ -65,6 +65,36 @@ const PRECONDITION_UNSUPPORTED_CODES: [u16; 2] = [400, 501];
 const E2EE_MARKER: &str = "\"simple-notes-e2ee\"";
 const E2EE_MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// Eine Notizdatei auf dem Server, `folder` `None` = Root.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteFile {
+    pub id: String,
+    pub folder: Option<String>,
+    pub etag: Option<String>,
+}
+
+/// Alle Notizdateien auf dem Server. Eine Notiz kann mehrere haben: verschoben, und die alte Datei
+/// ist noch nicht aufgeräumt.
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub files: Vec<NoteFile>,
+    /// Unterordner, deren PROPFIND fehlschlug. Dann ist die Liste lückenhaft und taugt nicht für die
+    /// Löscherkennung.
+    pub failed: Vec<String>,
+}
+
+impl Listing {
+    pub fn files_of<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a NoteFile> {
+        self.files.iter().filter(move |f| f.id == id)
+    }
+
+    /// Sicher, dass die Notiz in diesem Ordner keine Datei hat.
+    pub fn lacks(&self, id: &str, folder: Option<&str>) -> bool {
+        !folder.is_some_and(|f| self.failed.iter().any(|x| x == f))
+            && !self.files_of(id).any(|f| f.folder.as_deref() == folder)
+    }
+}
+
 /// Ergebnis der Marker-Prüfung (Android-Parität `E2eeGate.Probe`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum E2eeProbe {
@@ -477,70 +507,39 @@ impl WebDavClient {
     // ── Notiz-Listing ────────────────────────────────────────────────────────────
 
     /// Listet alle Notizen mit ihrer Ordner-Zuordnung.
-    /// Gibt `(id, folder_name)`, die Server-ETags je Notiz-ID sowie ein `complete`-Flag zurück —
-    /// `false`, wenn mindestens ein Unterordner-PROPFIND fehlschlug (das Listing also lückenhaft
-    /// ist). Aufrufer dürfen in dem Fall keine Löscherkennung auf Basis der zurückgegebenen IDs
-    /// durchführen.
-    ///
-    /// Die ETags werden aus denselben Antworten geerntet (kein zusätzlicher Request) und
-    /// getrennt von der ID-Liste geführt: ein Server ohne `getetag` liefert weiter ein
-    /// vollständiges Listing, nur eben ohne Konfliktschutz.
-    #[allow(clippy::type_complexity)]
-    pub async fn list_notes_with_folders(
-        &self,
-    ) -> Result<(Vec<(String, Option<String>)>, HashMap<String, String>, bool)> {
+    /// Die ETags stammen aus denselben Antworten (kein zusätzlicher Request). Ein Server ohne
+    /// `getetag` liefert weiter ein vollständiges Listing, nur eben ohne Konfliktschutz.
+    pub async fn list_notes_with_folders(&self) -> Result<Listing> {
         let text = self.propfind_text(&self.notes_root_url(), "1").await?;
-
-        let mut result: Vec<(String, Option<String>)> = Vec::new();
-        let mut etags = parse_note_etags(&text);
-
-        // Schritt 1: Root-Notizen aus dem Depth-1 PROPFIND (nur direkte Kinder)
-        let decoded_text = urlencoding::decode(&text).unwrap_or_else(|_| text.clone().into());
-        for cap in UUID_PATTERN.captures_iter(&decoded_text) {
-            let id = cap[1].to_lowercase();
-            if !result.iter().any(|(i, _)| i == &id) {
-                result.push((id, None));
-            }
-        }
-        for cap in UUID_PATTERN.captures_iter(&text) {
-            let id = cap[1].to_lowercase();
-            if !result.iter().any(|(i, _)| i == &id) {
-                result.push((id, None));
-            }
-        }
-
-        // Schritt 2: Unterordner aus href-Werten extrahieren
-        let subdirs = self.extract_subdirs_from_propfind(&text);
-
-        let mut complete = true;
-        for folder_name in subdirs {
-            let subdir_url = self.folder_json_dir_url(&folder_name);
-            match self.propfind_text(&subdir_url, "1").await {
-                Ok(sub_text) => {
-                    etags.extend(parse_note_etags(&sub_text));
-                    let sub_decoded =
-                        urlencoding::decode(&sub_text).unwrap_or_else(|_| sub_text.clone().into());
-                    for cap in UUID_PATTERN.captures_iter(&sub_decoded) {
-                        let id = cap[1].to_lowercase();
-                        if !result.iter().any(|(i, _)| i == &id) {
-                            result.push((id, Some(folder_name.clone())));
-                        }
-                    }
-                    for cap in UUID_PATTERN.captures_iter(&sub_text) {
-                        let id = cap[1].to_lowercase();
-                        if !result.iter().any(|(i, _)| i == &id) {
-                            result.push((id, Some(folder_name.clone())));
-                        }
-                    }
-                }
+        let mut listing = Listing {
+            files: note_files(&text, None),
+            failed: Vec::new(),
+        };
+        for folder in self.extract_subdirs_from_propfind(&text) {
+            match self
+                .propfind_text(&self.folder_json_dir_url(&folder), "1")
+                .await
+            {
+                Ok(text) => listing.files.extend(note_files(&text, Some(&folder))),
                 Err(e) => {
-                    eprintln!("[WebDAV] PROPFIND subdir {} failed: {}", folder_name, e);
-                    complete = false;
+                    eprintln!("[WebDAV] PROPFIND subdir {} failed: {}", folder, e);
+                    listing.failed.push(folder);
                 }
             }
         }
+        Ok(listing)
+    }
 
-        Ok((result, etags, complete))
+    /// ETag einer einzelnen Notizdatei, `None` = es gibt sie nicht.
+    pub async fn note_etag(&self, id: &str, folder: Option<&str>) -> Result<Option<String>> {
+        match self
+            .propfind_text(&self.note_json_url(folder, id), "0")
+            .await
+        {
+            Ok(text) => Ok(parse_note_etags(&text).remove(&id.to_lowercase())),
+            Err(AppError::FolderNotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Server-ETags aller `{uuid}.json` in **einem** Ordner (`None` = Root).
@@ -1266,6 +1265,27 @@ fn decode_href(href: &str) -> String {
 /// (Android-Parität; Koofr schickt Ordner ohne `/` am Ende).
 fn is_collection(block: &str, href: &str) -> bool {
     href.ends_with('/') || COLLECTION_PATTERN.is_match(block)
+}
+
+/// Notizdateien aus der PROPFIND-Antwort auf `folder`.
+fn note_files(text: &str, folder: Option<&str>) -> Vec<NoteFile> {
+    let mut etags = parse_note_etags(text);
+    let decoded = urlencoding::decode(text).unwrap_or_else(|_| text.into());
+    let mut files: Vec<NoteFile> = Vec::new();
+    for cap in UUID_PATTERN
+        .captures_iter(&decoded)
+        .chain(UUID_PATTERN.captures_iter(text))
+    {
+        let id = cap[1].to_lowercase();
+        if !files.iter().any(|f| f.id == id) {
+            files.push(NoteFile {
+                etag: etags.remove(&id),
+                folder: folder.map(str::to_owned),
+                id,
+            });
+        }
+    }
+    files
 }
 
 /// Sammelt `{uuid}.json` → ETag aus den Response-Blöcken einer PROPFIND-Antwort.

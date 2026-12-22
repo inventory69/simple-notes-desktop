@@ -55,7 +55,7 @@ impl Dav {
     }
 
     fn propfind(&self, path: &str) -> ResponseTemplate {
-        if !self.dirs.contains(path) {
+        if !self.dirs.contains(path) && !self.files.contains_key(path) {
             return ResponseTemplate::new(404);
         }
         let mut xml =
@@ -2067,6 +2067,139 @@ async fn a_moved_note_exists_exactly_once_on_every_side() {
     b.sync().await;
     assert_eq!(b.get(&id).folder_name.as_deref(), Some("Büro & Co"));
     assert!(b.get(&id).trashed_at.is_none());
+}
+
+/// Die alte Datei verschwindet im selben Lauf, nicht erst beim nächsten.
+#[tokio::test]
+async fn a_move_leaves_no_second_file_behind() {
+    let (server, a, _b, id) = shared_note(None).await;
+    a.create_folder("Work", false).await;
+    a.move_to(&id, Some("Work")).await;
+    a.sync().await;
+    assert_eq!(server.notes(), [format!("/notes/Work/{id}.json")]);
+    server.take_writes();
+    a.sync().await;
+    assert_eq!(server.take_writes(), Vec::<String>::new());
+}
+
+/// B verschiebt und ändert, A ändert dieselbe Notiz am alten Platz. Wer zuletzt geschrieben hat und
+/// wer zuerst synct, darf nichts daran ändern, dass beide Texte erhalten bleiben.
+#[tokio::test]
+async fn a_moved_note_changed_on_both_devices_is_a_conflict_and_loses_nothing() {
+    for (a_edits_last, a_syncs_first) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let case = format!("a_edits_last={a_edits_last} a_syncs_first={a_syncs_first}");
+        let (server, a, b, id) = shared_note(None).await;
+        if !a_edits_last {
+            a.edit(&id, "from a").await;
+        }
+        b.create_folder("Work", false).await;
+        b.edit(&id, "from b").await;
+        b.move_to(&id, Some("Work")).await;
+        if a_edits_last {
+            a.edit(&id, "from a").await;
+        }
+        let (first, second) = if a_syncs_first { (&a, &b) } else { (&b, &a) };
+        for _ in 0..2 {
+            first.sync().await;
+            second.sync().await;
+        }
+
+        let loser = second.get(&id);
+        assert_eq!(loser.sync_status, SyncStatus::Conflict, "{case}");
+        let (mine, theirs) = if a_syncs_first {
+            ("from b", "from a")
+        } else {
+            ("from a", "from b")
+        };
+        assert_eq!(loser.content, mine, "{case}");
+        assert_eq!(first.get(&id).content, theirs, "{case}");
+
+        second.resolve(&id, "keep_mine").await.unwrap();
+        second.sync().await;
+        first.sync().await;
+        assert_eq!(server.notes().len(), 1, "{case}");
+        for device in [&a, &b] {
+            assert_eq!(device.get(&id).content, mine, "{case}");
+            assert_eq!(device.get(&id).sync_status, SyncStatus::Synced, "{case}");
+            assert_eq!(device.get(&id).folder_name, loser.folder_name, "{case}");
+        }
+    }
+}
+
+/// Dasselbe, wenn die fremde Änderung am alten Platz ankommt, während das Verschieben läuft.
+#[tokio::test]
+async fn an_edit_arriving_at_the_old_place_during_the_move_is_not_deleted() {
+    for resolution in ["keep_mine", "use_server"] {
+        let (server, a, b, id) = shared_note(None).await;
+        b.create_folder("Work", false).await;
+        b.edit(&id, "from b").await;
+        b.move_to(&id, Some("Work")).await;
+        let old = format!("/notes/{id}.json");
+        let mut foreign = a.get(&id);
+        foreign.content = "from a".to_string();
+        foreign.updated_at += 1;
+        let (path, body) = (old.clone(), serde_json::to_vec(&foreign).unwrap());
+        server.dav().during_put = Some(Box::new(move |dav| {
+            dav.put(&path, body);
+        }));
+        b.sync().await;
+
+        assert_eq!(server.note_at(&old).content, "from a", "{resolution}");
+        assert_eq!(b.get(&id).sync_status, SyncStatus::Conflict);
+        assert_eq!(b.get(&id).content, "from b");
+        let theirs = crate::get_server_version(id.clone(), b.handle(), b.app.state());
+        assert_eq!(theirs.await.unwrap().content, "from a");
+
+        b.resolve(&id, resolution).await.unwrap();
+        b.sync().await;
+        a.sync().await;
+        let (text, place) = match resolution {
+            "keep_mine" => ("from b", format!("/notes/Work/{id}.json")),
+            _ => ("from a", old),
+        };
+        assert_eq!(server.notes(), [place]);
+        assert_eq!(b.get(&id).sync_status, SyncStatus::Synced);
+        for device in [&a, &b] {
+            assert_eq!(device.get(&id).content, text, "{resolution}");
+        }
+    }
+}
+
+/// Liegt die alte Datei noch da (Aufräumen gescheitert, oder ein Gerät räumt später auf), gilt die
+/// neue, und niemand sieht einen Konflikt, den es nicht gibt.
+#[tokio::test]
+async fn a_leftover_of_a_move_is_neither_used_nor_a_conflict() {
+    let (server, a, b, id) = shared_note(None).await;
+    // Diese Fassung sieht A nie: sie ist für A unbekannt, aber überholt.
+    b.edit(&id, "first").await;
+    b.sync().await;
+    b.create_folder("Work", false).await;
+    b.edit(&id, "moved").await;
+    b.move_to(&id, Some("Work")).await;
+    server.fail(&format!("DELETE /notes/{id}.json"), 500);
+    b.sync().await;
+    assert_eq!(server.notes().len(), 2);
+
+    a.sync().await;
+    assert_eq!(a.get(&id).content, "moved");
+    assert_eq!(a.get(&id).folder_name.as_deref(), Some("Work"));
+    a.edit(&id, "edited by a").await;
+    assert_eq!(a.sync().await.conflicts_detected, 0);
+    b.sync().await;
+    assert_eq!(b.get(&id).content, "edited by a");
+    b.edit(&id, "edited by b").await;
+    assert_eq!(b.sync().await.conflicts_detected, 0);
+
+    server.recover();
+    b.sync().await;
+    a.sync().await;
+    assert_eq!(server.notes(), [format!("/notes/Work/{id}.json")]);
+    for device in [&a, &b] {
+        assert_eq!(device.get(&id).content, "edited by b");
+        assert_eq!(device.get(&id).sync_status, SyncStatus::Synced);
+    }
 }
 
 #[tokio::test]

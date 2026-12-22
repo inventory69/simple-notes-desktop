@@ -9,7 +9,7 @@ use crate::local_store;
 use crate::models::{Note, SyncStatus};
 use crate::store::StoreExt;
 use crate::sync_queue;
-use crate::webdav::WebDavClient;
+use crate::webdav::{etags_match, Listing, NoteFile, WebDavClient};
 
 const SYNC_STORE: &str = "sync_state.json";
 const KEY_NOTE_CACHE: &str = "note_cache";
@@ -318,17 +318,19 @@ fn save_last_sync_at(app: &AppHandle<impl Runtime>, ts: i64) {
 
 // ── Sync-Logik ───────────────────────────────────────────────────────────────
 
-/// Ergebnis von PROPFIND + GET je UUID.
+/// Ergebnis von PROPFIND + GET je Notizdatei.
+#[derive(Default)]
 struct ServerNotes {
-    /// Nur die erfolgreich geladenen.
-    notes: Vec<Note>,
-    /// **Alle** IDs aus dem Listing, unabhängig davon, ob der einzelne GET geklappt hat.
+    /// **Alle** Dateien aus dem Listing, unabhängig davon, ob der einzelne GET geklappt hat.
     /// Löscherkennung MUSS hiergegen prüfen, nicht gegen `notes`: ein einzelner GET-Timeout darf
     /// eine Notiz nicht als serverseitig gelöscht erscheinen lassen (das war die wahrscheinlichste
     /// Ursache für den Datenverlust in #128 — der Desktop GETtet bei jedem Sync jede Notiz einzeln).
-    ids: HashSet<String>,
-    /// Server-ETags aus demselben Listing (kein Extra-Request).
-    etags: HashMap<String, String>,
+    listing: Listing,
+    /// Nur die erfolgreich geladenen, mit ihrem ETag aus dem Listing. Je Notiz die neueste Datei:
+    /// Eine verschobene liegt kurz an zwei Plätzen.
+    notes: Vec<(Note, Option<String>)>,
+    /// Die älteren Dateien solcher Notizen.
+    outdated: Vec<(Note, Option<String>)>,
     /// `false`, wenn das Ordner-Listing lückenhaft war oder ein GET am Netz oder Server scheiterte —
     /// in dem Fall bricht `run_sync` die Löscherkennung für diesen Zyklus komplett ab.
     complete: bool,
@@ -338,27 +340,36 @@ struct ServerNotes {
 }
 
 async fn fetch_server_notes(client: &WebDavClient) -> crate::error::Result<ServerNotes> {
-    let (locations, etags, complete) = client.list_notes_with_folders().await?;
+    let listing = client.list_notes_with_folders().await?;
     let mut server = ServerNotes {
-        notes: Vec::new(),
-        ids: locations.iter().map(|(id, _)| id.clone()).collect(),
-        etags,
-        complete,
-        unreadable: Vec::new(),
+        complete: listing.failed.is_empty(),
+        ..Default::default()
     };
-    for (id, folder) in locations {
-        match client.get_note(&id, folder.as_deref()).await {
-            Ok(note) => server.notes.push(note),
+    let mut place: HashMap<&str, usize> = HashMap::new();
+    for file in &listing.files {
+        let mut copy = match client.get_note(&file.id, file.folder.as_deref()).await {
+            Ok(note) => (note, file.etag.clone()),
             Err(e) => {
-                eprintln!("[sync] get_note {} fehlgeschlagen: {}", id, e);
+                eprintln!("[sync] get_note {} fehlgeschlagen: {}", file.id, e);
                 if matches!(e, AppError::Crypto(_) | AppError::ParseError(_)) {
-                    server.unreadable.push(id);
+                    server.unreadable.push(file.id.clone());
                 } else {
                     server.complete = false;
                 }
+                continue;
             }
+        };
+        let Some(&i) = place.get(file.id.as_str()) else {
+            place.insert(&file.id, server.notes.len());
+            server.notes.push(copy);
+            continue;
+        };
+        if copy.0.updated_at >= server.notes[i].0.updated_at {
+            std::mem::swap(&mut copy, &mut server.notes[i]);
         }
+        server.outdated.push(copy);
     }
+    server.listing = listing;
     Ok(server)
 }
 
@@ -421,117 +432,72 @@ fn should_adopt_server(
 ) -> bool {
     local.sync_status == SyncStatus::Synced
         && server_updated_at != local.updated_at
-        && !crate::webdav::etags_match(server_etag, cached_etag)
+        && !etags_match(server_etag, cached_etag)
 }
 
-/// Server-Stand der Ordner, in die hochgeladen werden soll (Android-Parität `ServerSnapshot`).
-#[derive(Default)]
-struct ServerSnapshot {
-    /// (Ordner, note_id) → ETag auf dem Server. Nach Ordner getrennt, weil eine verschobene
-    /// Notiz bis zum Move-Cleanup in beiden Ordnern liegt — es zählt nur die Kopie am Zielpfad.
-    etags: HashMap<(Option<String>, String), String>,
-    /// Ordner, deren PROPFIND **erfolgreich** war (`None` = Root). Nur für diese darf aus
-    /// „ID fehlt im Snapshot" auf „existiert serverseitig nicht" geschlossen werden.
-    listed_folders: HashSet<Option<String>>,
-    /// Verschlüsseltes Layout: alle Notizen liegen in der Wurzel, ihr Ordner ist kein Pfad.
-    flat: bool,
-}
-
-impl ServerSnapshot {
-    /// Server-Verzeichnis der Notiz (`None` = Root).
-    fn dir_of(&self, note: &Note) -> Option<String> {
-        note.folder_name.clone().filter(|_| !self.flat)
-    }
-
-    /// Server-ETag der Datei am aktuellen Pfad der Notiz.
-    fn etag_of(&self, note: &Note) -> Option<&String> {
-        self.etags.get(&(self.dir_of(note), note.id.clone()))
-    }
-
-    /// Sicher bekannt, dass die Datei am aktuellen Pfad der Notiz fehlt (Ordner gelistet,
-    /// Datei nicht drin) — z.B. nach Verschieben oder Ordner-Umbenennung.
-    fn lacks(&self, note: &Note) -> bool {
-        self.listed_folders.contains(&self.dir_of(note)) && self.etag_of(note).is_none()
-    }
-}
-
-/// Holt die aktuellen Server-ETags der Ordner, in denen etwas hochzuladen ist
-/// (Android-Parität `NoteUploader.fetchServerSnapshot`).
+/// Der Server direkt vor dem Hochladen (Android-Parität `ServerSnapshot`).
 ///
 /// Der eigentliche Schutz gegen „wer als Zweiter synct, gewinnt" — und zwar serverunabhängig:
 /// `If-Match` wertet der empfohlene Server (hacdias/webdav) beim PUT gar nicht aus. Der
 /// Vergleich muss deshalb hier passieren, mit Daten, die jeder WebDAV-Server liefert.
-///
-/// Kosten: ein PROPFIND je Ordner, der eine hochzuladende Notiz **mit** ETag-Basis enthält.
-/// Ein Leerlauf-Sync und ein Erst-Upload lauter neuer Notizen lösen gar keinen aus.
-async fn fetch_server_snapshot(
-    client: &WebDavClient,
-    to_upload: &[Note],
-    etags: &HashMap<String, String>,
-) -> ServerSnapshot {
-    let mut snapshot = ServerSnapshot {
-        flat: client.encrypted(),
-        ..Default::default()
-    };
-    let folders: HashSet<Option<String>> = to_upload
-        .iter()
-        .filter(|n| etags.get(&n.id).is_some_and(|e| !e.trim().is_empty()))
-        .map(|n| snapshot.dir_of(n))
-        .collect();
-
-    for folder in folders {
-        match client.list_note_etags(folder.as_deref()).await {
-            Ok(m) => {
-                snapshot
-                    .etags
-                    .extend(m.into_iter().map(|(id, e)| ((folder.clone(), id), e)));
-                snapshot.listed_folders.insert(folder);
-            }
-            // Ein fehlgeschlagenes Listing darf niemals einen Upload blockieren: der Ordner
-            // landet nicht in `listed_folders`, damit fällt jedes Urteil über ihn weg.
-            Err(e) => eprintln!(
-                "[sync] Pre-Upload-Listing für Ordner {:?} fehlgeschlagen: {}",
-                folder, e
-            ),
-        }
-    }
-    snapshot
+struct ServerSnapshot {
+    listing: Listing,
+    /// ETags überholter Dateien, siehe [`ServerNotes::outdated`].
+    outdated: Vec<String>,
 }
 
-/// Steht auf dem Server eine Fassung, die diese Änderung nicht kennt?
-///
-/// Nur dann `true`, wenn das sicher entscheidbar ist. Jeder Zweifelsfall lässt den Upload laufen
-/// wie bisher — ein blockierter Upload wäre schlimmer als der fehlende Schutz.
-/// **Diese Richtung nicht umdrehen.**
-fn is_stale_against_server(
-    note: &Note,
-    cached_etag: Option<&str>,
-    snapshot: &ServerSnapshot,
-) -> bool {
-    // Ohne ETag-Basis gibt es keinen Bezugspunkt: neue Notiz, oder die Basis wurde verworfen.
-    let Some(cached) = cached_etag.map(str::trim).filter(|e| !e.is_empty()) else {
-        return false;
-    };
-    // Ordner nicht (erfolgreich) gelistet → kein Urteil.
-    if !snapshot.listed_folders.contains(&snapshot.dir_of(note)) {
-        return false;
+impl ServerSnapshot {
+    /// Steht auf dem Server eine Fassung, die diese Änderung nicht kennt? Auch in einem anderen Ordner:
+    /// Dort liegt sie, wenn eine Seite verschoben hat. Eine überholte Datei zählt nicht, sie ist der
+    /// Rest eines Verschiebens.
+    ///
+    /// Nur dann `true`, wenn das sicher entscheidbar ist. Jeder Zweifelsfall lässt den Upload laufen
+    /// wie bisher — ein blockierter Upload wäre schlimmer als der fehlende Schutz.
+    /// **Diese Richtung nicht umdrehen.**
+    fn has_foreign_edit(&self, id: &str, cached_etag: Option<&str>) -> bool {
+        // Ohne ETag-Basis gibt es keinen Bezugspunkt: neue Notiz, oder die Basis wurde verworfen.
+        let Some(cached) = cached_etag.filter(|e| !e.trim().is_empty()) else {
+            return false;
+        };
+        self.listing
+            .files_of(id)
+            .filter_map(|f| f.etag.as_deref())
+            .any(|etag| {
+                !etags_match(Some(etag), Some(cached))
+                    && !self
+                        .outdated
+                        .iter()
+                        .any(|o| etags_match(Some(o), Some(etag)))
+            })
     }
-    // Datei serverseitig nicht vorhanden → es gibt nichts zu überschreiben.
-    let Some(server) = snapshot.etag_of(note) else {
-        return false;
-    };
-    !crate::webdav::etags_match(Some(server), Some(cached))
+
+    /// Die übrigen Dateien der Notiz, die der Upload nach `dir` ersetzt: die eigene alte nach dem
+    /// Verschieben, oder ohne Basis („Meine behalten") alle.
+    fn replaced_files(
+        &self,
+        id: &str,
+        dir: Option<&str>,
+        cached_etag: Option<&str>,
+    ) -> Vec<NoteFile> {
+        self.listing
+            .files_of(id)
+            .filter(|f| f.folder.as_deref() != dir && f.etag.is_some())
+            .filter(|f| cached_etag.is_none() || etags_match(f.etag.as_deref(), cached_etag))
+            .cloned()
+            .collect()
+    }
 }
 
 /// Lokale Fassung behalten und als Konflikt markieren — der Nutzer entscheidet
 /// (`resolve_conflict`). Es wird **nichts** hochgeladen.
-fn mark_upload_conflict(
+pub fn mark_upload_conflict(
     app: &AppHandle<impl Runtime>,
     note: &Note,
     summary: &mut SyncSummary,
     why: &str,
 ) {
-    let mut c = note.clone();
+    // Frisch gelesen: Seit dem Start des Laufs kann der Nutzer weitergeschrieben haben.
+    let mut c = local_store::get_note(app, &note.id).unwrap_or_else(|| note.clone());
     c.sync_status = SyncStatus::Conflict;
     local_store::put_note(app, &c);
     summary.conflicts_detected += 1;
@@ -603,16 +569,17 @@ pub async fn run_sync(
     };
 
     // 1. Offline-Queue abarbeiten (ausstehende Löschungen + Move-Cleanups + Ordner-Tombstones)
-    sync_queue::drain_sync_queue(client, app, device_id, retention_ms).await;
+    sync_queue::drain_deletions(client, app, device_id, retention_ms, &mut summary).await;
+    sync_queue::drain_folder_tombstones(client, app).await;
 
     // 2. Ordner-Sync
     sync_folders(client, app, write_markdown).await;
 
     // 3. Server-Notizen abrufen
     let ServerNotes {
+        listing,
         notes: server_notes,
-        ids: server_ids,
-        etags: server_etags,
+        outdated,
         complete: listing_complete,
         unreadable,
     } = match fetch_server_notes(client).await {
@@ -633,6 +600,8 @@ pub async fn run_sync(
             return summary;
         }
     };
+
+    let server_ids: HashSet<String> = listing.files.iter().map(|f| f.id.clone()).collect();
 
     if client.encrypted() {
         record_undecryptable(app, &unreadable);
@@ -712,7 +681,7 @@ pub async fn run_sync(
     }
 
     // 4. Download / LWW-Merge → in local_store schreiben
-    for sn in &server_notes {
+    for (sn, server_etag) in &server_notes {
         if sn
             .folder_name
             .as_deref()
@@ -721,7 +690,7 @@ pub async fn run_sync(
         {
             continue;
         }
-        let server_etag = server_etags.get(&sn.id).map(String::as_str);
+        let server_etag = server_etag.as_deref();
         let cached_etag = bases.etags.get(&sn.id).map(String::as_str);
         match local_store::get_note(app, &sn.id) {
             None => {
@@ -940,25 +909,47 @@ pub async fn run_sync(
             !skip && matches!(n.sync_status, SyncStatus::Pending | SyncStatus::LocalOnly)
         })
         .collect();
-    let snapshot = fetch_server_snapshot(client, &to_upload, &bases.etags).await;
+    // Seit dem Listing oben sind alle Notizen gelesen, das dauert: noch einmal nachsehen. Ein
+    // Leerlauf-Sync und lauter neue Notizen brauchen das nicht. Ist es lückenhaft, gilt das erste.
+    let fresh = if to_upload.iter().any(|n| bases.etags.contains_key(&n.id)) {
+        let listed = client.list_notes_with_folders().await;
+        listed
+            .inspect_err(|e| eprintln!("[sync] Listing vor dem Upload fehlgeschlagen: {}", e))
+            .ok()
+            .filter(|l| l.failed.is_empty())
+    } else {
+        None
+    };
+    let snapshot = ServerSnapshot {
+        listing: fresh.unwrap_or(listing),
+        outdated: outdated
+            .iter()
+            .filter_map(|(_, etag)| etag.clone())
+            .collect(),
+    };
 
     let mut uploaded_ids: Vec<String> = Vec::new();
     let mut without_put_etag: Vec<(String, Option<String>)> = Vec::new();
     for n in to_upload {
-        let cached_etag = bases.etags.get(&n.id).map(String::as_str);
-        if is_stale_against_server(&n, cached_etag, &snapshot) {
+        let cached_etag = bases.etags.get(&n.id).cloned();
+        let cached_etag = cached_etag.as_deref();
+        if snapshot.has_foreign_edit(&n.id, cached_etag) {
             mark_upload_conflict(app, &n, &mut summary, "server_etag_changed");
             continue;
         }
+        let dir = client.server_folder(n.folder_name.as_deref());
         // Datei fehlt am Zielpfad (verschoben, Ordner umbenannt): den alten ETag als If-Match
         // lehnen Apache und sabre/dav (Nextcloud) mit 412 ab (Android-Parität).
-        let if_match = cached_etag.filter(|_| !snapshot.lacks(&n));
+        let if_match = cached_etag.filter(|_| !snapshot.listing.lacks(&n.id, dir));
         match client.save_note(&n, write_markdown, if_match).await {
             Ok(put_etag) => {
+                // Vor dem Status: Die Notiz liegt jetzt an zwei Plätzen, bis Schritt 6.5 aufräumt.
+                let replaced = snapshot.replaced_files(&n.id, dir, cached_etag);
+                sync_queue::enqueue_outdated_files(app, &replaced);
                 local_store::mark_synced_if_unchanged(app, &n.id, n.updated_at);
                 // Kein ETag in der PUT-Antwort: das Listing nach der Schleife holt ihn nach.
                 if put_etag.is_none() {
-                    without_put_etag.push((n.id.clone(), snapshot.dir_of(&n)));
+                    without_put_etag.push((n.id.clone(), dir.map(str::to_string)));
                 }
                 bases.set(&n, put_etag);
                 uploaded_ids.push(n.id.clone());
@@ -1012,6 +1003,9 @@ pub async fn run_sync(
         client.remove_deletions(&uploaded_ids).await;
     }
 
+    // 6.5 Die alten Dateien verschobener Notizen, sobald die neuen oben sind.
+    sync_queue::drain_deletions(client, app, device_id, retention_ms, &mut summary).await;
+
     // 7. Asset-Download + GC: fehlende referenzierte Assets nachladen (Referenzmenge aus dem
     // frisch gemergten Korpus), dann unreferenzierte Assets lokal + (guarded) remote aufräumen.
     let final_notes = local_store::list_notes(app);
@@ -1050,7 +1044,12 @@ pub async fn run_sync(
         && !asset_download_had_errors;
     // Was nur die Server-Fassung zeigt, ist auch in Gebrauch: Notizen in einem hier nur-lokalen
     // Ordner und die andere Seite eines offenen Konflikts.
-    let mut in_use = crate::assets::extract_all_referenced(&server_notes);
+    let on_server: Vec<Note> = server_notes
+        .into_iter()
+        .chain(outdated)
+        .map(|(n, _)| n)
+        .collect();
+    let mut in_use = crate::assets::extract_all_referenced(&on_server);
     in_use.extend(referenced_final);
     let local_mtimes_final = crate::assets::list_local(app).unwrap_or_default();
     let (local_to_delete, remote_to_delete) = crate::assets::compute_gc_targets(
@@ -1152,73 +1151,72 @@ mod tests {
         n
     }
 
-    fn snapshot_with(note: &Note, server_etag: Option<&str>) -> ServerSnapshot {
-        let mut snap = ServerSnapshot::default();
-        snap.listed_folders.insert(note.folder_name.clone());
-        if let Some(e) = server_etag {
-            snap.etags
-                .insert((note.folder_name.clone(), note.id.clone()), e.to_string());
+    /// `(Ordner, ETag)` je Datei der Notiz `n`.
+    fn snapshot_with(files: &[(Option<&str>, &str)]) -> ServerSnapshot {
+        let files = files.iter().map(|(folder, etag)| NoteFile {
+            id: "n".to_string(),
+            folder: folder.map(str::to_string),
+            etag: Some(etag.to_string()),
+        });
+        ServerSnapshot {
+            listing: Listing {
+                files: files.collect(),
+                failed: Vec::new(),
+            },
+            outdated: Vec::new(),
         }
-        snap
     }
 
     #[test]
-    fn test_stale_without_cached_etag_is_no_conflict() {
+    fn test_foreign_edit_needs_a_base() {
         // Neue Notiz oder verworfene Basis → kein Bezugspunkt, Upload läuft.
-        let n = note_with(SyncStatus::Pending, None);
-        let snap = snapshot_with(&n, Some("\"server\""));
-        assert!(!is_stale_against_server(&n, None, &snap));
-        assert!(!is_stale_against_server(&n, Some("  "), &snap));
+        let snap = snapshot_with(&[(None, "\"server\"")]);
+        assert!(!snap.has_foreign_edit("n", None));
+        assert!(!snap.has_foreign_edit("n", Some("  ")));
+        // Auf dem Server nicht vorhanden → es gibt nichts zu überschreiben.
+        assert!(!snap.has_foreign_edit("other", Some("\"old\"")));
     }
 
     #[test]
-    fn test_stale_unlisted_folder_is_no_conflict() {
-        // Listing des Ordners fehlgeschlagen → kein Urteil, Upload läuft.
-        let n = note_with(SyncStatus::Pending, Some("Work"));
-        let snap = ServerSnapshot::default();
-        assert!(!is_stale_against_server(&n, Some("\"old\""), &snap));
-    }
-
-    #[test]
-    fn test_stale_missing_on_server_is_no_conflict() {
-        // Ordner gelistet, Datei nicht vorhanden → es gibt nichts zu überschreiben.
-        let n = note_with(SyncStatus::Pending, Some("Work"));
-        let snap = snapshot_with(&n, None);
-        assert!(!is_stale_against_server(&n, Some("\"old\""), &snap));
-    }
-
-    #[test]
-    fn test_stale_same_etag_is_no_conflict() {
+    fn test_foreign_edit_compares_etags() {
         // Formattoleranz: PUT-Header vs. PROPFIND-getetag darf keinen Phantom-Konflikt geben.
-        let n = note_with(SyncStatus::Pending, None);
-        let snap = snapshot_with(&n, Some("W/\"abc\""));
-        assert!(!is_stale_against_server(&n, Some("\"abc\""), &snap));
+        let snap = snapshot_with(&[(None, "W/\"abc\"")]);
+        assert!(!snap.has_foreign_edit("n", Some("\"abc\"")));
+        assert!(snap.has_foreign_edit("n", Some("\"old\"")));
     }
 
     #[test]
-    fn test_stale_changed_etag_is_conflict() {
-        let n = note_with(SyncStatus::Pending, Some("Work"));
-        let snap = snapshot_with(&n, Some("\"new\""));
-        assert!(is_stale_against_server(&n, Some("\"old\""), &snap));
+    fn test_foreign_edit_in_another_folder() {
+        let mut snap = snapshot_with(&[(None, "\"base\""), (Some("Work"), "\"x\"")]);
+        assert!(snap.has_foreign_edit("n", Some("\"base\"")));
+        // Überholt: der Rest eines Verschiebens.
+        snap.outdated.push("\"x\"".to_string());
+        assert!(!snap.has_foreign_edit("n", Some("\"base\"")));
     }
 
     #[test]
-    fn test_moved_note_lacks_file_at_new_path() {
-        // Alte Kopie noch in „Old" gelistet, Zielordner „New" ohne Datei → kein If-Match, kein
-        // Konflikt; die alte Kopie darf nicht als Datei am Zielpfad durchgehen.
-        let n = note_with(SyncStatus::Pending, Some("New"));
-        let mut snap = snapshot_with(&n, None);
-        snap.listed_folders.insert(Some("Old".to_string()));
-        snap.etags.insert(
-            (Some("Old".to_string()), n.id.clone()),
-            "\"old\"".to_string(),
-        );
-        assert!(snap.lacks(&n));
-        assert!(!is_stale_against_server(&n, Some("\"old\""), &snap));
-        // Unbekannter Zielordner → kein Urteil, If-Match bleibt.
-        assert!(!ServerSnapshot::default().lacks(&n));
-        // Datei am Zielpfad vorhanden → If-Match bleibt.
-        assert!(!snapshot_with(&n, Some("\"x\"")).lacks(&n));
+    fn test_replaced_files_after_a_move() {
+        let snap = snapshot_with(&[(Some("Old"), "\"base\""), (Some("Other"), "\"x\"")]);
+        // Am Zielpfad fehlt die Datei → kein If-Match, die alte wird aufgeräumt, eine fremde nicht.
+        assert!(snap.listing.lacks("n", Some("New")));
+        let folders = |cached| {
+            let files = snap.replaced_files("n", Some("New"), cached);
+            files
+                .into_iter()
+                .filter_map(|f| f.folder)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(folders(Some("\"base\"")), ["Old"]);
+        // „Meine behalten" verwirft die Basis und ersetzt alle.
+        assert_eq!(folders(None), ["Old", "Other"]);
+    }
+
+    #[test]
+    fn test_unlisted_folder_is_no_statement() {
+        let mut snap = snapshot_with(&[]);
+        snap.listing.failed.push("Work".to_string());
+        assert!(!snap.listing.lacks("n", Some("Work")));
+        assert!(!snap.has_foreign_edit("n", Some("\"old\"")));
     }
 
     #[test]

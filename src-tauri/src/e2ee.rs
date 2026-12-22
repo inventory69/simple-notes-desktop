@@ -8,7 +8,7 @@ use crate::error::{AppError, Result};
 use crate::folders::same_name;
 use crate::models::{DeletionLedger, DeletionRecord, Note, SyncStatus};
 use crate::store::replace_file;
-use crate::webdav::{etags_match, WebDavClient};
+use crate::webdav::{etags_match, NoteFile, WebDavClient};
 use crate::{local_store, sync_engine, sync_queue};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -303,10 +303,14 @@ async fn read_all(target: &WebDavClient) -> Result<Copies> {
         notes: HashMap::new(),
         unreadable: HashSet::new(),
     };
-    for (id, folder) in list_all(target).await? {
+    for NoteFile { id, folder, .. } in list_all(target).await? {
         match target.get_note_with_etag(&id, folder.as_deref()).await {
+            // Halb verschoben liegt sie an zwei Plätzen, dann gilt die neuere.
             Ok((note, etag)) => {
-                copies.notes.insert(id, (note, etag));
+                let known = copies.notes.get(&id);
+                if known.is_none_or(|(n, _)| n.updated_at <= note.updated_at) {
+                    copies.notes.insert(id, (note, etag));
+                }
             }
             Err(AppError::Crypto(_) | AppError::ParseError(_)) => {
                 copies.unreadable.insert(id);
@@ -317,11 +321,12 @@ async fn read_all(target: &WebDavClient) -> Result<Copies> {
     Ok(copies)
 }
 
-async fn list_all(target: &WebDavClient) -> Result<Vec<(String, Option<String>)>> {
-    match target.list_notes_with_folders().await? {
-        (places, _, true) => Ok(places),
-        _ => Err(AppError::WebDav("Folder listing is incomplete".to_string())),
+async fn list_all(target: &WebDavClient) -> Result<Vec<NoteFile>> {
+    let listing = target.list_notes_with_folders().await?;
+    if !listing.failed.is_empty() {
+        return Err(AppError::WebDav("Folder listing is incomplete".to_string()));
     }
+    Ok(listing.files)
 }
 
 /// Gemeinsame Texte, die [`sync_engine::Bases`] noch nicht kennt, weil der Desktop beim Update auf
@@ -353,7 +358,7 @@ async fn shared_texts(
         Err(AppError::FolderNotFound(_)) => return Ok(texts),
         places => places?,
     };
-    for (id, folder) in places {
+    for NoteFile { id, folder, .. } in places {
         let Some(etag) = wanted.get(&id) else {
             continue;
         };
