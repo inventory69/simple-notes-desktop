@@ -72,6 +72,10 @@ describe('while encryption is being turned on', () => {
         'The username or password is wrong. Enter the current password under Connection, then choose Connect.',
       ],
       [
+        'WebDAV error: PUT http://nas/notes-e2ee-assets/a.png: 423 Locked',
+        'The server has locked a file. This continues by itself in a few minutes.',
+      ],
+      [
         'WebDAV error: PUT http://nas/notes-e2ee/a.json: 507 Insufficient Storage',
         'The server has no space left. The encrypted copy needs as much space again as your notes and images. Free some space, then continue, or cancel.',
       ],
@@ -217,6 +221,10 @@ describe('while encryption is being turned off', () => {
       [
         'Invalid credentials',
         'The username or password is wrong. Enter the current password under Connection, then try again.',
+      ],
+      [
+        'WebDAV error: PUT http://nas/notes-assets/a.png: 423 Locked',
+        'The server has locked a file. Try again in a few minutes.',
       ],
       [
         'WebDAV error: PUT http://nas/notes/a.json: 507 Insufficient Storage',

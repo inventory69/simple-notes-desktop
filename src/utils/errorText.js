@@ -14,6 +14,8 @@ export function errorText(error) {
   if (/os error (28|112)\b/.test(text)) return 'The disk is full.';
   if (text.startsWith('Storage error')) return 'The app cannot write to its data folder.';
   if (/[:(] ?507 /.test(text)) return 'The server has no space left.';
+  // Nextcloud hält eine Datei nach einem abgerissenen Upload noch einige Minuten gesperrt
+  if (/[:(] ?423 /.test(text)) return 'The server has locked a file.';
   const redirect = REDIRECT.exec(text);
   if (redirect) return `The server redirects to ${redirect[1]}.`;
   return /[.!?]$/.test(text) ? text : `${text}.`;

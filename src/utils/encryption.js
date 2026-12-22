@@ -25,6 +25,7 @@ const REMEDIES = [
     'Enter the current password under Connection, then choose Connect.',
     'Enter the current password under Connection, then try again.',
   ],
+  [/^The server has locked a file/, 'This continues by itself in a few minutes.', 'Try again in a few minutes.'],
   [
     /^The server has no space left/,
     'The encrypted copy needs as much space again as your notes and images. Free some space, then continue, or cancel.',

@@ -11,6 +11,7 @@ it('turns errors of the backend into sentences', () => {
     ['Wrong passphrase or recovery code.', 'Wrong passphrase or recovery code.'],
     ['WebDAV error: PUT http://nas/notes-e2ee/a.json: 507 Insufficient Storage', 'The server has no space left.'],
     ['WebDAV error: PUT failed (507 Insufficient Storage)', 'The server has no space left.'],
+    ['WebDAV error: PUT http://nas/notes-e2ee-assets/a.png: 423 Locked', 'The server has locked a file.'],
     [
       'WebDAV error: GET e2ee.json: 301 Moved Permanently to https://nas.example/dav/notes-e2ee/e2ee.json',
       'The server redirects to https://nas.example/dav.',
