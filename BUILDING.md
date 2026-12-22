@@ -149,12 +149,12 @@ git push origin v0.1.0
 ```
 
 Dies startet automatisch:
-1. Build für alle Plattformen (Linux, macOS Intel/ARM, Windows)
+1. Build für Linux und Windows
 2. Erstellt einen Release-Draft mit allen Artifacts
 
 ### Workflow-Features
 
-- **Multi-Platform:** Baut für Linux, macOS (Intel + Apple Silicon), Windows
+- **Multi-Platform:** Baut für Linux (DEB, RPM, AppImage) und Windows (MSI, EXE)
 - **Caching:** pnpm store und Rust target werden gecached
 - **Auto-Release:** Bei Tags wird automatisch ein Release-Draft erstellt
 - **Artifact-Upload:** Bei manuellen Runs werden Artifacts 7 Tage gespeichert
@@ -165,17 +165,7 @@ Dies startet automatisch:
 
 ### Linux: AppImage startet nicht
 
-```bash
-# fuse2 installieren
-sudo pacman -S fuse2  # Arch
-sudo apt install libfuse2  # Debian/Ubuntu
-```
-
-### macOS: "App ist beschädigt"
-
-```bash
-xattr -cr "Simple Notes Desktop.app"
-```
+Es braucht `fusermount` aus dem Paket `fuse3`. Ohne FUSE startet es mit `--appimage-extract-and-run`.
 
 ### Windows: WebView2 fehlt
 
@@ -185,15 +175,11 @@ Lade den [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge
 
 ## Versionierung
 
-Die Version muss an **drei Stellen** konsistent sein:
-
-1. `package.json` → `"version": "0.1.0"`
-2. `src-tauri/tauri.conf.json` → `"version": "0.1.0"`
-3. `src-tauri/Cargo.toml` → `version = "0.1.0"`
+Die Version steht in fünf Dateien, `pnpm bump <Version>` ändert sie überall.
 
 Bei einem Release:
 ```bash
-# Version überall ändern, dann:
+pnpm bump 0.2.0
 git add -A
 git commit -m "chore: bump version to 0.2.0"
 git tag v0.2.0
