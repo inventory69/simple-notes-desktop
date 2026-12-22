@@ -15,7 +15,7 @@ export const SIZE_PRESETS = [
   { label: 'S', value: 25 },
   { label: 'M', value: 50 },
   { label: 'L', value: 75 },
-  { label: 'XL', value: 100 },
+  { label: 'Full', value: 100 },
 ];
 
 /** Matches `![alt](.assets/<name>)` image references (mirrors the Rust EXTRACT_REGEX). */

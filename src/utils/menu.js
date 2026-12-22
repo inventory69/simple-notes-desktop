@@ -24,6 +24,7 @@ function ensurePop() {
     if (!open) closedAt = performance.now();
   });
   pop.addEventListener('keydown', (e) => {
+    if (e.target.matches('input')) return; // dort bewegen die Pfeiltasten den Cursor
     const buttons = [...pop.querySelectorAll('button')];
     const i = buttons.indexOf(document.activeElement);
     const next = { ArrowDown: i + 1, ArrowRight: i + 1, ArrowUp: Math.max(i, 0) - 1, ArrowLeft: Math.max(i, 0) - 1 }[

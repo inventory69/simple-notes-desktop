@@ -36,6 +36,10 @@ export class NotesList {
     this.backBtn = document.getElementById('folder-back-btn');
     this.selectedId = null;
     this.onSelectCallback = null;
+    // Vor und nach jeder Aktion, die gespeicherte Notizen ändert (main.js: die offene Notiz abgleichen).
+    // beforeChange: false bricht die Aktion ab.
+    this.beforeChange = async () => true;
+    this.afterChange = async () => {};
 
     // F6: Multi-Select State
     this.selectionMode = false;
@@ -183,90 +187,48 @@ export class NotesList {
   }
 
   // F6: anheften, oder lösen wenn schon alle angeheftet sind
-  async pinSelected() {
-    if (this.selectedIds.size === 0) return;
-    const ids = this.getSelectedIds();
+  pinSelected() {
     const pinned = !this._selectedNotes().every((n) => n.isPinned);
-    try {
-      await noteService.pinNotes(ids, pinned);
-    } catch (e) {
-      console.error('[NotesList] pinSelected failed:', e);
-      await dialogService.error({ title: 'Pin Failed', message: e.message || 'Could not update notes.' });
-    }
-    this.exitSelectionMode();
+    return this._batch('Pin Failed', (ids) => noteService.pinNotes(ids, pinned));
   }
 
-  async archiveSelected() {
-    if (this.selectedIds.size === 0) return;
-    const ids = this.getSelectedIds();
-    try {
-      await noteService.archiveNotes(ids, true);
-    } catch (e) {
-      console.error('[NotesList] archiveSelected failed:', e);
-      await dialogService.error({ title: 'Archive Failed', message: e.message || 'Could not update notes.' });
-    }
-    this.exitSelectionMode();
+  archiveSelected() {
+    return this._batch('Archive Failed', (ids) => noteService.archiveNotes(ids, true));
   }
 
   // Farbe mehrerer Notizen setzen
-  colorSelected(onColored) {
+  colorSelected() {
     if (this.selectedIds.size === 0) return;
     const colors = this._selectedNotes().map((n) => n.color ?? null);
     const sharedColor = colors.every((c) => c === colors[0]) ? colors[0] : null;
-    pickColor(document.getElementById('batch-color-btn'), sharedColor, async (color) => {
-      const ids = this.getSelectedIds();
-      try {
-        await noteService.colorNotes(ids, color);
-        onColored(ids, color);
-      } catch (e) {
-        console.error('[NotesList] colorSelected failed:', e);
-        await dialogService.error({ title: 'Color Failed', message: e.message || 'Could not update notes.' });
-      }
-      this.exitSelectionMode();
-    });
+    pickColor(document.getElementById('batch-color-btn'), sharedColor, (color) =>
+      this._batch('Color Failed', (ids) => noteService.colorNotes(ids, color)),
+    );
   }
 
   // F6: Delete selected notes
   async deleteSelected() {
     const count = this.selectedIds.size;
-    if (count === 0) return;
-
-    const confirmed = await dialogService.confirmDeletion(count);
-    if (!confirmed) return;
-
-    const ids = this.getSelectedIds();
-    const results = await noteService.deleteNotes(ids);
-
-    if (results.failed.length > 0) {
+    if (count === 0 || !(await dialogService.confirmDeletion(count))) return;
+    await this._batch('Move to Trash Failed', async (ids) => {
+      const { success, failed } = await noteService.deleteNotes(ids);
+      if (failed.length === 0) return;
       await dialogService.warning({
         title: 'Partial Move to Trash',
-        message: `${results.success.length} notes moved to trash. ${results.failed.length} notes could not be moved.`,
+        message: `${success.length} notes moved to trash. ${failed.length} notes could not be moved.`,
       });
-    }
-
-    this.exitSelectionMode();
+    });
   }
 
   // Move selected notes to a folder
   async moveSelected() {
     if (this.selectedIds.size === 0) return;
-    const ids = this.getSelectedIds();
-    const folders = noteService.getFolders();
-
     const target = await dialogService.chooseFolder({
-      folders,
+      folders: noteService.getFolders(),
       currentFolder: noteService.getCurrentFolder(),
     });
-
     if (target === undefined) return; // cancelled
-
-    try {
-      await noteService.moveNotes(ids, target);
-    } catch (e) {
-      console.error('[NotesList] moveSelected failed:', e);
-      await dialogService.error({ title: 'Move Failed', message: e.message || 'Could not move notes.' });
-    }
-    this.exitSelectionMode();
+    await this._batch('Move Failed', (ids) => noteService.moveNotes(ids, target));
   }
 
   // F6: Notify parent about selection changes
@@ -388,17 +350,14 @@ export class NotesList {
 
     if (hit('.trash-empty-btn')) return this._emptyTrash();
 
-    // Papierkorb und Archiv haben eigene Knöpfe, ihre Einträge lassen sich nicht öffnen
     const item = hit('.note-item');
     if (!item) return;
     const { id } = item.dataset;
     const action = hit('[data-action]')?.dataset.action;
     if (action) return this._runAction(action, id);
-    if (item.classList.contains('trash-note-item')) return;
-
-    if (hit('.note-item-decide')) {
-      e.stopPropagation();
-      this.resolve(id);
+    // Papierkorb und Archiv: öffnen ja, Mehrfachauswahl nein
+    if (item.classList.contains('trash-note-item')) {
+      this.selectNote(id);
       return;
     }
 
@@ -418,20 +377,6 @@ export class NotesList {
     }
 
     this.selectNote(id);
-  }
-
-  /** Fragt, welche Fassung bleibt, ohne die Notiz zu öffnen. */
-  async resolve(id) {
-    const note = noteService.getNotes().find((n) => n.id === id);
-    const resolution = await dialogService.confirmConflictResolve({
-      isDeleted: note?.syncStatus === 'DELETED_ON_SERVER',
-    });
-    if (resolution === null) return;
-    try {
-      await noteService.resolveConflict(id, resolution);
-    } catch (err) {
-      await dialogService.error({ title: 'Resolve Failed', message: err.message || String(err) });
-    }
   }
 
   _onContextMenu(e) {
@@ -582,10 +527,20 @@ export class NotesList {
 
   async _try(title, run) {
     try {
+      if ((await this.beforeChange()) === false) return;
       await run();
     } catch (e) {
+      console.error(`[NotesList] ${title}:`, e);
       await dialogService.error({ title, message: e.message || String(e) });
     }
+    await this.afterChange();
+  }
+
+  /** Aktion auf die Auswahl anwenden und sie danach aufheben. */
+  async _batch(title, run) {
+    if (this.selectedIds.size === 0) return;
+    await this._try(title, () => run(this.getSelectedIds()));
+    this.exitSelectionMode();
   }
 
   renderFolderCard(folder, count) {
@@ -638,11 +593,7 @@ export class NotesList {
       defaultValue: oldName,
     });
     if (!result || result.name === oldName) return;
-    try {
-      await noteService.renameFolder(oldName, result.name);
-    } catch (e) {
-      await dialogService.error({ title: 'Rename Failed', message: e.message || String(e) });
-    }
+    await this._try('Rename Failed', () => noteService.renameFolder(oldName, result.name));
   }
 
   _handleSetFolderColor(folder, folderCard, point) {
@@ -659,11 +610,7 @@ export class NotesList {
     const noteCount = counts.get(folderName) ?? 0;
     const result = await dialogService.confirmFolderDelete({ folderName, isNotEmpty: noteCount > 0 });
     if (!result.confirmed) return;
-    try {
-      await noteService.deleteFolder(folderName, result.keepNotes);
-    } catch (e) {
-      await dialogService.error({ title: 'Delete Failed', message: e.message || String(e) });
-    }
+    await this._try('Delete Failed', () => noteService.deleteFolder(folderName, result.keepNotes));
   }
 
   // Sortieroptionen für die Notizliste (Android-Parität)
@@ -749,10 +696,10 @@ export class NotesList {
   /**
    * @param {boolean} [options.showFolder] Ordner nennen, bei der Suche über alle Notizen
    * @param {string} [options.meta] ersetzt „Edited …", im Papierkorb die Restzeit
-   * @param {string[][]} [options.actions] Knöpfe [Aktion, Text]; die Karte lässt sich dann nicht öffnen
+   * @param {string[][]} [options.actions] Knöpfe [Aktion, Text], in Papierkorb und Archiv
    */
   renderNoteItem(note, { showFolder = false, meta, actions } = {}) {
-    const isActive = !actions && !this.selectionMode && note.id === this.selectedId;
+    const isActive = !this.selectionMode && note.id === this.selectedId;
     const isSelected = this.selectedIds.has(note.id);
     const { className, style } = tint(note.color);
     const { title, body } = this._preview(note);
@@ -762,9 +709,9 @@ export class NotesList {
     if (isActive) classes += ' selected';
     if (isSelected) classes += ' multi-selected';
 
-    let state = 'role="button" tabindex="0"';
-    if (actions) state = '';
-    else if (this.selectionMode) state += ` aria-pressed="${isSelected}"`;
+    // Mit eigenen Knöpfen darf die Karte selbst keiner sein, sonst fehlen sie im Screenreader
+    let state = `role="${actions ? 'group' : 'button'}" tabindex="0"`;
+    if (this.selectionMode) state += ` aria-pressed="${isSelected}"`;
     else if (isActive) state += ' aria-current="true"';
 
     let corner = '';
@@ -774,8 +721,7 @@ export class NotesList {
     const at = editedAt(note);
     let info = `${icon(note.noteType === 'CHECKLIST' ? 'list' : 'note', 14)}<span class="note-item-date" data-ts="${at}">${ago(at)}</span>`;
     if (meta) info = meta;
-    else if (needsDecision(note))
-      info = `${icon('warn', 14)}<b class="note-item-decide">${NEEDS_DECISION[note.syncStatus]}</b>`;
+    else if (needsDecision(note)) info = `${icon('warn', 14)}<b>${NEEDS_DECISION[note.syncStatus]}</b>`;
     if (showFolder && note.folderName) info += ` · ${this.escapeHtml(note.folderName)}`;
 
     return `
@@ -853,35 +799,31 @@ export class NotesList {
 
   clearSelection() {
     this.selectedId = null;
+    this.render();
   }
 
+  /** Öffnet die Notiz. Lässt sich die offene nicht speichern, bleibt sie ausgewählt. */
   async selectNote(id) {
+    const previous = this.selectedId;
     this.selectedId = id;
     this.render();
-
-    if (this.onSelectCallback) {
-      try {
-        const note = await noteService.getNote(id);
-        this.onSelectCallback(note);
-      } catch (error) {
-        console.error('Failed to load note:', error);
-      }
+    let opened = false;
+    try {
+      opened = await this.onSelectCallback?.(id);
+    } catch (error) {
+      console.error('Failed to load note:', error);
     }
+    if (opened !== false || this.selectedId !== id) return;
+    this.selectedId = previous;
+    this.render();
   }
 
+  /** @param {(id: string) => Promise<boolean>} callback false: die Notiz wurde nicht geöffnet */
   onSelect(callback) {
     this.onSelectCallback = callback;
   }
 
   onSelectionChange(callback) {
     this.onSelectionChangeCallback = callback;
-  }
-
-  async refresh() {
-    try {
-      await noteService.loadNotes();
-    } catch (error) {
-      console.error('Failed to refresh notes:', error);
-    }
   }
 }

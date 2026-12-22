@@ -1,12 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
-const { restoreNote } = vi.hoisted(() => ({ restoreNote: vi.fn(async () => {}) }));
+const { restoreNote, listNotes } = vi.hoisted(() => ({
+  restoreNote: vi.fn(async () => {}),
+  listNotes: vi.fn(async () => []),
+}));
 vi.mock('../services/tauri.js', () => ({
   getNote: vi.fn(async (id) => ({ id })),
   restoreNote,
   listTrash: vi.fn(async () => []),
-  listNotes: vi.fn(async () => []),
+  listNotes,
 }));
 
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -171,16 +174,24 @@ describe('NotesList', () => {
     expect(list.selectedId).toBeNull();
   });
 
-  it('does not open notes from the trash and returns to the normal list', () => {
+  it('opens notes from the trash, restores them and returns to the normal list', async () => {
+    listNotes.mockResolvedValue(noteService.notes);
     noteService.trashedNotes = [note('t', 1000, { trashedAt: Date.now() })];
     noteService.setTrashMode(true);
     item('t').click();
-    expect(list.selectedId).toBeNull();
+    expect(list.selectedId).toBe('t');
     item('t').querySelector('[data-action="restore"]').click();
-    expect(restoreNote).toHaveBeenCalledWith('t');
+    await vi.waitFor(() => expect(restoreNote).toHaveBeenCalledWith('t'));
 
     noteService.setTrashMode(false);
     expect(ids()).toEqual(['a', 'b', 'c']);
+  });
+
+  it('keeps the open note selected when it cannot be saved', async () => {
+    list.onSelect(async (id) => id === 'a');
+    await list.selectNote('a');
+    await list.selectNote('b');
+    expect(list.selectedId).toBe('a');
   });
 
   it('long press starts the selection, a short press does not, even if the item is replaced meanwhile', () => {

@@ -90,21 +90,7 @@ export class App {
       this._syncFinished(error);
       this.refreshSyncBlocked();
       await noteService.reload();
-      const openNote = this.noteEditor.currentNote;
-      if (!openNote) return;
-      const updated = noteService.notes.find((n) => n.id === openNote.id);
-      if (!updated) return;
-      // Backend CONFLICT ist das autoritative Signal für „anderes Gerät hat editiert".
-      // updatedAt-Vergleich allein liefert False-Positives: eigener Autosave bumpt den Timestamp.
-      if (updated.syncStatus === 'CONFLICT') {
-        await this.noteEditor.handleServerConflict();
-      } else if (!this.noteEditor.isDirty() && updated.updatedAt > openNote.updatedAt) {
-        // Konfliktfreies Update von einem anderen Gerät, keine lokalen ungespeicherten Edits.
-        // noteService.notes enthält NoteMetadata (kein deviceId) — volles Note-Objekt holen.
-        const fullNote = await noteService.getNote(updated.id);
-        // Inzwischen gewechselt, weitergetippt oder gespeichert: Editor in Ruhe lassen.
-        if (this.noteEditor.currentNote === openNote && !this.noteEditor.isDirty()) this.noteEditor.loadNote(fullNote);
-      }
+      await this.noteEditor.refresh();
     });
 
     // Lokalen Online/Offline-Status prüfen und Haupt-UI SOFORT zeigen — local_store-Reads
@@ -238,7 +224,16 @@ export class App {
 
   setupEventListeners() {
     // Notes list selection
-    this.notesList.onSelect((note) => this.noteEditor.loadNote(note));
+    this.notesList.onSelect((id) => this.openNote(id));
+    // Aktionen in der Liste ändern auch die offene Notiz: vorher sichern, nachher übernehmen
+    this.notesList.beforeChange = () =>
+      this.noteEditor.flush({ force: this.notesList.selectedIds.has(this.noteEditor.currentNote?.id) });
+    this.notesList.afterChange = async () => {
+      const { readOnly } = this.noteEditor;
+      await this.noteEditor.refresh();
+      // In den Papierkorb oder ins Archiv gelegt: schließen, wie über das Menü der Notiz
+      if (!readOnly && this.noteEditor.readOnly) this.noteEditor.clear();
+    };
 
     // F6: Notes list selection mode changes
     this.notesList.onSelectionChange((state) => {
@@ -248,7 +243,7 @@ export class App {
     });
 
     // Note editor delete
-    this.noteEditor.onDelete(() => this.notesList.refresh());
+    this.noteEditor.onClose(() => this.notesList.clearSelection());
 
     // Settings save callback
     this.settingsDialog.onSave((settings) => {
@@ -275,19 +270,19 @@ export class App {
     });
 
     // Toolbar buttons
-    this.newNoteBtn.addEventListener('click', () => this.handleNewNote());
-    this.newChecklistBtn.addEventListener('click', () => this.handleNewChecklist());
+    this.newNoteBtn.addEventListener('click', () => this.handleNew('TEXT'));
+    this.newChecklistBtn.addEventListener('click', () => this.handleNew('CHECKLIST'));
     this.addBtn.addEventListener('click', () =>
       openMenu(this.addBtn, [
-        { icon: 'note', label: 'New note', run: () => this.handleNewNote() },
-        { icon: 'boxon', label: 'New checklist', run: () => this.handleNewChecklist() },
+        { icon: 'note', label: 'New note', run: () => this.handleNew('TEXT') },
+        { icon: 'boxon', label: 'New checklist', run: () => this.handleNew('CHECKLIST') },
         { icon: 'folder', label: 'New folder', run: () => this.handleNewFolder() },
       ]),
     );
     this.syncBtn.addEventListener('click', () => this.showSyncState());
     this.settingsBtn.addEventListener('click', () => {
       // Speichern der Einstellungen leert den Editor (handleConnected).
-      if (this.noteEditor.isDirty()) this.noteEditor.save();
+      this.noteEditor.flush();
       this.settingsDialog.show();
     });
 
@@ -302,7 +297,7 @@ export class App {
       this.notesList.pinSelected();
     });
     this.batchColorBtn?.addEventListener('click', () => {
-      this.notesList.colorSelected((ids, color) => this.noteEditor.applyListColor(ids, color));
+      this.notesList.colorSelected();
     });
     this.batchMoveBtn?.addEventListener('click', () => {
       this.notesList.moveSelected();
@@ -350,23 +345,21 @@ export class App {
       // Ctrl+N → New Note
       if (e.ctrlKey && !e.shiftKey && e.key === 'n') {
         e.preventDefault();
-        this.handleNewNote();
+        this.handleNew('TEXT');
         return;
       }
 
       // Ctrl+Shift+N → New Checklist
       if (e.ctrlKey && e.shiftKey && e.key === 'N') {
         e.preventDefault();
-        this.handleNewChecklist();
+        this.handleNew('CHECKLIST');
         return;
       }
 
       // Ctrl+S → Force save current note
       if (e.ctrlKey && e.key === 's') {
         e.preventDefault();
-        if (this.noteEditor.currentNote) {
-          this.noteEditor.save();
-        }
+        this.noteEditor.flush();
         return;
       }
 
@@ -451,7 +444,7 @@ export class App {
     const [label, run] = !this.online
       ? ['Connect a server', () => this.settingsBtn.click()]
       : conflict
-        ? ['Decide now', () => this.notesList.resolve(conflict.id)]
+        ? ['Decide now', () => this.notesList.selectNote(conflict.id)]
         : ['Sync now', () => this.handleSync()];
     button.textContent = label;
     button.hidden = busy || paused;
@@ -565,20 +558,16 @@ export class App {
   // and reloaded after, otherwise the editor would write its old text over a merged one.
   async _switchEncryption(run) {
     await this._ensureConnected();
-    await this.noteEditor.save();
-    if (this.noteEditor.isDirty()) throw new Error('The open note could not be saved. Try again.');
+    if (!(await this.noteEditor.flush())) throw new Error('The open note could not be saved. Try again.');
     await run();
     await noteService.reload();
-    const open = this.noteEditor.currentNote;
-    const note = open && (await noteService.getNote(open.id).catch(() => null));
-    if (note && note.updatedAt !== open.updatedAt) this.noteEditor.loadNote(note);
+    await this.noteEditor.refresh();
   }
 
   async handleConnected() {
     this.refreshSyncBlocked();
     // Clear editor and selection state before loading new folder
     this.noteEditor.clear();
-    this.notesList.clearSelection();
     noteService.setCurrentFolder(null);
 
     // Show main container
@@ -622,61 +611,34 @@ export class App {
     }
   }
 
-  /** Neue Notizen landen nie im Papierkorb oder Archiv. */
-  _leaveSpecialViews() {
-    noteService.setTrashMode(false);
-    noteService.setArchiveMode(false);
+  /** Öffnet eine Notiz aus der Liste. false: die offene ließ sich nicht speichern und bleibt stehen. */
+  async openNote(id) {
+    const { currentNote, readOnly } = this.noteEditor;
+    // Schon offen: neu geladen ginge der noch nicht gespeicherte Text verloren
+    if (currentNote?.id === id && !readOnly) return true;
+    const note = await noteService.getNote(id);
+    // Erst jetzt, direkt vor dem Laden: auch was beim Lesen getippt wurde, ist gesichert
+    if (!(await this.noteEditor.flush())) return false;
+    // Inzwischen eine andere angeklickt
+    if (this.notesList.selectedId === id) this.noteEditor.loadNote(note);
+    return true;
   }
 
-  async handleNewNote() {
+  /** Neue Notizen landen nie im Papierkorb oder Archiv. Gespeichert wird erst, was einen Inhalt hat. */
+  async handleNew(type) {
     try {
-      const title = await dialogService.prompt({
-        title: 'New Note',
-        message: 'Title of the new note:',
-        placeholder: 'Enter note title',
-      });
-      if (!title) return;
-
-      this._leaveSpecialViews();
-      const note = await noteService.createNote(title, 'TEXT');
-      // Place note in the currently viewed folder if inside one
-      if (noteService.getCurrentFolder()) {
-        note.folderName = noteService.getCurrentFolder();
-      }
-      await noteService.saveNote(note);
+      if (!(await this.noteEditor.flush())) return;
+      noteService.setTrashMode(false);
+      noteService.setArchiveMode(false);
+      this.notesList.clearSearch();
+      const note = await noteService.createNote('', type);
       await this.notesList.selectNote(note.id);
-      this.noteEditor.focusContent();
+      this.noteEditor.focusTitle();
     } catch (error) {
       console.error('Failed to create note:', error);
       await dialogService.error({
         title: 'Creation Failed',
         message: 'Failed to create note',
-      });
-    }
-  }
-
-  async handleNewChecklist() {
-    try {
-      const title = await dialogService.prompt({
-        title: 'New Checklist',
-        message: 'Title of the new checklist:',
-        placeholder: 'Enter checklist title',
-      });
-      if (!title) return;
-
-      this._leaveSpecialViews();
-      const note = await noteService.createNote(title, 'CHECKLIST');
-      if (noteService.getCurrentFolder()) {
-        note.folderName = noteService.getCurrentFolder();
-      }
-      await noteService.saveNote(note);
-      await this.notesList.selectNote(note.id);
-      this.noteEditor.focusContent();
-    } catch (error) {
-      console.error('Failed to create checklist:', error);
-      await dialogService.error({
-        title: 'Creation Failed',
-        message: 'Failed to create checklist',
       });
     }
   }

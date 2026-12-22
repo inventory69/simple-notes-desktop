@@ -32,6 +32,24 @@ const PATHS = {
   lock: '<rect x="4.5" y="11" width="15" height="9.5" rx="2"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/>',
   down: '<path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/>',
   gift: '<path d="M12 3.5l2.5 5.2 5.7.8-4.1 4 1 5.7L12 16.5l-5.1 2.7 1-5.7-4.1-4 5.7-.8z"/>',
+  eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  undo: '<path d="M4 7v6h6"/><path d="M4 13c2-6 7-8.5 12.5-7A8.5 8.5 0 0 1 21 13"/>',
+  grip: '<path d="M5 9.5h14M5 14.5h14"/>',
+  bold: '<path d="M7 5h6.5a3.5 3.5 0 0 1 0 7H7zM7 12h7.5a3.5 3.5 0 0 1 0 7H7z"/>',
+  italic: '<path d="M18 5h-7M13 19H6M14.5 5l-5 14"/>',
+  strike:
+    '<path d="M4 12h16M16.5 7.5C16.5 5.8 14.5 5 12 5S7.5 6 7.5 8c0 1.2.7 2 1.8 2.6M7.5 16.5c0 1.7 2 2.5 4.5 2.5s4.5-1 4.5-3c0-.8-.3-1.5-.8-2"/>',
+  heading: '<path d="M6 5v14M18 5v14M6 12h12"/>',
+  code: '<path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7L12 5M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7L12 19"/>',
+  table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M12 4v16"/>',
+  clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/>',
+  left: '<path d="M4 6h16M4 12h9M4 18h13"/>',
+  center: '<path d="M4 6h16M7.5 12h9M5.5 18h13"/>',
+  right: '<path d="M4 6h16M11 12h9M7 18h13"/>',
+  inline: '<path d="M4 6h16M4 18h16M14 12h6"/><rect x="4" y="10" width="6" height="4" rx="1"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>',
 };
 
 export const icon = (name, size = 18) =>

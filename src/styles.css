@@ -22,11 +22,6 @@
   --color-overlay: rgba(0, 0, 0, 0.5);
   --color-scrollbar: #c1c1c1;
   --color-scrollbar-hover: #999999;
-  --shadow-md: 0 4px 6px rgba(0, 0, 0, 0.1);
-  --checklist-fade-strong: rgba(255, 255, 255, 0.95);
-  --checklist-fade-mid: rgba(255, 255, 255, 0.7);
-  --cm-marker: #9aa0a6;
-  --cm-code-bg: rgba(0, 0, 0, 0.06);
 }
 
 [data-theme="dark"] {
@@ -48,10 +43,6 @@
   --color-overlay: rgba(0, 0, 0, 0.65);
   --color-scrollbar: #444444;
   --color-scrollbar-hover: #555555;
-  --checklist-fade-strong: rgba(26, 26, 26, 0.95);
-  --checklist-fade-mid: rgba(26, 26, 26, 0.7);
-  --cm-marker: #6e7681;
-  --cm-code-bg: rgba(255, 255, 255, 0.08);
 }
 
 [data-theme="breeze-light"] {
@@ -73,10 +64,6 @@
   --color-overlay: rgba(0, 0, 0, 0.4);
   --color-scrollbar: #bdc3c7;
   --color-scrollbar-hover: #a0a4a8;
-  --checklist-fade-strong: rgba(239, 240, 241, 0.95);
-  --checklist-fade-mid: rgba(239, 240, 241, 0.7);
-  --cm-marker: #7f8c8d;
-  --cm-code-bg: rgba(0, 0, 0, 0.06);
 }
 
 [data-theme="breeze-dark"] {
@@ -98,10 +85,6 @@
   --color-overlay: rgba(0, 0, 0, 0.6);
   --color-scrollbar: #31363b;
   --color-scrollbar-hover: #3b4045;
-  --checklist-fade-strong: rgba(35, 38, 41, 0.95);
-  --checklist-fade-mid: rgba(35, 38, 41, 0.7);
-  --cm-marker: #7f8c8d;
-  --cm-code-bg: rgba(255, 255, 255, 0.08);
 }
 
 [data-theme="catppuccin-latte"] {
@@ -123,10 +106,6 @@
   --color-overlay: rgba(76, 79, 105, 0.45);
   --color-scrollbar: #bcc0cc;
   --color-scrollbar-hover: #acb0be;
-  --checklist-fade-strong: rgba(239, 241, 245, 0.95);
-  --checklist-fade-mid: rgba(239, 241, 245, 0.7);
-  --cm-marker: #8c8fa1;
-  --cm-code-bg: rgba(76, 79, 105, 0.07);
 }
 
 [data-theme="catppuccin-frappe"] {
@@ -148,10 +127,6 @@
   --color-overlay: rgba(35, 38, 52, 0.7);
   --color-scrollbar: #414559;
   --color-scrollbar-hover: #51576d;
-  --checklist-fade-strong: rgba(48, 52, 70, 0.95);
-  --checklist-fade-mid: rgba(48, 52, 70, 0.7);
-  --cm-marker: #737994;
-  --cm-code-bg: rgba(198, 208, 245, 0.07);
 }
 
 [data-theme="catppuccin-macchiato"] {
@@ -173,10 +148,6 @@
   --color-overlay: rgba(24, 25, 38, 0.7);
   --color-scrollbar: #363a4f;
   --color-scrollbar-hover: #494d64;
-  --checklist-fade-strong: rgba(36, 39, 58, 0.95);
-  --checklist-fade-mid: rgba(36, 39, 58, 0.7);
-  --cm-marker: #6e738d;
-  --cm-code-bg: rgba(202, 211, 245, 0.07);
 }
 
 [data-theme="catppuccin-mocha"] {
@@ -198,10 +169,6 @@
   --color-overlay: rgba(17, 17, 27, 0.7);
   --color-scrollbar: #313244;
   --color-scrollbar-hover: #45475a;
-  --checklist-fade-strong: rgba(30, 30, 46, 0.95);
-  --checklist-fade-mid: rgba(30, 30, 46, 0.7);
-  --cm-marker: #6c7086;
-  --cm-code-bg: rgba(205, 214, 244, 0.07);
 }
 
 [data-theme="nord"] {
@@ -223,10 +190,6 @@
   --color-overlay: rgba(46, 52, 64, 0.7);
   --color-scrollbar: #434c5e;
   --color-scrollbar-hover: #4c566a;
-  --checklist-fade-strong: rgba(46, 52, 64, 0.95);
-  --checklist-fade-mid: rgba(46, 52, 64, 0.7);
-  --cm-marker: #4c566a;
-  --cm-code-bg: rgba(216, 222, 233, 0.06);
 }
 
 [data-theme="gruvbox-dark"] {
@@ -248,10 +211,6 @@
   --color-overlay: rgba(29, 32, 33, 0.7);
   --color-scrollbar: #504945;
   --color-scrollbar-hover: #665c54;
-  --checklist-fade-strong: rgba(40, 40, 40, 0.95);
-  --checklist-fade-mid: rgba(40, 40, 40, 0.7);
-  --cm-marker: #928374;
-  --cm-code-bg: rgba(235, 219, 178, 0.07);
 }
 
 [data-theme="gruvbox-light"] {
@@ -273,10 +232,6 @@
   --color-overlay: rgba(60, 56, 54, 0.4);
   --color-scrollbar: #d5c4a1;
   --color-scrollbar-hover: #bdae93;
-  --checklist-fade-strong: rgba(251, 241, 199, 0.95);
-  --checklist-fade-mid: rgba(251, 241, 199, 0.7);
-  --cm-marker: #928374;
-  --cm-code-bg: rgba(60, 56, 54, 0.07);
 }
 
 [data-theme="tokyo-night"] {
@@ -298,10 +253,6 @@
   --color-overlay: rgba(16, 16, 24, 0.7);
   --color-scrollbar: #292e42;
   --color-scrollbar-hover: #414868;
-  --checklist-fade-strong: rgba(26, 27, 38, 0.95);
-  --checklist-fade-mid: rgba(26, 27, 38, 0.7);
-  --cm-marker: #565f89;
-  --cm-code-bg: rgba(192, 202, 245, 0.07);
 }
 
 [data-theme="rose-pine"] {
@@ -323,10 +274,6 @@
   --color-overlay: rgba(25, 23, 36, 0.7);
   --color-scrollbar: #26233a;
   --color-scrollbar-hover: #403d52;
-  --checklist-fade-strong: rgba(25, 23, 36, 0.95);
-  --checklist-fade-mid: rgba(25, 23, 36, 0.7);
-  --cm-marker: #6e6a86;
-  --cm-code-bg: rgba(224, 222, 244, 0.06);
 }
 
 [data-theme="rose-pine-dawn"] {
@@ -348,10 +295,6 @@
   --color-overlay: rgba(87, 82, 121, 0.35);
   --color-scrollbar: #dfdad9;
   --color-scrollbar-hover: #cecacd;
-  --checklist-fade-strong: rgba(250, 244, 237, 0.95);
-  --checklist-fade-mid: rgba(250, 244, 237, 0.7);
-  --cm-marker: #9893a5;
-  --cm-code-bg: rgba(87, 82, 121, 0.06);
 }
 
 /* Abgeleitete Töne: Kein Theme hat eigene Werte dafür, alles mischt sich aus den --color-* oben.
@@ -899,7 +842,6 @@ body {
 .btn-primary,
 .btn-secondary,
 .btn-danger,
-.btn-danger-small,
 .btn-warning,
 .btn-success {
   min-height: 2.125rem;
@@ -932,21 +874,13 @@ body {
   background: color-mix(in srgb, var(--color-primary) 88%, var(--ink));
 }
 
-.btn-danger,
-.btn-danger-small {
+.btn-danger {
   background: color-mix(in srgb, var(--color-danger) 13%, var(--sheet));
   color: color-mix(in srgb, var(--color-danger) 42%, var(--ink));
 }
 
-.btn-danger:hover,
-.btn-danger-small:hover {
+.btn-danger:hover {
   background: color-mix(in srgb, var(--color-danger) 20%, var(--sheet));
-}
-
-.btn-danger-small {
-  display: flex;
-  align-items: center;
-  gap: 0.375rem;
 }
 
 /* Symbol ohne eigene Fläche */
@@ -1012,48 +946,6 @@ body {
   to {
     transform: rotate(360deg);
   }
-}
-
-.btn-icon-small {
-  background-color: transparent;
-  border: none;
-  cursor: pointer;
-  padding: 0.25rem 0.5rem;
-  border-radius: 4px;
-  font-size: 1rem;
-  transition: background-color 0.2s;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-fg);
-}
-
-.btn-icon-small svg {
-  width: 16px;
-  height: 16px;
-}
-
-.btn-icon-small:hover {
-  background-color: var(--color-hover);
-}
-
-.btn-icon-small.active {
-  background-color: var(--color-primary);
-  color: var(--on-primary);
-}
-
-.btn-icon-small.active:hover {
-  background-color: var(--color-primary-hover);
-}
-
-.btn-icon-small.hidden {
-  display: none;
-}
-
-.btn-icon-small:disabled {
-  opacity: 0.3;
-  cursor: default;
-  pointer-events: none;
 }
 
 .form-group input:disabled,
@@ -1350,12 +1242,8 @@ body {
   white-space: nowrap;
 }
 
-.note-item-decide {
+.note-item-meta b {
   font-weight: 600;
-}
-
-.note-item-decide:hover {
-  text-decoration: underline;
 }
 
 .note-item-pin,
@@ -1378,11 +1266,6 @@ body {
   border-color: var(--color-primary);
   background: var(--color-primary);
   color: var(--on-primary);
-}
-
-/* Papierkorb und Archiv: Karten zum Zurückholen, nicht zum Öffnen */
-.trash-note-item {
-  cursor: default;
 }
 
 .note-item-actions {
@@ -1656,12 +1539,12 @@ body {
   margin-top: 10px;
 }
 
-/* Editor Area */
+/* ── Offene Notiz ─────────────────────────────────────────────────────────── */
+
 .editor-area {
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-direction: column;
   overflow: hidden;
   margin: 8px 8px 8px 0;
   border-radius: 16px;
@@ -1682,173 +1565,308 @@ body {
   gap: 8px;
 }
 
-.placeholder.hidden {
-  display: none;
-}
-
+/* Scrollt als Ganzes, samt Titel */
 #editor-container {
   flex: 1;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
+  min-width: 0;
+  overflow: hidden scroll; /* der Platz für den Balken bleibt, sonst rückt der Text beim Schreiben */
+  scroll-padding: 56px 0 48px;
+  font-size: 0.875rem;
+  line-height: 1.45;
 }
 
-#editor-container.hidden {
-  display: none;
+#editor-container svg {
+  display: block;
+  flex: none;
 }
 
-.editor-header {
-  padding: 1rem;
-  border-bottom: 1px solid var(--color-border);
+/* Die Notizfarbe läuft nach unten aus wie im Android-Editor. Die Leiste malt denselben Verlauf,
+   damit beim Scrollen kein Text durchscheint. */
+#editor-container.has-color {
+  --ink-2: color-mix(in srgb, var(--note-ink) var(--soft, 80%), var(--sheet));
+  color: var(--note-ink);
+}
+
+#editor-container.has-color,
+.has-color .editor-bar {
+  background: linear-gradient(var(--note), var(--sheet) 340px);
+}
+
+.editor-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
-  gap: 1rem;
-  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-height: 50px;
+  padding: 8px 10px;
+  background: var(--sheet);
 }
 
-#editor-container.has-color .editor-header {
-  border-bottom: 3px solid var(--nc-l);
+.markdown-toolbar {
+  flex: 1;
+  display: flex;
+  align-items: center;
 }
 
-[data-mode="dark"] #editor-container.has-color .editor-header {
-  border-bottom: 3px solid var(--nc-d);
+.markdown-toolbar .btn-round {
+  width: 31px;
+  height: 31px;
 }
 
-.note-title {
-  flex: 1 1 180px;
-  min-width: 0;
-  font-size: 1.5rem;
+.markdown-toolbar span {
+  width: 10px;
+}
+
+.editor-page {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 0 32px 64px;
+}
+
+.editor-page textarea {
+  display: block;
+  width: 100%;
+  border: 0;
+  outline: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  resize: none;
+}
+
+.editor-page .note-title {
+  font-size: 2em;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+}
+
+.note-title::placeholder {
+  color: inherit;
+  opacity: 0.75;
+}
+
+.note-meta {
+  margin-top: 4px;
+  color: color-mix(in srgb, currentColor 88%, transparent);
+  font-size: 0.95em;
+  font-variant-numeric: tabular-nums;
+}
+
+.note-meta.late {
   font-weight: 600;
-  border: none;
-  background-color: transparent;
-  color: var(--color-fg);
+}
+
+/* Bleibt beim Scrollen stehen: wer unten schreibt, muss sehen, dass nichts gespeichert wird */
+#note-notice {
+  position: sticky;
+  top: 48px;
+  z-index: 1;
+}
+
+#note-notice .hint {
+  margin: 2px 0 20px;
+  background: color-mix(in srgb, currentColor 8%, var(--note, var(--sheet)));
+}
+
+.hint-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 11px;
+}
+
+#note-notice .btn-secondary {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  color: inherit;
+}
+
+#note-notice .btn-secondary:hover {
+  background: color-mix(in srgb, currentColor 20%, transparent);
+}
+
+#note-notice button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.editor,
+.editor-page .preview,
+.checklist-container {
+  padding-top: 18px;
+  font-size: 1.12em;
+}
+
+.has-color :is(.editor, .preview, .checklist-container) {
+  padding-top: 26px;
+}
+
+/* Textfeld (CodeMirror): wächst mit dem Text, gescrollt wird die ganze Notiz */
+.editor .cm-editor {
   outline: none;
 }
 
-.editor-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  flex-shrink: 0;
+.editor .cm-scroller {
+  overflow: visible;
+  font-family: inherit;
+  line-height: 1.65;
 }
 
-.sync-status {
-  font-size: 0.875rem;
-  color: var(--color-muted);
+.editor .cm-gutters {
+  display: none;
 }
 
-.editor {
-  flex: 1;
-  overflow-y: auto;
+.editor .cm-content {
+  min-height: 50vh;
   padding: 0;
-  display: flex;
-  gap: 0;
-  width: 100%;
-  min-width: 0;
 }
 
-.editor.hidden {
-  display: none;
+.editor .cm-line {
+  padding: 0;
 }
 
+.editor .cm-activeLine {
+  background: none;
+}
+
+.editor .cm-cursor {
+  border-left-color: var(--color-primary);
+}
+
+/* ponytail: !important needed — CM baseTheme rule has higher specificity (7 classes vs our 4) and no !important */
+.cm-selectionBackground {
+  /* biome-ignore lint/complexity/noImportantStyles: must beat CM's higher-specificity baseTheme rule (see comment above) */
+  background-color: color-mix(in srgb, var(--color-primary) 35%, var(--color-bg)) !important;
+}
+
+/* Vorschau, auch für den Druck (#print-root) */
 .preview {
-  flex: 1;
-  overflow-y: auto;
-  padding: 1.5rem 2rem;
-  border-left: 1px solid var(--color-border);
-  background-color: var(--color-bg);
-  min-width: 0;
-  width: 100%;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
 }
 
-.preview.hidden {
-  display: none;
+.preview > :first-child {
+  margin-top: 0;
 }
 
-.preview h1,
-.preview h2,
-.preview h3,
-.preview h4,
-.preview h5,
-.preview h6 {
-  margin-top: 1.5rem;
-  margin-bottom: 0.5rem;
+.preview :is(p, ul, ol, table, pre, blockquote) {
+  margin: 0 0 14px;
+}
+
+.preview :is(h1, h2, h3, h4, h5, h6) {
+  margin: 26px 0 8px;
+  font-weight: 650;
+  line-height: 1.3;
 }
 
 .preview h1 {
-  font-size: 2rem;
+  font-size: 1.4em;
 }
 
 .preview h2 {
-  font-size: 1.5rem;
+  font-size: 1.25em;
 }
 
 .preview h3 {
-  font-size: 1.25rem;
+  font-size: 1.08em;
 }
 
-.preview p {
-  margin-bottom: 1rem;
+.preview :is(h4, h5, h6) {
+  font-size: 1em;
 }
 
-.preview code {
-  background-color: var(--color-hover);
-  padding: 0.2rem 0.4rem;
-  border-radius: 3px;
-  font-family: "Monaco", "Menlo", "Ubuntu Mono", monospace;
+.preview :is(ul, ol) {
+  padding-left: 22px;
 }
 
-.preview pre {
-  background-color: var(--color-hover);
-  padding: 1rem;
-  border-radius: 4px;
-  overflow-x: auto;
-  margin-bottom: 1rem;
+.preview li > :is(ul, ol),
+.preview li > p {
+  margin-bottom: 0;
 }
 
-.preview pre code {
-  background-color: transparent;
-  padding: 0;
+.preview li:has(> input, > p > input) {
+  margin-left: -22px;
+  padding: 2px 0;
+  list-style: none;
 }
 
-.preview ul,
-.preview ol {
-  margin-left: 2rem;
-  margin-bottom: 1rem;
+.preview li:has(> input) > :is(ul, ol) {
+  padding-left: 51px;
+}
+
+.preview s {
+  color: var(--ink-2);
 }
 
 .preview a {
-  color: var(--color-primary);
-  text-decoration: none;
-}
-
-.preview a:hover {
-  text-decoration: underline;
+  color: inherit;
+  text-decoration-color: var(--color-primary);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
 }
 
 .preview blockquote {
-  border-left: 4px solid var(--color-border);
-  padding-left: 1rem;
-  margin-left: 0;
-  margin-bottom: 1rem;
-  color: #666;
+  padding-left: 14px;
+  border-left: 3px solid var(--line);
+  color: var(--ink-2);
+}
+
+.preview hr {
+  margin: 22px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.preview :is(code, pre) {
+  border-radius: 4px;
+  background: var(--field);
+  font:
+    0.9em ui-monospace,
+    "Cascadia Mono",
+    Menlo,
+    monospace;
+}
+
+.preview code {
+  padding: 1px 5px;
+}
+
+.preview pre {
+  padding: 12px 16px;
+  border-radius: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+  overflow-wrap: normal;
+}
+
+.preview pre code {
+  padding: 0;
+  background: none;
+  font-size: 1em;
 }
 
 .preview table {
-  border-collapse: collapse;
-  width: 100%;
-  margin-bottom: 1rem;
+  min-width: min(100%, 26em);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  border-spacing: 0;
+  border-collapse: separate;
+  overflow: hidden;
 }
 
-.preview th,
-.preview td {
-  border: 1px solid var(--color-border);
-  padding: 0.5rem;
+.preview :is(th, td) {
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
   text-align: left;
 }
 
-.preview th {
-  background-color: var(--color-hover);
+.preview thead th {
+  border-top: 0;
+  background: var(--field);
   font-weight: 600;
 }
 
@@ -1859,394 +1877,205 @@ body {
 
 .preview [align="right"] {
   text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .md-img {
   display: block;
   max-width: 100%;
   height: auto;
-  border-radius: 4px;
-  cursor: pointer;
-  margin-bottom: 1rem;
+  margin: 0 auto;
+  border-radius: 12px;
+  cursor: zoom-in;
 }
 
 .md-img--left {
-  margin-right: auto;
-}
-
-.md-img--center {
-  margin-left: auto;
-  margin-right: auto;
+  margin-left: 0;
 }
 
 .md-img--right {
-  margin-left: auto;
+  margin-right: 0;
 }
 
 .md-img--inline {
   display: inline-block;
   width: auto;
+  margin: 0 6px;
+  border-radius: 4px;
   vertical-align: middle;
-  margin-bottom: 0;
-  border-radius: 2px;
 }
 
 .md-img-missing {
   display: flex;
   align-items: center;
-  gap: 0.6rem;
-  width: 100%;
-  padding: 0.75rem;
-  margin-bottom: 1rem;
-  background: var(--color-hover);
-  border-radius: 6px;
-  color: var(--color-fg);
-  opacity: 0.75;
-  cursor: default;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--field);
+  color: var(--ink-2);
 }
 
-.md-img-missing svg {
-  flex-shrink: 0;
+/* Kästchen in Vorschau und Checkliste */
+:is(.preview, .checklist-item) input[type="checkbox"] {
+  appearance: none;
+  position: relative;
+  flex: none;
+  display: inline-block;
+  width: 19px;
+  height: 19px;
+  margin: 0 10px 0 0;
+  border: 2px solid var(--ink-2);
+  border-radius: 5px;
+  vertical-align: -0.24em;
 }
 
-.cm-editor {
-  height: 100%;
-  width: 100%;
-  background-color: var(--color-bg);
-  color: var(--color-fg);
+:is(.preview, .checklist-item) input[type="checkbox"]:checked {
+  border-color: var(--color-primary);
+  background: var(--color-primary);
 }
 
-.cm-scroller {
-  font-family: "Monaco", "Menlo", "Ubuntu Mono", monospace;
-  font-size: 0.875rem;
-  padding: 1rem;
+:is(.preview, .checklist-item) input[type="checkbox"]:checked::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 2px;
+  box-sizing: content-box;
+  width: 8px;
+  height: 4px;
+  border: solid var(--on-primary);
+  border-width: 0 0 2px 2px;
+  rotate: -45deg;
 }
 
-.cm-gutters {
-  background-color: var(--color-bg-elevated);
-  border-right: 1px solid var(--color-border);
-  color: var(--color-muted);
-}
-
-.cm-lineNumbers .cm-gutterElement {
-  color: var(--color-muted);
-}
-
-.cm-activeLineGutter {
-  background-color: color-mix(in srgb, var(--color-fg) 8%, transparent);
-}
-
-.cm-activeLine {
-  background-color: color-mix(in srgb, var(--color-fg) 4%, transparent);
-}
-
-.cm-cursor {
-  border-left-color: var(--color-fg);
-}
-
-/* ponytail: !important needed — CM baseTheme rule has higher specificity (7 classes vs our 4) and no !important */
-.cm-selectionBackground {
-  /* biome-ignore lint/complexity/noImportantStyles: must beat CM's higher-specificity baseTheme rule (see comment above) */
-  background-color: color-mix(in srgb, var(--color-primary) 35%, var(--color-bg)) !important;
-}
-
-.cm-content {
-  color: var(--color-fg);
-  caret-color: var(--color-fg);
-}
-
-/* Checklist Styles */
-.checklist-container {
-  flex: 1;
-  overflow-y: auto;
-  padding: 2rem;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  justify-content: flex-start;
-  width: 100%;
-}
-
-.checklist-container.hidden {
-  display: none;
-}
-
-.checklist-items-wrapper {
-  max-width: 700px;
-  margin: 0 auto;
-  width: 100%;
-}
-
-.checklist-container .checklist-item,
-.checklist-container .checklist-add-btn {
-  width: 100%;
-}
-
+/* Checkliste: der Griff steht links neben der Textspalte */
 .checklist-item {
   display: flex;
   align-items: flex-start;
-  gap: 0.5rem;
-  padding: 0.5rem;
-  margin-bottom: 0.5rem;
-  border-radius: 4px;
-  transition: background-color 0.2s;
+  margin: 0 -10px 0 -34px;
+  border-radius: 12px;
 }
 
-.checklist-item:hover {
-  background-color: var(--color-hover);
+.checklist-item:hover,
+.checklist-item:focus-within {
+  background: var(--field);
 }
 
-/* Unterpunkte (Android-Parität): eine Ebene, um eine Kästchenbreite eingerückt.
-   Innen- statt Außenabstand: die Zeilen sind 100% breit, margin ließe sie rechts überlaufen. */
+/* Unterpunkte (Android-Parität): eine Ebene */
 .checklist-item-child {
-  padding-left: 2.25rem;
+  padding-left: 28px;
+}
+
+.checklist-drag-handle {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 38px;
+  color: var(--ink-2);
+  opacity: 0;
+  cursor: grab;
 }
 
 .checklist-item input[type="checkbox"] {
-  width: 18px;
-  height: 18px;
+  margin: 9.5px 12px 0 0;
   cursor: pointer;
-  margin-top: 3px;
-  flex-shrink: 0;
 }
 
 .checklist-item-text {
-  width: 100%;
-  border: none;
-  background-color: transparent;
-  color: var(--color-fg);
-  font-size: 1rem;
-  font-family: inherit;
-  line-height: 1.6;
-  outline: none;
-  resize: none;
-  overflow: hidden;
-  padding: 0;
-  min-height: 1.6em;
-  word-wrap: break-word;
-  overflow-wrap: break-word;
+  flex: 1;
+  min-width: 0;
+  padding: 8px 0;
+}
+
+.editor-page .checklist-item-text {
+  line-height: 22px;
+}
+
+.checklist-item-text::placeholder {
+  color: var(--ink-2);
+  opacity: 1;
 }
 
 .checklist-item.checked .checklist-item-text {
+  color: var(--ink-2);
   text-decoration: line-through;
-  opacity: 0.6;
 }
 
-.checklist-item-delete {
-  background-color: transparent;
-  border: none;
-  color: var(--color-danger);
-  cursor: pointer;
-  padding: 0.35rem 0.5rem;
-  border-radius: 4px;
-  font-size: 1rem;
-  line-height: 1;
-  opacity: 0.5;
-  transition: opacity 0.2s;
+.checklist-item:has(.checklist-item-text:placeholder-shown) input[type="checkbox"] {
+  border-style: dashed;
+}
+
+.checklist-item .btn-round {
   margin-top: 2px;
-  flex-shrink: 0;
+  opacity: 0;
 }
 
-.checklist-item:hover .checklist-item-delete {
+.checklist-item:hover :is(.checklist-drag-handle, .btn-round),
+.checklist-item:focus-within .btn-round {
   opacity: 1;
 }
 
-.checklist-item-calendar {
-  background-color: transparent;
-  border: none;
-  color: var(--color-fg);
-  cursor: pointer;
-  padding: 0.35rem 0.5rem;
-  border-radius: 4px;
-  display: flex;
-  align-items: center;
-  opacity: 0.5;
-  transition: opacity 0.2s;
-  margin-top: 2px;
-  flex-shrink: 0;
-}
-
-.checklist-item-calendar:disabled {
-  cursor: default;
-}
-
-.checklist-item:hover .checklist-item-calendar:not(:disabled) {
-  opacity: 1;
-}
-
-.checklist-item-calendar:disabled,
-.checklist-item:hover .checklist-item-calendar:disabled {
-  opacity: 0.25;
+.checklist-item:has(.checklist-item-text:placeholder-shown) .checklist-item-calendar {
+  display: none;
 }
 
 .checklist-add-btn {
-  margin-top: 1rem;
-  padding: 0.5rem;
-  background-color: var(--color-primary);
-  color: white;
-  border: none;
-  border-radius: 4px;
-  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 12px;
   width: 100%;
+  height: 38px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  cursor: pointer;
 }
 
 .checklist-add-btn:hover {
-  background-color: var(--color-primary-hover);
+  color: inherit;
 }
 
-/* Checklist Item Text Wrapper & Scroll Gradient */
-.checklist-item-text-wrapper {
+.checklist-heading {
+  padding: 18px 0 6px;
+  color: var(--ink-2);
+  font-size: 0.85em;
+  font-weight: 600;
+}
+
+/* Ziehen: die Zeile hebt sich ab, die anderen machen Platz */
+.checklist-item.dragging {
   position: relative;
-  flex: 1;
-  min-width: 0;
+  z-index: 3;
+  background: var(--field-2);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.28);
+  cursor: grabbing;
 }
 
-.checklist-item-scroll {
-  max-height: 128px;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-border) transparent;
-}
-
-.checklist-item-scroll::-webkit-scrollbar {
-  width: 4px;
-}
-
-.checklist-item-scroll::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.checklist-item-scroll::-webkit-scrollbar-thumb {
-  background: var(--color-border);
-  border-radius: 2px;
-}
-
-.checklist-gradient-top,
-.checklist-gradient-bottom {
-  position: absolute;
-  left: 0;
-  right: 0;
-  height: 24px;
-  pointer-events: none;
-  z-index: 1;
-  opacity: 0;
-  transition: opacity 0.15s ease;
-}
-
-.checklist-gradient-top {
-  top: 0;
-  background: linear-gradient(to bottom, var(--checklist-fade-strong), var(--checklist-fade-mid), transparent);
-}
-
-.checklist-gradient-bottom {
-  bottom: 0;
-  background: linear-gradient(to top, var(--checklist-fade-strong), var(--checklist-fade-mid), transparent);
-}
-
-.checklist-gradient-top.visible,
-.checklist-gradient-bottom.visible {
+.checklist-item.dragging .checklist-drag-handle {
   opacity: 1;
 }
 
-/* Hide gradients during drag-and-drop */
-.checklist-item.dragging .checklist-gradient-top,
-.checklist-item.dragging .checklist-gradient-bottom {
-  opacity: 0;
+@media (prefers-reduced-motion: no-preference) {
+  .sorting > :not(.dragging) {
+    transition: transform 0.14s;
+  }
 }
 
-/* F2: Checklist Separator */
-.checklist-separator {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  padding: 0.75rem 0.5rem;
-  user-select: none;
+/* Archiv und Papierkorb: ansehen und zurückholen */
+.read-only .checklist-item:hover,
+.read-only .checklist-item:focus-within {
+  background: none;
 }
 
-.checklist-separator-line {
-  flex: 1;
-  height: 1px;
-  background-color: var(--color-border);
+.read-only .checklist-item > :is(.checklist-drag-handle, .btn-round) {
+  visibility: hidden;
 }
 
-.checklist-separator-text {
-  font-size: 0.75rem;
-  color: var(--color-muted);
-  white-space: nowrap;
-}
-
-/* F2: Drag Handle */
-.checklist-drag-handle {
-  cursor: grab;
-  color: var(--color-muted);
-  font-size: 1.1rem;
-  padding: 0 0.25rem;
-  user-select: none;
-  letter-spacing: 1px;
-  line-height: 1;
-  margin-top: 2px;
-  flex-shrink: 0;
-}
-
-.checklist-drag-handle:hover {
-  color: var(--color-primary);
-}
-
-.checklist-item.dragging {
-  opacity: 0.7;
-  background-color: var(--color-selected);
-  box-shadow: var(--shadow-md);
-  border-radius: 4px;
-  position: relative;
-}
-
-/* F2: Sort Menu */
-.sort-menu {
-  background-color: var(--color-bg);
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  box-shadow: var(--shadow-md);
-  padding: 0.5rem 0;
-  z-index: 1001;
-  min-width: 200px;
-}
-
-.sort-menu-item {
-  padding: 0.5rem 1rem;
-  cursor: pointer;
-  font-size: 0.9rem;
-  color: var(--color-fg);
-  transition: background-color 0.15s;
-}
-
-.sort-menu-item:hover {
-  background-color: var(--color-hover);
-}
-
-.sort-menu-item.active {
-  color: var(--color-primary);
-  font-weight: 500;
-}
-
-.sort-menu-separator {
-  height: 1px;
-  background-color: var(--color-border);
-  margin: 0.25rem 0;
-}
-
-/* F3: Leere Checklist-Items visuell kennzeichnen */
-.checklist-item-empty {
-  opacity: 0.5;
-  border: 1px dashed var(--color-border);
-  border-radius: 4px;
-}
-
-.checklist-item-unsaved-hint {
-  font-size: 0.7rem;
-  color: var(--color-danger);
-  opacity: 0.7;
-  white-space: nowrap;
-  margin-left: 0.5rem;
+.read-only .checklist-item input[type="checkbox"] {
+  cursor: default;
 }
 
 /* Scrollbar Styles */
@@ -2451,141 +2280,96 @@ select.dialog-input option {
   opacity: 0.6;
 }
 
-/* Color-Button im Editor-Header */
-#note-color-btn {
-  position: relative;
-}
-
-#note-color-btn.has-color::after {
-  content: "";
-  display: block;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--btn-color, transparent);
-  position: absolute;
-  bottom: 2px;
-  right: 2px;
-  border: 1px solid rgba(0, 0, 0, 0.2);
-}
-
-/* Image Actions Menu */
-.image-actions-menu.hidden {
-  display: none;
-}
-
-.image-actions-menu {
-  position: fixed;
-  z-index: 1000;
-  background: var(--color-bg);
-  border: 1px solid var(--color-hover);
-  border-radius: 8px;
-  padding: 10px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15);
-  display: flex;
-  flex-direction: column;
+/* Menü für ein Bild in der Vorschau */
+.image-menu {
+  display: grid;
   gap: 8px;
-  width: 220px;
+  padding: 6px 6px 8px;
 }
 
-.image-menu-row {
+.image-menu-line {
   display: flex;
-  align-items: center;
-  gap: 4px;
+  gap: 2px;
 }
 
-.image-menu-icon-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  padding: 0;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--color-fg);
-  cursor: pointer;
+.image-menu label {
+  margin-bottom: -4px;
+  color: var(--ink-2);
+  font-size: 0.93em;
 }
 
-.image-menu-icon-btn:hover {
-  background: var(--color-hover);
-}
-
-.image-menu-icon-btn.active {
-  background: var(--color-primary);
-  color: #fff;
-}
-
-.image-menu-icon-btn.hidden {
-  display: none;
-}
-
-/* Pushes the trailing buttons (info, copy) to the right regardless of which ones are hidden —
-   margin-left: auto on the (possibly hidden) info button broke as soon as a second independently
-   shown/hidden button joined it. */
-.image-menu-icon-btn[data-align="inline"] {
-  margin-right: auto;
-}
-
-.image-menu-sizes {
-  display: flex;
-  border: 1px solid var(--color-hover);
-  border-radius: 6px;
-  overflow: hidden;
-}
-
-.image-menu-size-btn {
-  flex: 1;
-  border: none;
-  border-right: 1px solid var(--color-hover);
-  background: transparent;
-  color: var(--color-fg);
-  padding: 6px 0;
-  cursor: pointer;
-  font-size: 0.85em;
-}
-
-.image-menu-size-btn:last-child {
-  border-right: none;
-}
-
-.image-menu-size-btn:hover {
-  background: var(--color-hover);
-}
-
-.image-menu-size-btn.active {
-  background: var(--color-primary);
-  color: #fff;
-}
-
-.image-menu-alt-input {
+.image-menu input {
   width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--ink) 30%, var(--sheet));
+  border-radius: 8px;
+  background: var(--sheet);
+  color: inherit;
+  font: inherit;
 }
 
-/* Image Viewer Overlay */
-.image-viewer-overlay.hidden {
-  display: none;
+/* Eine Wahl aus wenigen, nebeneinander */
+.segments {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 17px;
+  background: var(--field-2);
 }
 
-.image-viewer-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 2000;
-  background: rgba(0, 0, 0, 0.95);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.segments button {
+  flex: 1;
+  height: 28px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 14px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.segments button:hover {
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.segments button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--sheet);
+  font-weight: 550;
+}
+
+/* Bild groß */
+#image-viewer {
+  width: 100vw;
+  max-width: none;
+  height: 100vh;
+  max-height: none;
+  border: 0;
+  background: rgb(0 0 0 / 0.86);
+  color: #fff;
   overflow: hidden;
   cursor: zoom-out;
 }
 
-.image-viewer-overlay img {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
+#image-viewer[open] {
+  display: grid;
+  place-items: center;
+}
+
+#image-viewer img {
+  max-width: 92vw;
+  max-height: 90vh;
+  border-radius: 4px;
   cursor: grab;
   user-select: none;
+}
+
+#image-viewer .btn-round {
+  position: absolute;
+  top: 12px;
+  right: 12px;
 }
 
 /* Changelog Dialog (full history, per-version cards) */
@@ -2685,53 +2469,6 @@ select.dialog-input option {
   outline-offset: -1px;
 }
 
-/* ── Markdown Toolbar ────────────────────────────────────────────────────── */
-
-.markdown-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 0.25rem 0.75rem;
-  border-bottom: 1px solid var(--color-border);
-  background: var(--color-bg);
-  overflow-x: auto;
-  flex-shrink: 0;
-}
-
-.markdown-toolbar.hidden {
-  display: none;
-}
-
-.md-toolbar-btn {
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  padding: 0.25rem 0.4rem;
-  border-radius: 4px;
-  color: var(--color-fg);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: background-color 0.15s;
-  flex-shrink: 0;
-}
-
-.md-toolbar-btn:hover {
-  background: var(--color-hover);
-}
-
-.md-toolbar-btn:active {
-  background: var(--color-border);
-}
-
-.md-toolbar-sep {
-  width: 1px;
-  height: 1.25rem;
-  background: var(--color-border);
-  margin: 0 0.25rem;
-  flex-shrink: 0;
-}
-
 /* ── Theme Picker Grid ──────────────────────────────────────────────────────── */
 
 .theme-grid {
@@ -2811,15 +2548,12 @@ select.dialog-input option {
     print-color-adjust: exact;
     -webkit-print-color-adjust: exact;
     padding: 0;
-    border: 0;
-    overflow: visible;
-    --color-border: #999;
-    --color-hover: #eee;
+    --ink: #000;
+    --ink-2: #555;
+    --line: #999;
+    --field: #eee;
     --color-primary: #000;
-  }
-
-  #print-root > :first-child {
-    margin-top: 0;
+    --on-primary: #fff;
   }
 
   /* WebView2 (Chromium) prints a date/title/URL header and footer into the page margin. A zero
@@ -2839,27 +2573,6 @@ select.dialog-input option {
   #print-root img {
     max-width: 100%;
     break-inside: avoid;
-  }
-
-  #print-root li:has(> input[type="checkbox"]) {
-    list-style: none;
-  }
-
-  /* Native disabled checkboxes print tiny and faded in the theme accent color */
-  #print-root input[type="checkbox"] {
-    appearance: none;
-    width: 0.9em;
-    height: 0.9em;
-    margin-right: 0.4em;
-    vertical-align: -0.1em;
-    border: 1.5px solid #000;
-    border-radius: 2px;
-  }
-
-  #print-root input[type="checkbox"]:checked {
-    background:
-      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 8.5l3.5 3.5L13 4.5' fill='none' stroke='%23000' stroke-width='2.5'/%3E%3C/svg%3E")
-      center / contain no-repeat;
   }
 
   #print-root li:has(> input:checked) {

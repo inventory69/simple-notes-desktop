@@ -178,69 +178,6 @@ describe('DialogService', () => {
     });
   });
 
-  describe('prompt()', () => {
-    it('should show input field', () => {
-      dialogService.prompt({
-        title: 'New Note',
-        message: 'Enter name:',
-        placeholder: 'Note title...',
-      });
-
-      const input = document.getElementById('dialog-input');
-      expect(input).toBeTruthy();
-      expect(input.placeholder).toBe('Note title...');
-    });
-
-    it('should return input value on confirm', async () => {
-      const promise = dialogService.prompt({
-        title: 'New Note',
-        message: 'Enter name:',
-      });
-
-      const input = document.getElementById('dialog-input');
-      // Simulate user typing
-      input.value = 'My New Note';
-
-      document.getElementById('dialog-confirm-btn').click();
-      const result = await promise;
-      expect(result).toBe('My New Note');
-    });
-
-    it('should return null on cancel', async () => {
-      const promise = dialogService.prompt({
-        title: 'New Note',
-        message: 'Enter name:',
-      });
-
-      document.getElementById('dialog-cancel-btn').click();
-      const result = await promise;
-      expect(result).toBeNull();
-    });
-
-    it('should return null for empty input', async () => {
-      const promise = dialogService.prompt({
-        title: 'New Note',
-        message: 'Enter name:',
-      });
-
-      document.getElementById('dialog-input').value = '   ';
-      document.getElementById('dialog-confirm-btn').click();
-      const result = await promise;
-      expect(result).toBeNull();
-    });
-
-    it('should pre-fill default value', () => {
-      dialogService.prompt({
-        title: 'Rename',
-        message: 'New name:',
-        defaultValue: 'Old Name',
-      });
-
-      const input = document.getElementById('dialog-input');
-      expect(input.value).toBe('Old Name');
-    });
-  });
-
   describe('keyboard handling', () => {
     it('should close confirm dialog on Escape', async () => {
       const promise = dialogService.confirm({

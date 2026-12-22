@@ -1,17 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
-vi.mock('../services/noteService.js', () => ({ default: { saveNote: vi.fn() } }));
+vi.mock('../services/noteService.js', () => ({ default: { saveNote: vi.fn() }, editedAt: () => 0 }));
 
 import { NoteEditor } from '../components/NoteEditor.js';
 import noteService from '../services/noteService.js';
 
-// Nur save() und scheduleSave(), ohne DOM und CodeMirror des Konstruktors.
+// Nur save() und scheduleSave(), ohne CodeMirror des Konstruktors.
 const editorWith = (note) =>
   Object.assign(Object.create(NoteEditor.prototype), {
     currentNote: note,
     autosave: false,
-    syncStatus: {},
+    container: document.createElement('div'),
+    metaEl: document.createElement('p'),
+    noticeEl: document.createElement('div'),
+    _saveError: null,
     _isDirty: false,
     _edits: 0,
   });
@@ -35,7 +38,6 @@ describe('NoteEditor.save', () => {
   it('writes nothing when nothing changed', async () => {
     await editor.save();
     expect(noteService.saveNote).not.toHaveBeenCalled();
-    expect(editor.syncStatus.textContent).toBe('Saved');
   });
 
   it('saves an edit once', async () => {
@@ -57,13 +59,13 @@ describe('NoteEditor.save', () => {
     editor.scheduleSave();
     finish();
     await saving;
-    expect(editor.isDirty()).toBe(true);
+    expect(editor._isDirty).toBe(true);
 
     const second = editor.save();
     finish();
     await second;
     expect(noteService.saveNote.mock.calls[1][0].content).toBe('first and second');
-    expect(editor.isDirty()).toBe(false);
+    expect(editor._isDirty).toBe(false);
   });
 
   it('stays dirty after a failed save', async () => {
@@ -72,8 +74,9 @@ describe('NoteEditor.save', () => {
     const saving = editor.save();
     finish(new Error('disk full'));
     await saving;
-    expect(editor.isDirty()).toBe(true);
-    expect(editor.syncStatus.textContent).toBe('Save error');
+    expect(editor._isDirty).toBe(true);
+    expect(editor.noticeEl.textContent).toContain('This note could not be saved');
+    expect(editor.noticeEl.textContent).toContain('disk full.');
   });
 });
 
@@ -102,13 +105,5 @@ describe('Ungespeichertes beim Laden', () => {
   it('writes nothing for an unchanged note', () => {
     load(editor, { id: 'other' });
     expect(noteService.saveNote).not.toHaveBeenCalled();
-  });
-
-  it('takes a color set from the list', () => {
-    editor.applyListColor(['x'], '#ff0000');
-    expect(editor.currentNote.color).toBeUndefined();
-    editor._updateColorBtn = () => {};
-    editor.applyListColor(['n'], '#ff0000');
-    expect(editor.currentNote.color).toBe('#ff0000');
   });
 });
