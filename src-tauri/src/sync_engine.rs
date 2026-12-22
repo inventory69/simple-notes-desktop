@@ -871,9 +871,16 @@ pub async fn run_sync(
     let server_assets = client.list_server_assets().await.unwrap_or_default();
     let server_asset_names: HashSet<String> =
         server_assets.iter().map(|(n, _)| n.clone()).collect();
-    // Referenzmenge über ALLE Notizen (inkl. Trash/Archiv) — eine getrashte Notiz behält ihr Bild.
-    let all_notes_for_assets = local_store::list_notes(app);
-    let referenced = crate::assets::extract_all_referenced(&all_notes_for_assets);
+    // Inkl. Trash/Archiv, eine getrashte Notiz behält ihr Bild. Nicht aus local-only-Ordnern: Was
+    // dort liegt, verlässt das Gerät nicht. Beim Aufräumen (Schritt 7) zählen sie weiter mit.
+    let is_local_only = |n: &Note| {
+        n.folder_name
+            .as_deref()
+            .is_some_and(|f| local_only_set.contains(&f.to_lowercase()))
+    };
+    let mut synced_notes = local_store::list_notes(app);
+    synced_notes.retain(|n| !is_local_only(n));
+    let referenced = crate::assets::extract_all_referenced(&synced_notes);
     let local_asset_names: HashSet<String> = crate::assets::list_local(app)
         .unwrap_or_default()
         .into_iter()
@@ -901,12 +908,8 @@ pub async fn run_sync(
     let to_upload: Vec<Note> = local_store::list_notes(app)
         .into_iter()
         .filter(|n| {
-            let skip = n
-                .folder_name
-                .as_deref()
-                .map(|f| local_only_set.contains(&f.to_lowercase()))
-                .unwrap_or(false);
-            !skip && matches!(n.sync_status, SyncStatus::Pending | SyncStatus::LocalOnly)
+            !is_local_only(n)
+                && matches!(n.sync_status, SyncStatus::Pending | SyncStatus::LocalOnly)
         })
         .collect();
     // Seit dem Listing oben sind alle Notizen gelesen, das dauert: noch einmal nachsehen. Ein

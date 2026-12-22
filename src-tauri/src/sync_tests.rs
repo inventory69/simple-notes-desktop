@@ -2473,6 +2473,39 @@ async fn a_local_only_folder_never_reaches_the_server() {
 }
 
 #[tokio::test]
+async fn images_of_a_local_only_folder_are_uploaded_only_once_it_syncs() {
+    let (server, a, b) = two_devices().await;
+    let image_path = format!("/notes-assets/{IMAGE}");
+    assets::save_asset(a.app.handle(), IMAGE, b"private pixels").unwrap();
+    a.create_folder("Private", true).await;
+    let id = a.write("Secret", Some("private")).await;
+    a.edit(&id, &format!("![x](.assets/{IMAGE})")).await;
+    a.sync().await;
+    a.sync().await;
+    assert_eq!(server.take_writes(), Vec::<String>::new());
+    assert!(assets::is_cached(a.app.handle(), IMAGE));
+
+    // Dasselbe Bild in einer Notiz, die synchronisiert wird, muss hoch.
+    let open = a.write("Open", None).await;
+    a.edit(&open, &format!("![x](.assets/{IMAGE})")).await;
+    a.sync().await;
+    assert!(server.dav().files.contains_key(&image_path));
+
+    // Ebenso, wenn der Ordner wieder mitmacht.
+    server.dav().files.remove(&image_path);
+    crate::delete_note_permanent(open, a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    assert!(!server.dav().files.contains_key(&image_path));
+    a.set_folder_local_only("Private", false).await;
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(b.get(&id).title, "Secret");
+    assert!(assets::is_cached(b.app.handle(), IMAGE));
+}
+
+#[tokio::test]
 async fn connecting_creates_folders_only_where_this_device_may_sync() {
     let server = Server::start().await;
     let a = Device::connected_to(&server).await;
