@@ -9,6 +9,7 @@ use reqwest::{Client, Method, StatusCode};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 /// UUID.json Pattern – compiled once at program start
 static UUID_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -55,6 +56,11 @@ static ETAG_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<(?:[a-z][\w.-]*:)?getetag>([^<]+)</(?:[a-z][\w.-]*:)?getetag>")
         .expect("getetag pattern is valid")
 });
+
+/// So lange darf eine Anfrage dauern, samt Antwort. Bilder bekommen Zeit nach Größe dazu.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Langsamste Leitung, über die ein Bild noch ankommen soll: 256 kbit/s.
+const MIN_BYTES_PER_SEC: u64 = 32 * 1024;
 
 /// HTTP-Codes, mit denen ein Server signalisiert, dass er `If-Match` nicht auswerten kann.
 const PRECONDITION_UNSUPPORTED_CODES: [u16; 2] = [400, 501];
@@ -131,10 +137,33 @@ static PROPFIND: LazyLock<Method> =
 static MKCOL: LazyLock<Method> =
     LazyLock::new(|| Method::from_bytes(b"MKCOL").expect("MKCOL is a valid HTTP method"));
 
+fn http_client(timeout: Duration) -> Result<Client> {
+    Client::builder()
+        .danger_accept_invalid_certs(true)
+        // Ohne User-Agent blockieren viele WAFs (z.B. Cloudflare-Regel
+        // `http.user_agent eq ""`) den Request am Edge mit 403.
+        .user_agent(concat!("SimpleNotesDesktop/", env!("CARGO_PKG_VERSION")))
+        // connect_timeout: schnelles Fehlschlagen wenn der Server nicht erreichbar ist
+        // (sonst hängt "Test connection" bis zum 30s-Request-Timeout).
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(timeout)
+        // Apache schließt ruhende Verbindungen nach 5 s, so lange wartet auch der Scheduler bis
+        // zum nächsten Sync. Dessen erster Request träfe sonst eine gerade geschlossene.
+        .pool_idle_timeout(Duration::from_secs(2))
+        .build()
+        .map_err(network)
+}
+
+fn network(e: impl std::fmt::Display) -> AppError {
+    AppError::NetworkError(e.to_string())
+}
+
 #[derive(Clone)]
 /// WebDAV Client für Server-Kommunikation
 pub struct WebDavClient {
     client: Client,
+    /// Zeitgrenze von `client`, Grundlage für [`Self::time_for`].
+    timeout: Duration,
     base_url: String,
     auth_header: String,
     /// Sync folder name (default: "notes"). JSON stored in `/{sync_folder}/`, Markdown in `/{sync_folder}-md/`.
@@ -150,20 +179,7 @@ pub struct WebDavClient {
 impl WebDavClient {
     /// Erstellt einen neuen WebDAV Client
     pub fn new(url: &str, username: &str, password: &str, sync_folder: &str) -> Result<Self> {
-        let client = Client::builder()
-            .danger_accept_invalid_certs(true)
-            // Ohne User-Agent blockieren viele WAFs (z.B. Cloudflare-Regel
-            // `http.user_agent eq ""`) den Request am Edge mit 403.
-            .user_agent(concat!("SimpleNotesDesktop/", env!("CARGO_PKG_VERSION")))
-            // connect_timeout: schnelles Fehlschlagen wenn der Server nicht erreichbar ist
-            // (sonst hängt "Test connection" bis zum 30s-Request-Timeout).
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(30))
-            // Apache schließt ruhende Verbindungen nach 5 s, so lange wartet auch der Scheduler bis
-            // zum nächsten Sync. Dessen erster Request träfe sonst eine gerade geschlossene.
-            .pool_idle_timeout(std::time::Duration::from_secs(2))
-            .build()
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
+        let client = http_client(REQUEST_TIMEOUT)?;
 
         let auth = format!("{}:{}", username, password);
         let auth_header = format!("Basic {}", STANDARD.encode(auth));
@@ -184,6 +200,7 @@ impl WebDavClient {
 
         Ok(Self {
             client,
+            timeout: REQUEST_TIMEOUT,
             base_url,
             auth_header,
             sync_folder,
@@ -1037,25 +1054,40 @@ impl WebDavClient {
 
     // ── Bild-Anhänge ────────────────────────────────────────────────────────────
 
+    /// So lange dürfen `bytes` Bytes eines Bildes unterwegs sein.
+    fn time_for(&self, bytes: usize) -> Duration {
+        self.timeout + Duration::from_secs(bytes as u64 / MIN_BYTES_PER_SEC)
+    }
+
     /// Lädt ein Asset vom Server (`{sync_folder}-assets/{name}`).
     pub async fn get_asset(&self, name: &str) -> Result<Vec<u8>> {
         let url = self.asset_url(name);
-        let response = self
+        let started = Instant::now();
+        let request = self
             .client
             .get(&url)
             .header("Authorization", &self.auth_header)
-            .send()
+            // Die Größe steht erst in der Antwort. Die Frist wächst deshalb mit dem, was schon da ist.
+            .timeout(Duration::MAX)
+            .send();
+        let mut response = tokio::time::timeout(self.timeout, request)
             .await
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
+            .map_err(network)?
+            .map_err(network)?;
 
         match response.status() {
             StatusCode::OK => {
-                let body = response
-                    .bytes()
-                    .await
-                    .map_err(|e| AppError::NetworkError(e.to_string()))?;
+                let mut body = Vec::new();
+                loop {
+                    let left = self.time_for(body.len()).saturating_sub(started.elapsed());
+                    let chunk = tokio::time::timeout(left, response.chunk()).await;
+                    match chunk.map_err(network)?.map_err(network)? {
+                        Some(chunk) => body.extend_from_slice(&chunk),
+                        None => break,
+                    }
+                }
                 // Vor dem Speichern: Ciphertext im lokalen Bilderordner bliebe dort für immer.
-                self.open(&crypto::asset_context(name), body.to_vec())
+                self.open(&crypto::asset_context(name), body)
             }
             StatusCode::NOT_FOUND => Err(AppError::WebDav(format!("Asset not found: {}", name))),
             status => Err(AppError::WebDav(format!(
@@ -1074,6 +1106,7 @@ impl WebDavClient {
             .put(&url)
             .header("Authorization", &self.auth_header)
             .header("Content-Type", mime)
+            .timeout(self.time_for(bytes.len()))
             .body(self.seal(&crypto::asset_context(name), bytes.to_vec())?)
             .send()
             .await
@@ -1396,6 +1429,7 @@ mod tests {
                 .danger_accept_invalid_certs(true)
                 .build()
                 .unwrap(),
+            timeout: REQUEST_TIMEOUT,
             base_url: "http://server".to_string(),
             auth_header: "Basic dGVzdA==".to_string(),
             sync_folder: "notes".to_string(),
@@ -2260,5 +2294,79 @@ mod tests {
             unreachable.fetch_e2ee_marker().await,
             Err(AppError::NetworkError(_))
         ));
+    }
+
+    // ── Zeitgrenze für Bilder ───────────────────────────────────────────────────
+
+    #[test]
+    fn test_image_time_limit_grows_with_the_size() {
+        let client = make_client();
+        assert_eq!(client.time_for(0), REQUEST_TIMEOUT);
+        // 10 MB über 2 Mbit/s brauchen 40 s, über 0,5 Mbit/s 160 s.
+        assert!(client.time_for(10_000_000).as_secs() > 160);
+        assert!(client.time_for(10_000_000).as_secs() < 600);
+    }
+
+    /// Client mit so kurzer Zeitgrenze, dass sich das Warten testen lässt.
+    fn impatient(url: &str) -> WebDavClient {
+        let timeout = std::time::Duration::from_secs(1);
+        WebDavClient {
+            client: http_client(timeout).unwrap(),
+            timeout,
+            ..WebDavClient::new(url, "u", "p", "notes").unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_large_image_may_upload_longer_than_other_requests() {
+        let server = MockServer::start().await;
+        let slow = ResponseTemplate::new(201).set_delay(std::time::Duration::from_millis(1500));
+        Mock::given(method("PUT"))
+            .respond_with(slow)
+            .mount(&server)
+            .await;
+        let client = impatient(&server.uri());
+        let large = vec![7; 2 * MIN_BYTES_PER_SEC as usize];
+        client
+            .put_asset("a.png", &large, "image/png")
+            .await
+            .unwrap();
+        // Ein kleines Bild und eine Notiz warten nicht länger als bisher.
+        let small = client.put_asset("a.png", b"small", "image/png").await;
+        assert!(matches!(small, Err(AppError::NetworkError(_))));
+        let note = Note::new("Note".to_string(), "dev".to_string());
+        assert!(client.save_note(&note, false, None).await.is_err());
+    }
+
+    /// Schickt sofort `first` Bytes eines Bildes mit `total` Bytes, den Rest nach `pause`.
+    async fn slow_image(first: usize, total: usize, pause: u64) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n\r\n");
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&vec![7; first]).await;
+            tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+            let _ = socket.write_all(&vec![7; total - first]).await;
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn test_a_large_image_may_download_longer_but_never_hangs() {
+        let second = MIN_BYTES_PER_SEC as usize;
+        let url = slow_image(2 * second, 3 * second, 1500).await;
+        let image = impatient(&url).get_asset("a.png").await.unwrap();
+        assert_eq!(image, vec![7; 3 * second]);
+
+        // Kommt nichts mehr, endet es nach der gewöhnlichen Frist, egal wie groß das Bild ist.
+        let url = slow_image(10, 100 * second, 60_000).await;
+        let started = std::time::Instant::now();
+        let stalled = impatient(&url).get_asset("a.png").await;
+        assert!(matches!(stalled, Err(AppError::NetworkError(_))));
+        assert!(started.elapsed().as_secs() < 5);
     }
 }
