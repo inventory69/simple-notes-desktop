@@ -23,7 +23,7 @@ describe('encryption state', () => {
 
   it('should stay quiet while sync runs', () => {
     expect(encryptionWarning(state())).toBeNull();
-    expect(describeEncryption(state()).text).toMatch(/^Off/);
-    expect(describeEncryption(state({ encrypted: true })).text).toMatch(/^On/);
+    expect(describeEncryption(state()).state).toBe('Off');
+    expect(describeEncryption(state({ encrypted: true })).state).toBe('On');
   });
 });

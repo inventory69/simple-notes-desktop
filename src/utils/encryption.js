@@ -34,11 +34,9 @@ export function encryptionWarning({ blocked, undecryptable }) {
 
 /** The same for the settings, where the normal state is shown too. */
 export function describeEncryption(status) {
-  return (
-    encryptionWarning(status) ?? {
-      text: status.encrypted
-        ? 'On. Notes, folders and images are encrypted before they are uploaded.'
-        : 'Off. You can turn it on in the Android app.',
-    }
-  );
+  const warning = encryptionWarning(status);
+  if (warning) return { ...warning, state: status.encrypted ? 'On' : '' };
+  return status.encrypted
+    ? { state: 'On', text: 'Notes, folders and images are encrypted before they are uploaded' }
+    : { state: 'Off', text: 'Turn it on in the Android app, then unlock this computer here' };
 }

@@ -25,3 +25,12 @@ global.ResizeObserver ??= class {
   observe() {}
   disconnect() {}
 };
+
+// jsdom kennt <dialog>, aber nicht das Öffnen
+HTMLDialogElement.prototype.showModal ??= function () {
+  if (this.open) throw new Error('already open');
+  this.open = true;
+};
+HTMLDialogElement.prototype.close ??= function () {
+  this.open = false;
+};

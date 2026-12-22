@@ -1,291 +1,142 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { dialogService } from '../services/DialogService.js';
 
-describe('DialogService', () => {
-  let dialogService;
+const $ = (id) => document.getElementById(id);
+const ok = () => $('dialog-confirm-btn');
+const cancel = () => $('dialog-cancel-btn');
+const input = () => $('dialog-input');
+const error = () => $('dialog-error').textContent;
+const pressEscape = () => $('universal-dialog').dispatchEvent(new Event('cancel', { cancelable: true }));
 
-  beforeEach(async () => {
-    // Clean DOM
+describe('dialogs', () => {
+  beforeEach(() => {
     document.body.innerHTML = '';
-
-    // Fresh import each time
-    vi.resetModules();
-    const mod = await import('../services/DialogService.js');
-    dialogService = mod.dialogService;
+    dialogService._last = null;
   });
 
-  afterEach(() => {
-    document.body.innerHTML = '';
+  it('asks and answers', async () => {
+    const yes = dialogService.confirm({ title: 'T', message: 'One\n\nTwo', confirmText: 'Go' });
+    expect(dialogService.isOpen).toBe(true);
+    expect($('dialog-title').textContent).toBe('T');
+    expect([...$('dialog-message').children].map((p) => p.textContent)).toEqual(['One', 'Two']);
+    ok().click();
+    await expect(yes).resolves.toBe(true);
+    expect(dialogService.isOpen).toBe(false);
+
+    const no = dialogService.confirm({ title: 'T' });
+    cancel().click();
+    await expect(no).resolves.toBe(false);
+    const left = dialogService.confirm({ title: 'T' });
+    pressEscape();
+    await expect(left).resolves.toBe(false);
   });
 
-  describe('initialization', () => {
-    it('should create the dialog element in DOM', () => {
-      const dialog = document.getElementById('universal-dialog');
-      expect(dialog).toBeTruthy();
-    });
+  it('puts the actions on the right and the focus on the safe choice', async () => {
+    const actions = () => [...document.querySelectorAll('.dialog-actions button')].map((b) => b.className);
+    dialogService.confirm({ title: 'T' });
+    expect(actions()).toEqual(['btn-secondary', 'btn-primary']);
+    expect(document.activeElement).toBe(ok());
+    cancel().click();
+    await Promise.resolve();
 
-    it('should have all required elements', () => {
-      expect(document.getElementById('dialog-title')).toBeTruthy();
-      expect(document.getElementById('dialog-message')).toBeTruthy();
-      expect(document.getElementById('dialog-confirm-btn')).toBeTruthy();
-      expect(document.getElementById('dialog-cancel-btn')).toBeTruthy();
-      expect(document.getElementById('dialog-icon')).toBeTruthy();
-    });
+    const deletion = dialogService.confirmDeletion(2);
+    expect($('dialog-title').textContent).toBe('Move 2 notes to trash?');
+    expect(actions()).toEqual(['btn-secondary', 'btn-danger']);
+    expect(document.activeElement).toBe(cancel());
+    cancel().click();
+    await deletion;
 
-    it('should start hidden', () => {
-      const dialog = document.getElementById('universal-dialog');
-      expect(dialog.classList.contains('hidden')).toBe(true);
-    });
+    const message = dialogService.error({ message: 'M' });
+    expect(actions()).toEqual(['btn-primary']);
+    ok().click();
+    await message;
+
+    const change = dialogService.confirmRemoteTargetChange({ kind: 'folder', atRisk: 1 });
+    expect(actions()).toEqual(['btn-secondary', 'btn-danger', 'btn-primary']);
+    expect(document.activeElement).toBe(ok());
+    expect($('universal-dialog').textContent).toContain('1 note is not synced yet');
+    $('dialog-other-btn').click();
+    await expect(change).resolves.toBe('replace');
   });
 
-  describe('confirm()', () => {
-    it('should show dialog with correct title and message', async () => {
-      const promise = dialogService.confirm({
-        title: 'Delete Note',
-        message: 'Are you sure?',
-        confirmText: 'Delete',
-        cancelText: 'Cancel',
-        type: 'danger',
-      });
-
-      expect(document.getElementById('dialog-title').textContent).toBe('Delete Note');
-      expect(document.getElementById('dialog-message').textContent).toBe('Are you sure?');
-      expect(document.getElementById('dialog-confirm-btn').textContent).toBe('Delete');
-      expect(document.getElementById('dialog-cancel-btn').textContent).toBe('Cancel');
-
-      // Dialog should be visible
-      const dialog = document.getElementById('universal-dialog');
-      expect(dialog.classList.contains('hidden')).toBe(false);
-
-      // Click confirm
-      document.getElementById('dialog-confirm-btn').click();
-      const result = await promise;
-      expect(result).toBe(true);
-    });
-
-    it('should return false when cancelled', async () => {
-      const promise = dialogService.confirm({
-        title: 'Test',
-        message: 'Test message',
-      });
-
-      document.getElementById('dialog-cancel-btn').click();
-      const result = await promise;
-      expect(result).toBe(false);
-    });
-
-    it('should hide dialog after confirm', async () => {
-      const promise = dialogService.confirm({
-        title: 'Test',
-        message: 'Test',
-      });
-
-      document.getElementById('dialog-confirm-btn').click();
-      await promise;
-
-      const dialog = document.getElementById('universal-dialog');
-      expect(dialog.classList.contains('hidden')).toBe(true);
-    });
-
-    it('should show cancel button for confirm dialog', () => {
-      dialogService.confirm({
-        title: 'Test',
-        message: 'Test',
-      });
-
-      const cancelBtn = document.getElementById('dialog-cancel-btn');
-      expect(cancelBtn.style.display).not.toBe('none');
-    });
-
-    it('should apply danger button class for danger type', () => {
-      dialogService.confirm({
-        title: 'Delete',
-        message: 'Sure?',
-        type: 'danger',
-      });
-
-      const confirmBtn = document.getElementById('dialog-confirm-btn');
-      expect(confirmBtn.className).toBe('btn-danger');
-    });
+  it('shows a second dialog after the first instead of over it', async () => {
+    const first = dialogService.confirm({ title: 'First' });
+    const second = dialogService.error({ title: 'Second', message: 'M' });
+    expect($('dialog-title').textContent).toBe('First');
+    ok().click();
+    await expect(first).resolves.toBe(true);
+    await vi.waitFor(() => expect($('dialog-title').textContent).toBe('Second'));
+    ok().click();
+    await second;
+    expect(dialogService.isOpen).toBe(false);
   });
 
-  describe('alert()', () => {
-    it('should hide cancel button', () => {
-      dialogService.alert({
-        title: 'Info',
-        message: 'Something happened',
-      });
-
-      const cancelBtn = document.getElementById('dialog-cancel-btn');
-      expect(cancelBtn.style.display).toBe('none');
-    });
-
-    it('should return true when confirmed', async () => {
-      const promise = dialogService.alert({
-        title: 'Info',
-        message: 'OK',
-      });
-
-      document.getElementById('dialog-confirm-btn').click();
-      const result = await promise;
-      expect(result).toBe(true);
-    });
-
-    it('should use custom button text', () => {
-      dialogService.alert({
-        title: 'Test',
-        message: 'Test',
-        buttonText: 'Got it',
-      });
-
-      expect(document.getElementById('dialog-confirm-btn').textContent).toBe('Got it');
-    });
+  it('never shows a name as HTML', () => {
+    dialogService.confirmFolderDelete({ folderName: '<img src=x>', isNotEmpty: true });
+    expect($('dialog-title').textContent).toContain('<img src=x>');
+    expect(document.querySelector('.dialog img')).toBeNull();
   });
 
-  describe('shorthand methods', () => {
-    it('error() should set title to Error', () => {
-      dialogService.error({ message: 'Oops' });
-      expect(document.getElementById('dialog-title').textContent).toBe('Error');
-    });
+  it('keeps the dialog open on an error and passes the secret untrimmed', async () => {
+    const submit = vi.fn().mockRejectedValueOnce('Wrong passphrase').mockResolvedValueOnce(undefined);
+    const done = dialogService.confirmAsync({ title: 'T', confirmText: 'Unlock', secret: true, submit });
+    expect(input().type).toBe('password');
+    expect(document.activeElement).toBe(input());
+    ok().click();
+    await vi.waitFor(() => expect(error()).toContain('Enter the passphrase'));
+    expect(submit).not.toHaveBeenCalled();
 
-    it('success() should set title to Success', () => {
-      dialogService.success({ message: 'Done' });
-      expect(document.getElementById('dialog-title').textContent).toBe('Success');
-    });
+    input().value = ' wrong ';
+    ok().click();
+    await vi.waitFor(() => expect(error()).toBe('Wrong passphrase'));
+    expect(submit).toHaveBeenCalledWith(' wrong ');
+    expect(dialogService.isOpen).toBe(true);
+    expect(ok().disabled).toBe(false);
+    expect(ok().textContent).toBe('Unlock');
 
-    it('warning() should set title to Warning', () => {
-      dialogService.warning({ message: 'Watch out' });
-      expect(document.getElementById('dialog-title').textContent).toBe('Warning');
-    });
-
-    it('info() should set title to Information', () => {
-      dialogService.info({ message: 'FYI' });
-      expect(document.getElementById('dialog-title').textContent).toBe('Information');
-    });
-
-    it('error() should apply btn-danger class', () => {
-      dialogService.error({ message: 'Oops' });
-      expect(document.getElementById('dialog-confirm-btn').className).toBe('btn-danger');
-    });
-
-    it('success() should apply btn-success class', () => {
-      dialogService.success({ message: 'Done' });
-      expect(document.getElementById('dialog-confirm-btn').className).toBe('btn-success');
-    });
-
-    it('warning() should apply btn-warning class', () => {
-      dialogService.warning({ message: 'Watch out' });
-      expect(document.getElementById('dialog-confirm-btn').className).toBe('btn-warning');
-    });
+    const field = input();
+    ok().click();
+    await expect(done).resolves.toBe(true);
+    expect(field.value).toBe('');
   });
 
-  describe('keyboard handling', () => {
-    it('should close confirm dialog on Escape', async () => {
-      const promise = dialogService.confirm({
-        title: 'Test',
-        message: 'Test',
-      });
-
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-      const result = await promise;
-      expect(result).toBe(false);
-    });
-
-    it('should confirm on Enter', async () => {
-      const promise = dialogService.confirm({
-        title: 'Test',
-        message: 'Test',
-      });
-
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
-      const result = await promise;
-      expect(result).toBe(true);
-    });
+  it('cannot be left while submit is running', async () => {
+    let finish;
+    const submit = vi.fn(() => new Promise((resolve) => (finish = resolve)));
+    const done = dialogService.confirmAsync({ title: 'T', confirmText: 'Go', submit });
+    ok().click();
+    pressEscape();
+    expect(dialogService.isOpen).toBe(true);
+    expect(cancel().disabled).toBe(true);
+    document.querySelector('.dialog form').dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(submit).toHaveBeenCalledTimes(1);
+    finish();
+    await expect(done).resolves.toBe(true);
   });
 
-  describe('icon rendering', () => {
-    it('should render info icon', () => {
-      dialogService.alert({ title: 'Info', message: 'Test', type: 'info' });
-      const iconContainer = document.getElementById('dialog-icon');
-      expect(iconContainer.classList.contains('dialog-icon-info')).toBe(true);
-      expect(iconContainer.innerHTML).toContain('svg');
-    });
+  it('checks a folder name before it closes', async () => {
+    const taken = ['Work', 'Travel'];
+    const created = dialogService.promptFolderName({ taken });
+    for (const [name, reason] of [
+      [' ', 'Enter a name'],
+      ['a/b', 'not allowed'],
+      ['work', 'already a folder'],
+    ]) {
+      input().value = name;
+      ok().click();
+      await vi.waitFor(() => expect(error()).toContain(reason));
+    }
+    input().value = ' Home ';
+    $('dialog-local-only').checked = true;
+    ok().click();
+    await expect(created).resolves.toEqual({ name: 'Home', localOnly: true });
 
-    it('should render error icon', () => {
-      dialogService.error({ message: 'Test' });
-      const iconContainer = document.getElementById('dialog-icon');
-      expect(iconContainer.classList.contains('dialog-icon-error')).toBe(true);
-    });
-
-    it('should render danger icon', () => {
-      dialogService.confirm({ title: 'Del', message: 'Sure?', type: 'danger' });
-      const iconContainer = document.getElementById('dialog-icon');
-      expect(iconContainer.classList.contains('dialog-icon-danger')).toBe(true);
-    });
-
-    it('should render success icon', () => {
-      dialogService.success({ message: 'Done' });
-      const iconContainer = document.getElementById('dialog-icon');
-      expect(iconContainer.classList.contains('dialog-icon-success')).toBe(true);
-    });
-
-    it('should render warning icon', () => {
-      dialogService.warning({ message: 'Watch out' });
-      const iconContainer = document.getElementById('dialog-icon');
-      expect(iconContainer.classList.contains('dialog-icon-warning')).toBe(true);
-    });
-  });
-
-  describe('confirmAsync()', () => {
-    const input = () => document.getElementById('dialog-input');
-    const confirmBtn = () => document.getElementById('dialog-confirm-btn');
-    const hidden = () => document.getElementById('universal-dialog').classList.contains('hidden');
-
-    it('should keep the dialog open on an error and pass the secret untrimmed', async () => {
-      const submit = vi.fn().mockRejectedValueOnce('Wrong passphrase').mockResolvedValueOnce(undefined);
-      const promise = dialogService.confirmAsync({ title: 'T', message: 'M', secret: 'Passphrase', submit });
-      expect(input().type).toBe('password');
-      confirmBtn().click();
-      expect(submit).not.toHaveBeenCalled();
-
-      input().value = ' wrong ';
-      confirmBtn().click();
-      await vi.waitFor(() => expect(document.querySelector('.dialog-error').textContent).toBe('Wrong passphrase'));
-      expect(submit).toHaveBeenCalledWith(' wrong ');
-      expect(hidden()).toBe(false);
-      expect(dialogService.isOpen).toBe(true);
-      expect(document.activeElement).toBe(input());
-      expect(confirmBtn().disabled).toBe(false);
-
-      const field = input();
-      confirmBtn().click();
-      await expect(promise).resolves.toBe(true);
-      expect(hidden()).toBe(true);
-      expect(field.value).toBe('');
-    });
-
-    it('should ignore cancelling and a second confirm while submit is running', async () => {
-      let finish;
-      const submit = vi.fn(() => new Promise((resolve) => (finish = resolve)));
-      const promise = dialogService.confirmAsync({ title: 'T', message: 'M', submit });
-      confirmBtn().click();
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
-      expect(hidden()).toBe(false);
-      expect(submit).toHaveBeenCalledTimes(1);
-      expect(confirmBtn().disabled).toBe(true);
-      finish();
-      await expect(promise).resolves.toBe(true);
-      expect(confirmBtn().disabled).toBe(false);
-    });
-
-    it('should not confirm with Enter on the cancel button', async () => {
-      const submit = vi.fn();
-      const promise = dialogService.confirmAsync({ title: 'T', message: 'M', submit });
-      const cancel = document.getElementById('dialog-cancel-btn');
-      cancel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-      expect(submit).not.toHaveBeenCalled();
-      cancel.click();
-      await expect(promise).resolves.toBe(false);
-    });
+    const renamed = dialogService.promptFolderName({ name: 'Work', taken });
+    expect(input().value).toBe('Work');
+    ok().click();
+    await expect(renamed).resolves.toEqual({ name: 'Work', localOnly: false });
+    const dropped = dialogService.promptFolderName({ taken });
+    cancel().click();
+    await expect(dropped).resolves.toBeNull();
   });
 });

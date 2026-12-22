@@ -7,33 +7,35 @@ import { parseChangelog, shouldShowChangelogTeaser } from '../utils/changelogPar
 
 const LAST_SEEN_KEY = 'changelogLastSeenVersion';
 
+/** Alle Versionen als HTML, für die Seite „What's new" in den Einstellungen. */
+export function changelogHtml() {
+  const versions = parseChangelog(changelogMd).map(
+    ({ version, date, body }) =>
+      `<h2>${version} <small>${date}</small></h2><div class="preview">${marked.parse(body)}</div>`,
+  );
+  return DOMPurify.sanitize(versions.join(''));
+}
+
 /**
- * "What's new" post-update teaser + full changelog view.
- * Desktop port of the Android UpdateChangelogSheet/ChangelogScreen pair — there's no
- * Fastlane pipeline here, so the teaser text comes from a single manually-maintained
- * changelog-short.txt (current release only) instead of per-version files.
+ * Hinweis in der Seitenleiste, einmal nach einem Update. Entspricht UpdateChangelogSheet in Android; der
+ * Text kommt hier aus changelog-short.txt, die nur die aktuelle Version beschreibt.
  */
 export class ChangelogDialog {
   constructor() {
     this.teaserEl = document.getElementById('changelog-teaser');
     this.teaserTitleEl = document.getElementById('changelog-teaser-title');
     this.teaserTextEl = document.getElementById('changelog-teaser-text');
-    this.teaserViewBtn = document.getElementById('changelog-teaser-view-btn');
-    this.teaserDismissBtn = document.getElementById('changelog-teaser-dismiss');
+    this.onViewAllCallback = null;
 
-    this.dialog = document.getElementById('changelog-dialog');
-    this.closeBtn = document.getElementById('changelog-dialog-close-btn');
-    this.cardsContainer = document.getElementById('changelog-cards');
-
-    this._versions = parseChangelog(changelogMd);
-    this._rendered = false;
-
-    this.teaserViewBtn.addEventListener('click', () => {
+    document.getElementById('changelog-teaser-view-btn').addEventListener('click', () => {
       this.hideTeaser();
-      this.showFull();
+      this.onViewAllCallback?.();
     });
-    this.teaserDismissBtn.addEventListener('click', () => this.hideTeaser());
-    this.closeBtn.addEventListener('click', () => this.hideFull());
+    document.getElementById('changelog-teaser-dismiss').addEventListener('click', () => this.hideTeaser());
+  }
+
+  onViewAll(callback) {
+    this.onViewAllCallback = callback;
   }
 
   async maybeShowTeaser() {
@@ -67,34 +69,5 @@ export class ChangelogDialog {
 
   hideTeaser() {
     this.teaserEl.classList.add('hidden');
-  }
-
-  showFull() {
-    if (!this._rendered) {
-      this._renderCards();
-      this._rendered = true;
-    }
-    this.dialog.classList.remove('hidden');
-  }
-
-  hideFull() {
-    this.dialog.classList.add('hidden');
-  }
-
-  _renderCards() {
-    this.cardsContainer.innerHTML = '';
-    for (const { version, date, body } of this._versions) {
-      const card = document.createElement('div');
-      card.className = 'changelog-card';
-      const bodyHtml = DOMPurify.sanitize(marked.parse(body));
-      card.innerHTML = `
-        <div class="changelog-card-header">
-          <span class="changelog-version-badge">v${version}</span>
-          <span class="changelog-date">${date}</span>
-        </div>
-        <div class="changelog-card-body">${bodyHtml}</div>
-      `;
-      this.cardsContainer.appendChild(card);
-    }
   }
 }

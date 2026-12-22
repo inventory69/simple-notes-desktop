@@ -72,6 +72,21 @@
             </div>
           </div>
 
+          <!-- Einstellungen: ersetzen Liste und Notiz, solange #main-container .show-settings trägt -->
+          <nav id="settings-nav" class="settings-nav" aria-label="Settings">
+            <div class="settings-nav-top">
+              <button id="settings-back-btn" class="btn-round" data-icon="back" title="Back to notes" aria-label="Back to notes" type="button"></button>
+              <strong>Settings</strong>
+            </div>
+            <button class="settings-nav-item" data-section="appearance" data-icon="look" type="button">Appearance</button>
+            <button class="settings-nav-item" data-section="connection" data-icon="cloud" type="button">Connection</button>
+            <button class="settings-nav-item" data-section="markdown" data-icon="md" type="button">Markdown export</button>
+            <button class="settings-nav-item" data-section="system" data-icon="screen" type="button">System</button>
+            <button class="settings-nav-item" data-section="activity" data-icon="clock" type="button">Activity log</button>
+            <button class="settings-nav-item" data-section="about" data-icon="info" type="button">About</button>
+            <button class="settings-nav-item" data-section="news" data-icon="gift" type="button">What’s new</button>
+          </nav>
+
           <div class="list-footer">
             <button id="sync-btn" class="btn-sync" type="button"><span id="sync-icon"></span><span id="sync-label" aria-live="polite"></span></button>
             <button id="archive-view-btn" class="btn-round" data-icon="archive" title="Archive" aria-label="Archive" type="button"></button>
@@ -123,287 +138,177 @@
               <div id="checklist-container" class="checklist-container hidden"></div>
             </div>
           </div>
-        </div>
-      </div>
 
-      <!-- Settings Dialog -->
-      <div id="settings-dialog" class="dialog hidden">
-        <div class="dialog-content">
-          <div class="settings-dialog-header">
-            <button id="settings-back-btn" class="btn-icon hidden" type="button" title="Back" aria-label="Back to settings">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="15 18 9 12 15 6"></polyline>
-              </svg>
-            </button>
-            <h2>Settings</h2>
-          </div>
-          <div class="dialog-scroll-body">
-
-            <!-- Home: navigation cards -->
-            <div id="settings-home" class="settings-home">
-              <button class="settings-nav-card" data-section="appearance" type="button">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>
-                </svg>
-                <span class="settings-nav-label">Appearance</span>
-                <svg class="settings-nav-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
-              </button>
-              <button class="settings-nav-card" data-section="connection" type="button">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/>
-                </svg>
-                <span class="settings-nav-label">Connection<span id="connection-folder-subtitle" class="settings-nav-sublabel"></span></span>
-                <svg class="settings-nav-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
-              </button>
-              <button class="settings-nav-card" data-section="markdown" type="button">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>
-                </svg>
-                <span class="settings-nav-label">Markdown Export<span id="markdown-nav-sublabel" class="settings-nav-sublabel"></span></span>
-                <svg class="settings-nav-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
-              </button>
-              <button class="settings-nav-card" data-section="system" type="button">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>
-                </svg>
-                <span class="settings-nav-label">System</span>
-                <svg class="settings-nav-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
-              </button>
-              <button class="settings-nav-card" data-section="activity" type="button">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>
-                </svg>
-                <span class="settings-nav-label">Activity Log</span>
-                <svg class="settings-nav-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
-              </button>
-              <button id="updates-card" class="settings-nav-card hidden" data-section="updates" type="button">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <polyline points="8 17 12 21 16 17"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/>
-                </svg>
-                <span class="settings-nav-label">Updates</span>
-                <svg class="settings-nav-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
-              </button>
-              <button class="settings-nav-card" data-section="about" type="button">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
-                </svg>
-                <span class="settings-nav-label">About</span>
-                <svg class="settings-nav-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
-              </button>
-            </div>
-
-            <!-- Appearance -->
-            <div class="settings-section hidden" data-section="appearance">
-              <h3>Appearance</h3>
-              <div class="form-group">
-                <label>Theme</label>
-                <div id="theme-grid" class="theme-grid" role="group" aria-label="Theme"></div>
-              </div>
-              <div class="form-group">
-                <label>Font Size</label>
-                <div class="chip-selector" id="font-size-chips">
-                  <button class="chip" data-value="small" type="button">
-                    <span class="chip-preview" style="font-size:0.85em">Aa</span>
-                    <span>Small</span>
-                  </button>
-                  <button class="chip" data-value="system" type="button">
-                    <span class="chip-preview" style="font-size:1em">Aa</span>
-                    <span>System</span>
-                  </button>
-                  <button class="chip" data-value="normal" type="button">
-                    <span class="chip-preview" style="font-size:1em">Aa</span>
-                    <span>Normal</span>
-                  </button>
-                  <button class="chip" data-value="large" type="button">
-                    <span class="chip-preview" style="font-size:1.15em">Aa</span>
-                    <span>Large</span>
-                  </button>
-                  <button class="chip" data-value="xlarge" type="button">
-                    <span class="chip-preview" style="font-size:1.3em">Aa</span>
-                    <span>XLarge</span>
-                  </button>
-                </div>
-              </div>
-              <div class="form-group">
-                <label for="default-open-mode-select">Open text notes in</label>
-                <select id="default-open-mode-select">
-                  <option value="edit">Edit mode</option>
-                  <option value="preview">Preview</option>
-                </select>
-              </div>
-              <div class="form-group">
-                <label for="image-compression-select">Image compression</label>
-                <select id="image-compression-select">
-                  <option value="compressed">Compressed (recommended)</option>
-                  <option value="lossless">Lossless</option>
-                  <option value="original">Original</option>
-                </select>
-                <small class="form-hint" id="image-compression-hint">
-                  WebP, resized to max. 1920px. Smaller files; strips EXIF/GPS location data.
-                </small>
-                <small class="form-hint">Applies when you insert a new image. Already-inserted images are not reprocessed.</small>
-              </div>
-              <div class="form-group">
-                <label for="default-image-size-select">Default image size</label>
-                <select id="default-image-size-select">
-                  <option value="25">Small</option>
-                  <option value="50">Medium</option>
-                  <option value="75">Large</option>
-                  <option value="100">Full</option>
-                </select>
-                <small class="form-hint">Applies when you insert a new image. Change an individual image's size from its right-click menu.</small>
-              </div>
-              <div class="form-group">
-                <label>
-                  <input type="checkbox" id="autosave-checkbox" />
-                  Autosave
-                </label>
-              </div>
-            </div>
-
-            <!-- Connection -->
-            <div class="settings-section hidden" data-section="connection">
-              <h3>Connection</h3>
-              <div class="form-group">
-                <label>
-                  <input type="checkbox" id="offline-mode-checkbox" />
-                  Offline mode
-                </label>
-                <small class="form-hint">Local mode: notes are kept on this device only. No automatic synchronization.</small>
-              </div>
-              <div class="form-group">
-                <label for="settings-server-url">Server URL</label>
-                <input type="text" id="settings-server-url" placeholder="http://192.168.1.10:8080" />
-              </div>
-              <div class="form-group">
-                <label for="settings-username">Username</label>
-                <input type="text" id="settings-username" autocomplete="username" />
-              </div>
-              <div class="form-group">
-                <label for="settings-password">Password</label>
-                <input type="password" id="settings-password" autocomplete="current-password" />
-              </div>
-              <details class="advanced-toggle" id="sync-folder-advanced">
-                <summary>Advanced</summary>
-                <div class="form-group">
-                  <label for="sync-folder-input">Sync Folder</label>
-                  <div class="sync-folder-input-wrapper">
-                    <span class="sync-folder-prefix">/</span>
-                    <input type="text" id="sync-folder-input" placeholder="notes" maxlength="50" />
-                    <span class="sync-folder-suffix">/</span>
+          <!-- Alles mit data-setting gilt sofort. Server, Ordner und Offline-Modus haben es mit Absicht
+               nicht: Sie ändern sich nur über „Connect" und den Schalter selbst (SettingsDialog.js). -->
+          <div id="settings" class="settings">
+            <section class="settings-page" data-section="appearance" hidden>
+              <h1>Appearance</h1>
+              <div id="theme-grid" class="themes" role="group" aria-label="Theme" data-setting="theme"></div>
+              <h2>Text</h2>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div>Font size</div>
+                  <div class="segments" role="group" aria-label="Font size" data-setting="font_size">
+                    <button data-value="small" type="button">Small</button>
+                    <button data-value="normal" type="button">Normal</button>
+                    <button data-value="large" type="button">Large</button>
+                    <button data-value="xlarge" type="button">Extra large</button>
                   </div>
-                  <small class="form-hint">WebDAV folder for notes (default: "notes"). Only letters, numbers, dash and underscore.</small>
-                  <small class="form-hint">Use the same server and folder as the Android/web app. Don't enter the "-md" markdown folder — it's derived automatically.</small>
                 </div>
-              </details>
-              <div class="form-group">
-                <button id="test-connection-btn" class="btn-secondary" type="button">Test connection</button>
-                <span id="connection-status" class="form-hint">Status: Offline</span>
+                <div class="settings-row">
+                  <div>Open text notes in</div>
+                  <div class="segments" role="group" aria-label="Open text notes in" data-setting="default_open_mode">
+                    <button data-value="preview" type="button">Preview</button>
+                    <button data-value="edit" type="button">Edit mode</button>
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <label for="autosave-checkbox">Autosave<small>Saves while you type</small></label>
+                  <input type="checkbox" class="switch" id="autosave-checkbox" data-setting="autosave" />
+                </div>
               </div>
-              <div class="form-group" id="encryption-group" hidden>
-                <label>End-to-end encryption</label>
-                <small class="form-hint" id="encryption-status"></small>
-                <button id="encryption-btn" class="btn-secondary" type="button" hidden></button>
+              <h2>New images</h2>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <label for="image-compression-select">Compression<small id="image-compression-hint"></small></label>
+                  <select id="image-compression-select" data-setting="image_compression_mode">
+                    <option value="compressed">Compressed</option>
+                    <option value="lossless">Lossless</option>
+                    <option value="original">Original</option>
+                  </select>
+                </div>
+                <div class="settings-row">
+                  <div>Size in the note</div>
+                  <div class="segments" role="group" aria-label="Size in the note" data-setting="default_image_size_percent">
+                    <button data-value="25" type="button">Small</button>
+                    <button data-value="50" type="button">Medium</button>
+                    <button data-value="75" type="button">Large</button>
+                    <button data-value="100" type="button">Full</button>
+                  </div>
+                </div>
               </div>
-            </div>
+            </section>
 
-            <!-- Markdown Export -->
-            <div class="settings-section hidden" data-section="markdown">
-              <h3>Markdown Export</h3>
-              <div class="form-group">
-                <label>
-                  <input type="checkbox" id="markdown-export-checkbox" />
-                  Markdown export
-                </label>
-                <small class="form-hint">Also mirror notes as human-readable .md files in a "-md" folder next to the JSON (off by default).</small>
+            <section class="settings-page" data-section="connection" hidden>
+              <h1>Connection</h1>
+              <form id="connection-form" novalidate>
+                <fieldset id="connection-fields">
+                  <div class="settings-group">
+                    <div class="settings-row">
+                      <label for="offline-mode-checkbox">Offline mode<small>Notes stay on this device, nothing is synced</small></label>
+                      <input type="checkbox" class="switch" id="offline-mode-checkbox" />
+                    </div>
+                  </div>
+                  <h2>WebDAV server</h2>
+                  <div class="settings-group">
+                    <div class="settings-row">
+                      <label for="settings-server-url">Address</label>
+                      <input type="text" id="settings-server-url" placeholder="http://192.168.1.10:8080" autocomplete="off" spellcheck="false" />
+                    </div>
+                    <div class="settings-row">
+                      <label for="settings-username">Username</label>
+                      <input type="text" id="settings-username" autocomplete="off" spellcheck="false" />
+                    </div>
+                    <div class="settings-row">
+                      <label for="settings-password">Password</label>
+                      <input type="password" id="settings-password" autocomplete="off" />
+                    </div>
+                    <div class="settings-row">
+                      <label for="sync-folder-input">Sync folder<small>The same folder as in the Android app, without “-md”</small></label>
+                      <input type="text" id="sync-folder-input" placeholder="notes" maxlength="50" autocomplete="off" spellcheck="false" />
+                    </div>
+                    <div class="settings-row">
+                      <div role="status"><span id="connection-status"></span><small id="connection-hint"></small></div>
+                      <button id="connect-btn" class="btn-secondary" type="submit">Connect</button>
+                    </div>
+                  </div>
+                </fieldset>
+              </form>
+              <div id="encryption-group" hidden>
+                <h2>Encryption</h2>
+                <div class="settings-group">
+                  <div class="settings-row">
+                    <div>End-to-end encryption<small id="encryption-text"></small></div>
+                    <output id="encryption-state"></output>
+                    <button id="encryption-btn" class="btn-primary" type="button" hidden></button>
+                  </div>
+                </div>
               </div>
-            </div>
+            </section>
 
-            <!-- System -->
-            <div class="settings-section hidden" data-section="system">
-              <h3>System</h3>
-              <div class="form-group">
-                <label>
-                  <input type="checkbox" id="tray-checkbox" />
-                  Minimize to system tray
-                </label>
-                <small class="form-hint">Keep running in the background when the window is closed</small>
+            <section class="settings-page" data-section="markdown" hidden>
+              <h1>Markdown export</h1>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <label for="markdown-export-checkbox">Write .md files<small>Readable copies in the folder “<span id="markdown-folder">notes-md</span>” next to the synced notes</small></label>
+                  <input type="checkbox" class="switch" id="markdown-export-checkbox" data-setting="markdown_export" />
+                </div>
               </div>
-              <div class="form-group">
-                <label>
-                  <input type="checkbox" id="autostart-checkbox" />
-                  Start with system
-                </label>
-                <small class="form-hint">Launch automatically when you log in</small>
-              </div>
-              <div class="form-group">
-                <label>Device ID</label>
-                <input type="text" id="device-id" readonly />
-              </div>
-            </div>
+            </section>
 
-            <!-- Activity Log -->
-            <div class="settings-section hidden" data-section="activity">
-              <h3>Activity Log</h3>
-              <div class="form-group">
-                <small class="form-hint">Human-readable history of sync events, trashes, restores and conflicts — per device.</small>
-                <div id="activity-log-list" class="activity-log-list"></div>
-                <div id="activity-log-empty" class="form-hint hidden">No activity yet.</div>
+            <section class="settings-page" data-section="system" hidden>
+              <h1>System</h1>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <label for="tray-checkbox">Minimize to system tray<small>Keeps syncing when the window is closed</small></label>
+                  <input type="checkbox" class="switch" id="tray-checkbox" data-setting="minimize_to_tray" />
+                </div>
+                <div class="settings-row">
+                  <label for="autostart-checkbox">Start with the system<small>Opens when you log in</small></label>
+                  <input type="checkbox" class="switch" id="autostart-checkbox" data-setting="autostart" />
+                </div>
+                <div class="settings-row">
+                  <div>Device ID</div>
+                  <output id="device-id"></output>
+                </div>
               </div>
-              <div class="form-group activity-log-actions">
-                <button id="activity-log-clear-btn" class="btn-secondary" type="button">Clear log</button>
-              </div>
-              <div id="activity-log-status" class="form-hint hidden"></div>
-            </div>
+            </section>
 
-            <!-- Updates Section (nur auf Windows sichtbar, gesteuert per JS) -->
-            <div id="updates-section" class="settings-section hidden" data-section="updates">
-              <h3>Updates</h3>
-              <div class="form-group">
-                <label class="checkbox-label">
-                  <input type="checkbox" id="update-notifications-checkbox" />
-                  Show update notifications
-                </label>
-                <p class="form-hint">Show a popup when an update is available</p>
-              </div>
-              <div class="form-group">
-                <div class="update-check-row">
-                  <button id="check-updates-btn" class="btn-secondary" type="button">Check for Updates</button>
-                  <span id="update-status" class="update-status hidden"></span>
-                </div>
-                <button id="install-update-btn" class="btn-primary update-install-btn hidden" type="button">Install Update</button>
-              </div>
-            </div>
+            <section class="settings-page" data-section="activity" hidden>
+              <h1>Activity log</h1>
+              <div id="activity-log-list" class="settings-group activity-log"></div>
+              <p id="activity-log-empty" hidden>Nothing has happened on this computer yet.</p>
+              <button id="activity-log-clear-btn" class="btn-secondary" type="button">Clear log</button>
+            </section>
 
-            <!-- About Section -->
-            <div class="settings-section hidden" data-section="about">
-              <h3>About</h3>
-              <div class="about-info">
-                <div class="about-row">
-                  <span class="about-label">Version:</span>
-                  <span id="app-version" class="about-value">Loading...</span>
+            <section class="settings-page" data-section="about" hidden>
+              <h1>About</h1>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div>Version</div>
+                  <output id="app-version"></output>
                 </div>
-                <div class="about-row">
-                  <span class="about-label">Changelog:</span>
-                  <button id="view-changelog-btn" class="btn-secondary about-changelog-btn" type="button">View changelog</button>
+                <div class="settings-row">
+                  <div>Source code</div>
+                  <a href="https://github.com/inventory69/simple-notes-desktop">github.com/inventory69/simple-notes-desktop</a>
                 </div>
-                <div class="about-row">
-                  <span class="about-label">Repository:</span>
-                  <a href="#" id="github-link" class="about-link" title="Open on GitHub">
-                    github.com/inventory69/simple-notes-desktop
-                  </a>
-                </div>
-                <div class="about-row">
-                  <span class="about-label">License:</span>
-                  <span class="about-value">MIT</span>
+                <div class="settings-row">
+                  <div>License</div>
+                  <output>AGPL-3.0</output>
                 </div>
               </div>
-            </div>
-          </div>
-          
-          <div class="form-actions">
-            <button id="save-settings-btn" class="btn-primary" type="button">Save</button>
-            <button id="cancel-settings-btn" class="btn-secondary" type="button">Cancel</button>
+              <!-- Nur Windows, sonst kommt das Update über die Paketverwaltung -->
+              <div id="updates-section" hidden>
+                <h2>Updates</h2>
+                <div class="settings-group">
+                  <div class="settings-row">
+                    <label for="update-notifications-checkbox">Show update notices<small>In the note list, never over a note</small></label>
+                    <input type="checkbox" class="switch" id="update-notifications-checkbox" data-setting="update_notifications" />
+                  </div>
+                  <div class="settings-row">
+                    <div role="status"><span id="update-status"></span><small id="update-hint"></small></div>
+                    <button id="check-updates-btn" class="btn-secondary" type="button">Check now</button>
+                    <button id="install-update-btn" class="btn-primary" type="button" hidden>Install</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="settings-page" data-section="news" hidden>
+              <h1>What’s new</h1>
+              <div id="changelog"></div>
+            </section>
           </div>
         </div>
       </div>
@@ -418,23 +323,6 @@
       <img id="image-viewer-img" alt="" draggable="false" />
       <button id="image-viewer-close" class="btn-round" data-icon="x" title="Close" aria-label="Close picture" type="button"></button>
     </dialog>
-
-    <!-- Changelog Dialog (full history, per-version cards) -->
-    <div id="changelog-dialog" class="dialog hidden">
-      <div class="dialog-content changelog-dialog-content">
-        <div class="settings-dialog-header">
-          <h2>What's New</h2>
-          <button id="changelog-dialog-close-btn" class="btn-icon" type="button" title="Close" aria-label="Close">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line>
-            </svg>
-          </button>
-        </div>
-        <div class="dialog-scroll-body">
-          <div id="changelog-cards" class="changelog-cards"></div>
-        </div>
-      </div>
-    </div>
 
     <script type="module" src="./src/main.js"></script>
   </body>

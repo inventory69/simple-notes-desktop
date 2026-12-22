@@ -1,122 +1,67 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { dialogService } from '../services/DialogService.js';
-import * as tauri from '../services/tauri.js';
+import { readFileSync } from 'node:fs';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../services/tauri.js');
-vi.mock('@tauri-apps/plugin-opener', () => ({
-  openUrl: vi.fn(),
-}));
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('../services/DialogService.js', () => ({
   dialogService: {
-    error: vi.fn().mockResolvedValue(undefined),
-    info: vi.fn().mockResolvedValue(undefined),
-    alert: vi.fn().mockResolvedValue(undefined),
-    success: vi.fn().mockResolvedValue(undefined),
-    confirm: vi.fn().mockResolvedValue(true),
-    confirmAsync: vi.fn().mockResolvedValue(false),
-    confirmRemoteTargetChange: vi.fn().mockResolvedValue(null),
+    error: vi.fn(),
+    confirm: vi.fn(),
+    confirmAsync: vi.fn(),
+    confirmRemoteTargetChange: vi.fn(),
   },
 }));
 
-// Minimal DOM setup for SettingsDialog
-function setupDOM() {
-  document.body.innerHTML = `
-    <div id="settings-dialog" class="dialog hidden">
-      <div class="dialog-content">
-        <button id="settings-back-btn" class="hidden"></button>
-        <div id="theme-grid"></div>
-        <div id="settings-home">
-          <button class="settings-nav-card" data-section="appearance" type="button">Appearance</button>
-          <button class="settings-nav-card" data-section="connection" type="button">Connection</button>
-          <button class="settings-nav-card" data-section="markdown" type="button">Markdown Export<span id="markdown-nav-sublabel"></span></button>
-          <button class="settings-nav-card" data-section="system" type="button">System</button>
-          <button class="settings-nav-card" data-section="activity" type="button">Activity Log</button>
-          <button id="updates-card" class="settings-nav-card hidden" data-section="updates" type="button">Updates</button>
-          <button class="settings-nav-card" data-section="about" type="button">About</button>
-        </div>
-        <div class="settings-section hidden" data-section="appearance">
-          <select id="default-open-mode-select">
-            <option value="edit">Edit mode</option>
-            <option value="preview">Preview</option>
-          </select>
-          <select id="image-compression-select">
-            <option value="compressed">Compressed</option>
-            <option value="lossless">Lossless</option>
-            <option value="original">Original</option>
-          </select>
-          <select id="default-image-size-select">
-            <option value="25">Small</option>
-            <option value="50">Medium</option>
-            <option value="75">Large</option>
-            <option value="100">Full</option>
-          </select>
-          <input type="checkbox" id="autosave-checkbox" />
-        </div>
-        <div class="settings-section hidden" data-section="connection">
-          <input type="checkbox" id="offline-mode-checkbox" />
-          <input type="text" id="settings-server-url" />
-          <input type="text" id="settings-username" />
-          <input type="password" id="settings-password" />
-          <details id="sync-folder-advanced">
-            <summary>Advanced</summary>
-            <input type="text" id="sync-folder-input" placeholder="notes" maxlength="50" />
-          </details>
-          <button id="test-connection-btn" class="btn-secondary" type="button">Test connection</button>
-          <span id="connection-status"></span>
-          <div id="encryption-group" hidden>
-            <small id="encryption-status"></small>
-            <button id="encryption-btn" type="button" hidden></button>
-          </div>
-        </div>
-        <div class="settings-section hidden" data-section="markdown">
-          <input type="checkbox" id="markdown-export-checkbox" />
-        </div>
-        <div class="settings-section hidden" data-section="system">
-          <input type="checkbox" id="tray-checkbox" />
-          <input type="checkbox" id="autostart-checkbox" />
-          <input type="text" id="device-id" readonly />
-        </div>
-        <div class="settings-section hidden" data-section="activity">
-          <div id="activity-log-list"></div>
-          <div id="activity-log-empty" class="hidden"></div>
-          <button id="activity-log-clear-btn" type="button">Clear log</button>
-          <div id="activity-log-status" class="hidden"></div>
-        </div>
-        <div id="updates-section" class="settings-section hidden" data-section="updates">
-          <input type="checkbox" id="update-notifications-checkbox" />
-          <button id="check-updates-btn">Check for Updates</button>
-          <span id="update-status" class="hidden"></span>
-          <button id="install-update-btn" class="hidden">Install Update</button>
-        </div>
-        <div class="settings-section hidden" data-section="about">
-          <span id="app-version">Loading...</span>
-          <a href="#" id="github-link">GitHub</a>
-        </div>
-        <div class="chip-selector" id="font-size-chips">
-          <button class="chip" data-value="small" type="button"><span class="chip-preview">Aa</span><span>Small</span></button>
-          <button class="chip" data-value="system" type="button"><span class="chip-preview">Aa</span><span>System</span></button>
-          <button class="chip" data-value="normal" type="button"><span class="chip-preview">Aa</span><span>Normal</span></button>
-          <button class="chip" data-value="large" type="button"><span class="chip-preview">Aa</span><span>Large</span></button>
-          <button class="chip" data-value="xlarge" type="button"><span class="chip-preview">Aa</span><span>XLarge</span></button>
-        </div>
-        <button id="save-settings-btn">Save</button>
-        <button id="cancel-settings-btn">Cancel</button>
-      </div>
-    </div>
-  `;
-}
+import { SettingsDialog } from '../components/SettingsDialog.js';
+import { dialogService } from '../services/DialogService.js';
+import noteService from '../services/noteService.js';
+import * as tauri from '../services/tauri.js';
 
-describe('SettingsDialog', () => {
-  let SettingsDialog;
+// Die echte Seite, damit ein Feld, das dort dazukommt, auch hier mitläuft
+const page = readFileSync('index.html', 'utf8').match(/<body>([\s\S]*)<\/body>/)[1];
+const $ = (id) => document.getElementById(id);
+const control = (key) => document.querySelector(`[data-setting="${key}"]`);
+const pick = (key, value) => control(key).querySelector(`[data-value="${value}"]`).click();
+const pressed = (key) => control(key).querySelector('[aria-pressed="true"]')?.dataset.value;
+const type = (id, value) => {
+  $(id).value = value;
+  $(id).dispatchEvent(new Event('input', { bubbles: true }));
+};
+const toggle = (id) => $(id).click();
+const settled = () => new Promise((r) => setTimeout(r));
 
-  beforeEach(async () => {
-    setupDOM();
-    vi.clearAllMocks();
+const A = { url: 'http://a.local', username: 'admin', password: 'pw' };
+const B = 'http://b.local';
 
-    // Default mocks
-    tauri.getAppVersion.mockResolvedValue('0.1.0');
-    tauri.getSettings.mockResolvedValue({
-      theme: 'system',
+describe('settings', () => {
+  let stored; // settings.json, wie das Backend es hält
+  let creds;
+  let dialog;
+  let reconnected;
+
+  const online = async () => {
+    stored.offline_mode = false;
+    creds = { ...A };
+    await dialog.show('connection');
+  };
+  const connect = async (fields = {}) => {
+    for (const [id, value] of Object.entries(fields)) type(id, value);
+    $('connect-btn').click();
+    await vi.waitFor(() => expect($('connection-fields').disabled).toBe(false));
+    await settled();
+  };
+  const status = () => $('connection-status').textContent;
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    window.matchMedia.mockReturnValue({ matches: false, addEventListener: vi.fn() });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    openUrl.mockResolvedValue(undefined);
+    document.body.innerHTML = page;
+    $('main-container').classList.remove('hidden');
+    stored = {
+      theme: 'nord',
       autosave: true,
       minimize_to_tray: false,
       autostart: false,
@@ -125,679 +70,459 @@ describe('SettingsDialog', () => {
       default_open_mode: 'edit',
       font_size: 'system',
       offline_mode: true,
+      markdown_export: false,
+      image_compression_mode: 'compressed',
+      default_image_size_percent: 50,
+    };
+    creds = null;
+    tauri.getSettings.mockImplementation(async () => ({ ...stored }));
+    tauri.saveSettings.mockImplementation(async (s) => {
+      await settled(); // die Platte braucht länger als der nächste Klick
+      stored = { ...s };
+    });
+    tauri.getCredentials.mockImplementation(async () => creds && { ...creds });
+    tauri.saveCredentials.mockImplementation(async (c) => {
+      creds = { ...c };
+    });
+    tauri.clearCredentials.mockImplementation(async () => {
+      creds = null;
     });
     tauri.getDeviceId.mockResolvedValue('tauri-abc123');
-    tauri.getCredentials.mockResolvedValue(null);
-    tauri.saveSettings.mockResolvedValue();
-    tauri.saveCredentials.mockResolvedValue();
-    tauri.updateTraySetting.mockResolvedValue();
-    tauri.disconnect.mockResolvedValue();
-    tauri.connect.mockResolvedValue(true);
-    tauri.testConnection.mockResolvedValue(true);
+    tauri.getAppVersion.mockResolvedValue('0.1.0');
     tauri.getPlatform.mockResolvedValue('linux');
-    tauri.checkForUpdates.mockResolvedValue(null);
-    tauri.installUpdate.mockResolvedValue();
+    tauri.isConnected.mockResolvedValue(true);
+    tauri.testConnection.mockResolvedValue(true);
+    tauri.connect.mockResolvedValue(true);
     tauri.countUnsynced.mockResolvedValue({ at_risk: 0, local_only: 0 });
-    tauri.migrateToNewTarget.mockResolvedValue();
-    tauri.replaceWithNewTarget.mockResolvedValue();
     tauri.e2eeCheck.mockResolvedValue({ blocked: null, encrypted: false, undecryptable: 0 });
-    tauri.mdMirrorExists.mockResolvedValue(false);
+    tauri.e2eeStatus.mockResolvedValue({ blocked: null, encrypted: false, undecryptable: 0 });
     tauri.listActivityLog.mockResolvedValue([]);
-    tauri.clearActivityLog.mockResolvedValue();
-
-    // Dynamic import to get fresh module with fresh DOM
-    const mod = await import('../components/SettingsDialog.js');
-    SettingsDialog = mod.SettingsDialog;
+    noteService.firstSyncPending = false;
+    dialog = new SettingsDialog();
+    reconnected = vi.fn();
+    dialog.onReconnect(reconnected);
   });
 
-  afterEach(() => {
-    document.body.innerHTML = '';
-  });
-
-  describe('constructor', () => {
-    it('should find all DOM elements', () => {
-      const dialog = new SettingsDialog();
-      expect(dialog.dialog).toBeTruthy();
-      expect(dialog.themeGrid).toBeTruthy();
-      expect(dialog.autosaveCheckbox).toBeTruthy();
-      expect(dialog.trayCheckbox).toBeTruthy();
-      expect(dialog.autostartCheckbox).toBeTruthy();
-      expect(dialog.deviceIdInput).toBeTruthy();
-    });
-
-    it('should render theme cards in the grid', () => {
-      const dialog = new SettingsDialog();
-      const cards = dialog.themeGrid.querySelectorAll('.theme-card');
-      expect(cards.length).toBeGreaterThan(0);
-      const ids = [...cards].map((c) => c.dataset.themeId);
-      expect(ids).toContain('system');
-      expect(ids).toContain('catppuccin-macchiato');
-      expect(ids).toContain('nord');
-    });
-
-    it('should load app version on init', async () => {
-      new SettingsDialog();
-      // Wait for async loadAppVersion
-      await vi.waitFor(() => {
-        expect(tauri.getAppVersion).toHaveBeenCalledOnce();
-      });
-    });
-  });
-
-  describe('show()', () => {
-    it('should load settings and populate form', async () => {
-      tauri.getSettings.mockResolvedValue({
-        theme: 'dark',
-        autosave: false,
-        minimize_to_tray: true,
-        autostart: true,
-        sync_folder: 'my-sync',
-      });
-      tauri.getDeviceId.mockResolvedValue('device-xyz');
-
-      const dialog = new SettingsDialog();
+  describe('opening and closing', () => {
+    it('shows the stored settings', async () => {
+      Object.assign(stored, { autosave: false, minimize_to_tray: true, default_image_size_percent: 75 });
       await dialog.show();
-
-      const darkCard = dialog.themeGrid.querySelector('[data-theme-id="dark"]');
-      expect(darkCard.getAttribute('aria-pressed')).toBe('true');
-      expect(dialog._currentTheme).toBe('dark');
-      expect(dialog.autosaveCheckbox.checked).toBe(false);
-      expect(dialog.trayCheckbox.checked).toBe(true);
-      expect(dialog.autostartCheckbox.checked).toBe(true);
-      expect(dialog.deviceIdInput.value).toBe('device-xyz');
+      expect(dialog.isOpen).toBe(true);
+      expect(pressed('theme')).toBe('nord');
+      expect(pressed('font_size')).toBe('normal'); // „system" ist gleich groß
+      expect(pressed('default_image_size_percent')).toBe('75');
+      expect($('autosave-checkbox').checked).toBe(false);
+      expect($('tray-checkbox').checked).toBe(true);
+      expect($('device-id').textContent).toBe('tauri-abc123');
+      expect($('app-version').textContent).toBe('0.1.0');
     });
 
-    it('should show the dialog', async () => {
-      const dialog = new SettingsDialog();
+    it('switches between the pages and remembers the last one', async () => {
+      const visible = () =>
+        [...document.querySelectorAll('.settings-page:not([hidden])')].map((p) => p.dataset.section);
       await dialog.show();
-
-      expect(dialog.dialog.classList.contains('hidden')).toBe(false);
-    });
-
-    it('should store original theme for cancel', async () => {
-      tauri.getSettings.mockResolvedValue({
-        theme: 'dark',
-        autosave: true,
-        minimize_to_tray: false,
-        autostart: false,
-        sync_folder: 'notes',
-      });
-
-      const dialog = new SettingsDialog();
-      await dialog.show();
-
-      expect(dialog.originalTheme).toBe('dark');
-    });
-
-    it('should handle missing minimize_to_tray gracefully (old settings)', async () => {
-      tauri.getSettings.mockResolvedValue({
-        theme: 'system',
-        autosave: true,
-        // minimize_to_tray and autostart missing (old version)
-      });
-
-      const dialog = new SettingsDialog();
-      await dialog.show();
-
-      expect(dialog.trayCheckbox.checked).toBe(false);
-      expect(dialog.autostartCheckbox.checked).toBe(false);
-    });
-  });
-
-  describe('_applyOfflineState()', () => {
-    it('should disable server inputs when offline', async () => {
-      const dialog = new SettingsDialog();
-      await dialog.show(); // offline_mode: true from default mock
-      expect(dialog.serverUrlInput.disabled).toBe(true);
-      expect(dialog.serverUsernameInput.disabled).toBe(true);
-      expect(dialog.serverPasswordInput.disabled).toBe(true);
-    });
-
-    it('should set status label to Offline when offline', async () => {
-      const dialog = new SettingsDialog();
-      await dialog.show(); // offline_mode: true
-      expect(dialog.connectionStatus.textContent).toBe('Status: Offline');
-    });
-  });
-
-  describe('_testConnection()', () => {
-    it('should show error when server fields are empty', async () => {
-      const dialog = new SettingsDialog();
-      await dialog._testConnection();
-      expect(dialogService.error).toHaveBeenCalled();
-      expect(tauri.connect).not.toHaveBeenCalled();
-    });
-
-    it('should test (not connect) and show info on success, without side effects', async () => {
-      const dialog = new SettingsDialog();
-      await dialog.show(); // offline_mode: true
-      dialog.serverUrlInput.value = 'http://test.local';
-      dialog.serverUsernameInput.value = 'admin';
-      dialog.serverPasswordInput.value = 'pw';
-      await dialog._testConnection();
-      expect(tauri.testConnection).toHaveBeenCalledWith('http://test.local', 'admin', 'pw', 'notes');
-      expect(dialogService.info).toHaveBeenCalled();
-      expect(dialog.connectionStatus.textContent).toBe('Status: Reachable');
-      // test_connection has no side effects: never stores a client, never disconnects
-      expect(tauri.connect).not.toHaveBeenCalled();
-      expect(tauri.disconnect).not.toHaveBeenCalled();
-    });
-
-    it('should say what an encrypted folder means for this computer', async () => {
-      const dialog = new SettingsDialog();
-      dialog.serverUrlInput.value = 'http://test.local';
-      dialog.serverUsernameInput.value = 'admin';
-      dialog.serverPasswordInput.value = 'pw';
-      const cases = [
-        [{ blocked: 'e2ee_active', encrypted: false }, 'needs the passphrase'],
-        [{ blocked: 'e2ee_newer_version', encrypted: false }, 'Update the app'],
-        [{ blocked: null, encrypted: true }, 'set up for it'],
-      ];
-      for (const [state, text] of cases) {
-        tauri.e2eeCheck.mockResolvedValueOnce(state);
-        await dialog._testConnection();
-        expect(dialogService.info).toHaveBeenLastCalledWith(
-          expect.objectContaining({ message: expect.stringContaining(text) }),
-        );
+      expect(visible()).toEqual(['appearance']);
+      for (const item of document.querySelectorAll('.settings-nav-item')) {
+        item.click();
+        expect(visible()).toEqual([item.dataset.section]);
+        expect(item.getAttribute('aria-current')).toBe('page');
       }
-      expect(tauri.e2eeCheck).toHaveBeenCalledWith('http://test.local', 'admin', 'pw', 'notes');
-    });
-
-    it('should offer to unlock an encrypted folder and show the new state afterwards', async () => {
-      tauri.getSettings.mockResolvedValue({ offline_mode: false });
-      tauri.e2eeStatus
-        .mockResolvedValueOnce({ blocked: 'e2ee_active', encrypted: false, undecryptable: 0 })
-        .mockResolvedValueOnce({ blocked: null, encrypted: true, undecryptable: 0 });
-      const dialog = new SettingsDialog();
-      const onAction = vi.fn().mockResolvedValue(undefined);
-      dialog.onEncryptionAction(onAction);
+      dialog.hide();
       await dialog.show();
-      await vi.waitFor(() => expect(dialog.encryptionGroup.hidden).toBe(false));
-      expect(dialog.encryptionBtn.textContent).toBe('Unlock');
-
-      dialog.encryptionBtn.click();
-      await vi.waitFor(() => expect(dialog.encryptionStatus.textContent).toMatch(/^On\./));
-      expect(onAction).toHaveBeenCalledWith('unlock');
-      expect(dialog.encryptionBtn.hidden).toBe(true);
+      expect(visible()).toEqual(['news']);
+      expect($('changelog').querySelectorAll('h2').length).toBeGreaterThan(5);
     });
 
-    it('should hide the encryption state in offline mode', async () => {
-      tauri.getSettings.mockResolvedValue({ offline_mode: true });
-      tauri.e2eeStatus.mockClear();
-      const dialog = new SettingsDialog();
-      await dialog.show();
-      expect(dialog.encryptionGroup.hidden).toBe(true);
-      expect(tauri.e2eeStatus).not.toHaveBeenCalled();
+    it('leaves a text field first on Escape, then the settings, and nothing behind them', async () => {
+      const behind = vi.fn();
+      document.addEventListener('keydown', behind);
+      const pressEscape = () =>
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await dialog.show('connection');
+      $('settings-server-url').focus();
+      pressEscape();
+      expect(dialog.isOpen).toBe(true);
+      expect(document.activeElement).toBe(document.body);
+      pressEscape();
+      expect(dialog.isOpen).toBe(false);
+      expect(behind).not.toHaveBeenCalled();
+      document.removeEventListener('keydown', behind);
     });
 
-    it('should show error dialog when test returns false', async () => {
-      tauri.testConnection.mockResolvedValue(false);
-      const dialog = new SettingsDialog();
-      dialog.serverUrlInput.value = 'http://test.local';
-      dialog.serverUsernameInput.value = 'admin';
-      dialog.serverPasswordInput.value = 'pw';
-      await dialog._testConnection();
-      expect(dialogService.error).toHaveBeenCalled();
+    it('opens links outside of the app', async () => {
+      await dialog.show('about');
+      document.querySelector('[data-section="about"] a').click();
+      expect(openUrl).toHaveBeenCalledWith('https://github.com/inventory69/simple-notes-desktop');
     });
   });
 
-  describe('_describeActivityEntry()', () => {
-    it('shows the reason next to the title', () => {
-      const dialog = new SettingsDialog();
-      expect(dialog._describeActivityEntry({ op: 'CONFLICT', title: 'Note', why: 'if_match_412' })).toBe(
-        'Conflict detected: Note (if_match_412)',
-      );
-      expect(dialog._describeActivityEntry({ op: 'CONFLICT', title: 'Note' })).toBe('Conflict detected: Note');
-      expect(dialog._describeActivityEntry({ op: 'CONFLICT', why: 'x' })).toBe('Conflict detected (x)');
-    });
-  });
-
-  describe('handleSave()', () => {
-    it('should save credentials whenever server fields are filled, even if offline', async () => {
-      const dialog = new SettingsDialog();
-      await dialog.show(); // offline_mode: true
-      dialog.serverUrlInput.value = 'http://test.local';
-      dialog.serverUsernameInput.value = 'admin';
-      dialog.serverPasswordInput.value = 'pw';
-      await dialog.handleSave();
-      expect(tauri.saveCredentials).toHaveBeenCalledWith({
-        url: 'http://test.local',
-        username: 'admin',
-        password: 'pw',
-      });
-    });
-
-    it('should NOT save credentials when server fields are empty', async () => {
-      const dialog = new SettingsDialog();
+  describe('what applies at once', () => {
+    it('saves every change on its own and tells the app', async () => {
+      const onChange = vi.fn();
+      dialog.onChange(onChange);
       await dialog.show();
-      await dialog.handleSave();
+      pick('theme', 'dark');
+      expect(document.documentElement.dataset.theme).toBe('dark');
+      pick('default_image_size_percent', '100');
+      toggle('autosave-checkbox');
+      await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(3));
+      expect(stored).toMatchObject({ theme: 'dark', default_image_size_percent: 100, autosave: false });
+      expect(onChange).toHaveBeenLastCalledWith(stored);
+      expect(pressed('theme')).toBe('dark');
+    });
+
+    it('never saves the server, the folder or offline mode along with them', async () => {
+      await online();
+      type('settings-server-url', 'http://half.typ');
+      type('settings-password', 'x');
+      type('sync-folder-input', 'other');
+      const before = { ...stored };
+
+      // Jede Einstellung der Seite einmal ändern
+      const controls = [...document.querySelectorAll('[data-setting]')];
+      expect(controls.length).toBeGreaterThan(8);
+      for (const el of controls) {
+        if (el.type === 'checkbox') el.click();
+        else if (el.matches('select')) {
+          el.selectedIndex = 1;
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        } else el.querySelector('[data-value]:not([aria-pressed="true"])').click();
+      }
+      await vi.waitFor(() => expect(tauri.saveSettings).toHaveBeenCalledTimes(controls.length));
+      await settled();
+
+      for (const el of controls) expect(stored[el.dataset.setting]).not.toBe(before[el.dataset.setting]);
+      expect(stored).toMatchObject({ sync_folder: 'notes', offline_mode: false });
       expect(tauri.saveCredentials).not.toHaveBeenCalled();
+      expect(tauri.connect).not.toHaveBeenCalled();
+      expect($('settings-server-url').value).toBe('http://half.typ');
     });
 
-    it('should save all settings including tray and autostart', async () => {
-      const dialog = new SettingsDialog();
-      await dialog.show();
-
-      // Change settings
-      dialog.selectTheme('dark');
-      dialog.autosaveCheckbox.checked = false;
-      dialog.trayCheckbox.checked = true;
-      dialog.autostartCheckbox.checked = true;
-
-      await dialog.handleSave();
-
-      expect(tauri.saveSettings).toHaveBeenCalledWith(
-        expect.objectContaining({
-          theme: 'dark',
-          autosave: false,
-          minimize_to_tray: true,
-          autostart: true,
-          sync_folder: 'notes',
-          offline_mode: true,
-        }),
-      );
+    it('does not turn a setting back that was changed while the server was switched', async () => {
+      await online();
+      dialogService.confirmRemoteTargetChange.mockResolvedValue('migrate');
+      tauri.connect.mockImplementation(async () => {
+        pick('theme', 'dark');
+        throw new Error('gone');
+      });
+      await connect({ 'settings-server-url': B });
+      await vi.waitFor(() => expect(stored.theme).toBe('dark'));
+      expect(stored.sync_folder).toBe('notes');
+      expect(creds).toEqual(A);
     });
 
-    it('should update tray runtime setting after saving', async () => {
-      const dialog = new SettingsDialog();
+    it('applies the tray at once and writes missing Markdown files', async () => {
       await dialog.show();
-
-      dialog.trayCheckbox.checked = true;
-      await dialog.handleSave();
-
+      toggle('tray-checkbox');
+      toggle('markdown-export-checkbox');
+      await vi.waitFor(() => expect(tauri.backfillMarkdown).toHaveBeenCalledTimes(1));
       expect(tauri.updateTraySetting).toHaveBeenCalledWith(true);
+      toggle('markdown-export-checkbox');
+      await vi.waitFor(() => expect(stored.markdown_export).toBe(false));
+      await settled();
+      expect(tauri.backfillMarkdown).toHaveBeenCalledTimes(1);
     });
 
-    it('should call onSave callback with new settings', async () => {
-      const callback = vi.fn();
-      const dialog = new SettingsDialog();
-      dialog.onSave(callback);
+    it('says so when a setting cannot be stored, and saves the next one again', async () => {
       await dialog.show();
-
-      await dialog.handleSave();
-
-      expect(callback).toHaveBeenCalledWith(
-        expect.objectContaining({
-          theme: 'system',
-          autosave: true,
-          minimize_to_tray: false,
-          autostart: false,
-          offline_mode: true,
-        }),
+      tauri.saveSettings.mockRejectedValueOnce('Storage error: disk full');
+      toggle('autosave-checkbox');
+      await vi.waitFor(() =>
+        expect(dialogService.error).toHaveBeenCalledWith(
+          expect.objectContaining({ title: 'Setting not saved', message: expect.stringContaining('disk full') }),
+        ),
       );
-    });
-
-    it('should hide dialog after save', async () => {
-      const dialog = new SettingsDialog();
-      await dialog.show();
-      await dialog.handleSave();
-
-      expect(dialog.dialog.classList.contains('hidden')).toBe(true);
-    });
-
-    it('should call disconnect when toggling from online to offline', async () => {
-      tauri.getSettings.mockResolvedValue({
-        theme: 'system',
-        autosave: true,
-        minimize_to_tray: false,
-        autostart: false,
-        sync_folder: 'notes',
-        update_notifications: true,
-        default_open_mode: 'edit',
-        font_size: 'system',
-        offline_mode: false, // starts online
-      });
-      const dialog = new SettingsDialog();
-      await dialog.show();
-      dialog.offlineCheckbox.checked = true; // user toggles to offline
-      await dialog.handleSave();
-
-      expect(tauri.disconnect).toHaveBeenCalled();
-    });
-
-    it('should include offline_mode in saved settings', async () => {
-      const dialog = new SettingsDialog();
-      await dialog.show();
-      await dialog.handleSave();
-
-      expect(tauri.saveSettings).toHaveBeenCalledWith(expect.objectContaining({ offline_mode: true }));
+      toggle('autostart-checkbox');
+      await vi.waitFor(() => expect(stored.autostart).toBe(true));
     });
   });
 
-  describe('remote-target-change gate', () => {
-    async function showConfirmedOnline(dialog, overrides = {}) {
-      tauri.getSettings.mockResolvedValue({
-        theme: 'system',
-        autosave: true,
-        minimize_to_tray: false,
-        autostart: false,
-        sync_folder: 'notes',
-        update_notifications: true,
-        default_open_mode: 'edit',
-        font_size: 'system',
-        offline_mode: false,
-        ...overrides,
+  describe('connection', () => {
+    it('connects a first server without questions and leaves offline mode', async () => {
+      await dialog.show('connection');
+      expect(status()).toBe('Not connected');
+      await connect({
+        'settings-server-url': ' http://first.local/ ',
+        'settings-username': 'admin',
+        'settings-password': 'pw',
+        'sync-folder-input': 'cüst om/',
       });
-      tauri.getCredentials.mockResolvedValue({ url: 'http://a.local', username: 'admin', password: 'pw' });
-      await dialog.show();
-    }
-
-    describe('_isServerReallyChanged()', () => {
-      it('treats empty->filled as first-time setup, not a change', () => {
-        const dialog = new SettingsDialog();
-        expect(dialog._isServerReallyChanged('', 'http://new.local')).toBe(false);
-      });
-
-      it('treats filled->empty as server removal, not a change', () => {
-        const dialog = new SettingsDialog();
-        expect(dialog._isServerReallyChanged('http://old.local', '')).toBe(false);
-      });
-
-      it('treats a real URL swap as a change', () => {
-        const dialog = new SettingsDialog();
-        expect(dialog._isServerReallyChanged('http://old.local', 'http://new.local')).toBe(true);
-      });
-
-      it('ignores a trailing slash difference', () => {
-        const dialog = new SettingsDialog();
-        expect(dialog._isServerReallyChanged('http://a.local/', 'http://a.local')).toBe(false);
-      });
-    });
-
-    it('does not show the gate on first-time setup (no prior confirmed connection)', async () => {
-      const dialog = new SettingsDialog();
-      // offline_mode true, no stored creds -> no confirmed connection yet
-      await dialog.show();
-      dialog.offlineCheckbox.checked = false;
-      dialog.serverUrlInput.value = 'http://first.local';
-      dialog.serverUsernameInput.value = 'admin';
-      dialog.serverPasswordInput.value = 'pw';
-      dialog.syncFolderInput.value = 'custom';
-
-      await dialog.handleSave();
-
       expect(dialogService.confirmRemoteTargetChange).not.toHaveBeenCalled();
-      expect(tauri.connect).toHaveBeenCalledWith('http://first.local', 'admin', 'pw', 'custom');
+      expect(tauri.connect).toHaveBeenCalledWith('http://first.local', 'admin', 'pw', 'cstom');
+      expect(stored).toMatchObject({ offline_mode: false, sync_folder: 'cstom', theme: 'nord' });
+      expect(creds.url).toBe('http://first.local');
+      expect(reconnected).toHaveBeenCalledWith({ online: true, switched: false });
+      expect($('offline-mode-checkbox').checked).toBe(false);
+      expect($('markdown-folder').textContent).toBe('cstom-md');
+      expect(status()).toBe('Connected');
     });
 
-    it('does not show the gate for credential-only changes (same URL)', async () => {
-      const dialog = new SettingsDialog();
-      await showConfirmedOnline(dialog);
-      dialog.serverPasswordInput.value = 'new-password';
+    it('stores nothing when the server does not answer, and keeps what was typed', async () => {
+      await dialog.show('connection');
+      tauri.testConnection.mockRejectedValue('Network error: error sending request for url (http://x)');
+      await connect({ 'settings-server-url': 'http://x', 'settings-username': 'u', 'settings-password': 'p' });
+      expect(status()).toBe('Could not connect');
+      expect($('connection-hint').textContent).toBe('The server could not be reached. Nothing was changed.');
+      expect($('settings-server-url').value).toBe('http://x');
+      expect(tauri.saveSettings).not.toHaveBeenCalled();
+      expect(tauri.saveCredentials).not.toHaveBeenCalled();
+      expect(reconnected).not.toHaveBeenCalled();
+    });
 
-      await dialog.handleSave();
+    it('puts everything back when connecting fails after the check', async () => {
+      await dialog.show('connection');
+      tauri.connect.mockRejectedValue('WebDAV error: 507');
+      await connect({ 'settings-server-url': 'http://x', 'settings-username': 'u', 'settings-password': 'p' });
+      expect(stored.offline_mode).toBe(true);
+      expect(creds).toBeNull();
+      expect(noteService.firstSyncPending).toBe(false);
+      expect(status()).toBe('Could not connect');
+    });
 
+    it('names what is missing instead of asking the server', async () => {
+      await dialog.show('connection');
+      $('connect-btn').click();
+      expect($('connection-hint').textContent).toContain('address');
+      expect(document.activeElement).toBe($('settings-server-url'));
+      type('settings-server-url', '192.168.1.20:8080');
+      $('connect-btn').click();
+      expect($('connection-hint').textContent).toContain('http://');
+      type('settings-server-url', 'http://192.168.1.20:8080');
+      $('connect-btn').click();
+      expect(document.activeElement).toBe($('settings-username'));
+      expect(tauri.testConnection).not.toHaveBeenCalled();
+    });
+
+    it('marks typed details as not applied', async () => {
+      await online();
+      await vi.waitFor(() => expect(status()).toBe('Connected'));
+      type('settings-password', 'new');
+      expect(status()).toBe('Not applied yet');
+      type('settings-password', 'pw');
+      await vi.waitFor(() => expect(status()).toBe('Connected'));
+      dialog.refresh('Network error: x');
+      expect(status()).toBe('The last sync failed');
+      dialog.refresh('Sync paused: this sync folder is end-to-end encrypted.');
+      expect(status()).toBe('Sync is paused');
+    });
+
+    it('takes a new password without questions', async () => {
+      await online();
+      await connect({ 'settings-password': 'new' });
       expect(dialogService.confirmRemoteTargetChange).not.toHaveBeenCalled();
-      expect(tauri.connect).toHaveBeenCalledWith('http://a.local', 'admin', 'new-password', 'notes');
+      expect(tauri.connect).toHaveBeenCalledWith(A.url, 'admin', 'new', 'notes');
+      expect(creds.password).toBe('new');
+    });
+  });
+
+  describe('offline mode', () => {
+    it('applies at once, for the stored server only', async () => {
+      await online();
+      type('settings-server-url', 'http://half.typ');
+      toggle('offline-mode-checkbox');
+      await vi.waitFor(() => expect(reconnected).toHaveBeenCalledWith({ online: false, switched: false }));
+      expect(stored).toMatchObject({ offline_mode: true, sync_folder: 'notes' });
+      expect(tauri.disconnect).toHaveBeenCalled();
+
+      toggle('offline-mode-checkbox');
+      await vi.waitFor(() => expect(reconnected).toHaveBeenCalledWith({ online: true, switched: false }));
+      expect(stored.offline_mode).toBe(false);
+      expect(creds).toEqual(A);
+      expect($('settings-server-url').value).toBe('http://half.typ');
     });
 
-    it('shows the gate on a real server URL change', async () => {
-      const dialog = new SettingsDialog();
-      await showConfirmedOnline(dialog);
-      dialog.serverUrlInput.value = 'http://b.local';
-      dialogService.confirmRemoteTargetChange.mockResolvedValue(null);
+    it('stays on as long as there is no server', async () => {
+      await dialog.show('connection');
+      toggle('offline-mode-checkbox');
+      expect($('offline-mode-checkbox').checked).toBe(true);
+      expect(status()).toBe('No server yet');
+      expect(document.activeElement).toBe($('settings-server-url'));
+      await settled();
+      expect(tauri.saveSettings).not.toHaveBeenCalled();
+    });
+  });
 
-      await dialog.handleSave();
+  describe('another server or folder', () => {
+    const choose = (choice) => dialogService.confirmRemoteTargetChange.mockResolvedValue(choice);
 
-      expect(dialogService.confirmRemoteTargetChange).toHaveBeenCalledWith(expect.objectContaining({ kind: 'server' }));
+    it('asks for each kind of change, but not for a slash at the end', async () => {
+      await online();
+      choose(null);
+      await connect({ 'settings-server-url': `${A.url}/` });
+      expect(dialogService.confirmRemoteTargetChange).not.toHaveBeenCalled();
+      const kinds = [
+        [B, 'notes', 'server'],
+        [A.url, 'other', 'folder'],
+        [B, 'other', 'both'],
+      ];
+      for (const [url, folder, kind] of kinds) {
+        await connect({ 'settings-server-url': url, 'sync-folder-input': folder });
+        expect(dialogService.confirmRemoteTargetChange).toHaveBeenLastCalledWith({ kind, atRisk: 0 });
+      }
     });
 
-    it('shows the gate on a folder change with a confirmed connection', async () => {
-      const dialog = new SettingsDialog();
-      await showConfirmedOnline(dialog);
-      dialog.syncFolderInput.value = 'other-folder';
-      dialogService.confirmRemoteTargetChange.mockResolvedValue(null);
-
-      await dialog.handleSave();
-
-      expect(dialogService.confirmRemoteTargetChange).toHaveBeenCalledWith(expect.objectContaining({ kind: 'folder' }));
+    it('asks in offline mode too: the notes still belong to the old folder', async () => {
+      creds = { ...A };
+      choose(null);
+      await dialog.show('connection');
+      await connect({ 'sync-folder-input': 'other' });
+      expect(dialogService.confirmRemoteTargetChange).toHaveBeenCalledWith({ kind: 'folder', atRisk: 0 });
+      expect(stored).toMatchObject({ offline_mode: true, sync_folder: 'notes' });
     });
 
-    it('cancel: reverts fields and keeps the dialog open without backend calls', async () => {
-      const dialog = new SettingsDialog();
-      await showConfirmedOnline(dialog);
-      dialog.serverUrlInput.value = 'http://b.local';
-      dialog.serverPasswordInput.value = 'other';
-      dialogService.confirmRemoteTargetChange.mockResolvedValue(null);
-
-      await dialog.handleSave();
-
-      expect(dialog.serverUrlInput.value).toBe('http://a.local');
-      expect(dialog.serverPasswordInput.value).toBe('pw');
+    it('changes nothing on cancel', async () => {
+      await online();
+      choose(null);
+      await connect({ 'settings-server-url': B, 'settings-password': 'other' });
+      expect($('settings-server-url').value).toBe(A.url);
+      expect($('settings-password').value).toBe('pw');
       expect(tauri.saveSettings).not.toHaveBeenCalled();
       expect(tauri.saveCredentials).not.toHaveBeenCalled();
       expect(tauri.migrateToNewTarget).not.toHaveBeenCalled();
       expect(tauri.replaceWithNewTarget).not.toHaveBeenCalled();
-      expect(dialog.dialog.classList.contains('hidden')).toBe(false);
+      expect(reconnected).not.toHaveBeenCalled();
     });
 
-    it('migrate: resets notes to pending and connects to the new target', async () => {
-      const dialog = new SettingsDialog();
-      await showConfirmedOnline(dialog);
-      dialog.serverUrlInput.value = 'http://b.local';
-      dialogService.confirmRemoteTargetChange.mockResolvedValue('migrate');
-
-      await dialog.handleSave();
-
-      expect(tauri.migrateToNewTarget).toHaveBeenCalled();
-      expect(tauri.connect).toHaveBeenCalledWith('http://b.local', 'admin', 'pw', 'notes');
-      expect(tauri.replaceWithNewTarget).not.toHaveBeenCalled();
-      expect(dialog.dialog.classList.contains('hidden')).toBe(true);
-    });
-
-    it('replace with no local-only notes: calls replaceWithNewTarget without a sub-confirm', async () => {
-      const dialog = new SettingsDialog();
-      await showConfirmedOnline(dialog);
-      dialog.serverUrlInput.value = 'http://b.local';
-      dialogService.confirmRemoteTargetChange.mockResolvedValue('replace');
-      tauri.countUnsynced.mockResolvedValue({ at_risk: 0, local_only: 0 });
-
-      await dialog.handleSave();
-
-      expect(dialogService.confirm).not.toHaveBeenCalled();
-      expect(tauri.replaceWithNewTarget).toHaveBeenCalledWith('http://b.local', 'admin', 'pw', 'notes', null);
-      expect(dialog.dialog.classList.contains('hidden')).toBe(true);
-    });
-
-    it('replace with local-only notes: asks a sub-confirmation naming the count first', async () => {
-      const dialog = new SettingsDialog();
-      await showConfirmedOnline(dialog);
-      dialog.serverUrlInput.value = 'http://b.local';
-      dialogService.confirmRemoteTargetChange.mockResolvedValue('replace');
-      tauri.countUnsynced.mockResolvedValue({ at_risk: 3, local_only: 2 });
-      dialogService.confirm.mockResolvedValue(true);
-
-      await dialog.handleSave();
-
-      expect(dialogService.confirm).toHaveBeenCalledWith(
-        expect.objectContaining({ message: expect.stringContaining('2') }),
-      );
-      expect(tauri.replaceWithNewTarget).toHaveBeenCalledWith('http://b.local', 'admin', 'pw', 'notes', null);
-    });
-
-    it('replace with local-only notes: declining the sub-confirm aborts and reverts', async () => {
-      const dialog = new SettingsDialog();
-      await showConfirmedOnline(dialog);
-      dialog.serverUrlInput.value = 'http://b.local';
-      dialogService.confirmRemoteTargetChange.mockResolvedValue('replace');
-      tauri.countUnsynced.mockResolvedValue({ at_risk: 2, local_only: 2 });
-      dialogService.confirm.mockResolvedValue(false);
-
-      await dialog.handleSave();
-
-      expect(tauri.replaceWithNewTarget).not.toHaveBeenCalled();
-      expect(dialog.serverUrlInput.value).toBe('http://a.local');
-      expect(dialog.dialog.classList.contains('hidden')).toBe(false);
-    });
-
-    it('replace failure (unreachable): reverts fields, shows an error, keeps the dialog open', async () => {
-      const dialog = new SettingsDialog();
-      await showConfirmedOnline(dialog);
-      dialog.serverUrlInput.value = 'http://unreachable.local';
-      dialogService.confirmRemoteTargetChange.mockResolvedValue('replace');
-      tauri.countUnsynced.mockResolvedValue({ at_risk: 0, local_only: 0 });
-      tauri.replaceWithNewTarget.mockRejectedValue(new Error('Not connected to server'));
-
-      await dialog.handleSave();
-
-      expect(dialog.serverUrlInput.value).toBe('http://a.local');
-      expect(dialogService.error).toHaveBeenCalledWith(expect.objectContaining({ title: 'Switch Failed' }));
-      expect(dialog.dialog.classList.contains('hidden')).toBe(false);
-      expect(dialog.saveBtn.disabled).toBe(false);
-      // The next start must not connect to the target that was not switched to.
-      expect(tauri.saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({ sync_folder: 'notes' }));
-      expect(tauri.saveCredentials).toHaveBeenLastCalledWith({
-        url: 'http://a.local',
-        username: 'admin',
-        password: 'pw',
+    it('takes the notes along, with the new target stored first', async () => {
+      await online();
+      choose('migrate');
+      tauri.migrateToNewTarget.mockImplementation(async () => {
+        expect(creds.url).toBe(B);
+        expect($('main-container').inert).toBe(true);
       });
+      await connect({ 'settings-server-url': B });
+      expect(tauri.migrateToNewTarget).toHaveBeenCalled();
+      expect(tauri.connect).toHaveBeenCalledWith(B, 'admin', 'pw', 'notes');
+      expect(tauri.replaceWithNewTarget).not.toHaveBeenCalled();
+      expect(reconnected).toHaveBeenCalledWith({ online: true, switched: true });
+      expect($('main-container').inert).toBe(false);
     });
 
-    it('migrate to an unreachable server: touches neither notes nor settings', async () => {
-      const dialog = new SettingsDialog();
-      await showConfirmedOnline(dialog);
-      dialog.serverUrlInput.value = 'http://unreachable.local';
-      dialogService.confirmRemoteTargetChange.mockResolvedValue('migrate');
-      tauri.testConnection.mockRejectedValue('Network error');
-
-      await dialog.handleSave();
-
+    it('leaves the notes alone when the server went away while asking', async () => {
+      await online();
+      choose('migrate');
+      tauri.testConnection.mockResolvedValueOnce(true).mockRejectedValueOnce('Network error: x');
+      await connect({ 'settings-server-url': B });
       expect(tauri.migrateToNewTarget).not.toHaveBeenCalled();
       expect(tauri.saveSettings).not.toHaveBeenCalled();
-      expect(dialogService.error).toHaveBeenCalledWith(expect.objectContaining({ title: 'Switch Failed' }));
+      dialog.refresh('Network error: x'); // der Sync im Hintergrund scheitert auch und verdeckt den Grund nicht
+      expect(status()).toBe('Could not connect');
+      expect($('main-container').inert).toBe(false);
     });
 
-    it('replace with an encrypted target: asks for the secret and passes it on', async () => {
-      const dialog = new SettingsDialog();
-      await showConfirmedOnline(dialog);
-      dialogService.confirmRemoteTargetChange.mockResolvedValue('replace');
-      tauri.e2eeCheck.mockResolvedValue({ blocked: 'e2ee_active', encrypted: false, undecryptable: 0 });
+    it('does not take them along, asking again only for notes that are nowhere else', async () => {
+      await online();
+      choose('replace');
+      await connect({ 'settings-server-url': B });
+      expect(dialogService.confirm).not.toHaveBeenCalled();
+      expect(tauri.replaceWithNewTarget).toHaveBeenCalledWith(B, 'admin', 'pw', 'notes', null);
 
-      dialog.serverUrlInput.value = 'http://b.local';
+      tauri.countUnsynced.mockResolvedValue({ at_risk: 3, local_only: 2 });
+      dialogService.confirm.mockResolvedValue(false);
+      await connect({ 'settings-server-url': 'http://c.local' });
+      expect(dialogService.confirm).toHaveBeenCalledWith(
+        expect.objectContaining({ danger: true, message: expect.stringMatching(/^2 notes exist .* were never/) }),
+      );
+      expect(tauri.replaceWithNewTarget).toHaveBeenCalledTimes(1);
+      expect($('settings-server-url').value).toBe(B);
+    });
+
+    it('goes back to the old target when the switch fails', async () => {
+      await online();
+      choose('replace');
+      tauri.replaceWithNewTarget.mockRejectedValue('WebDAV error: 500');
+      await connect({ 'settings-server-url': B, 'sync-folder-input': 'other' });
+      // Der nächste Start darf nicht das Ziel nehmen, zu dem nicht gewechselt wurde
+      expect(creds).toEqual(A);
+      expect(stored).toMatchObject({ sync_folder: 'notes', offline_mode: false });
+      expect($('connection-hint').textContent).toContain('WebDAV error: 500.');
+      expect(reconnected).not.toHaveBeenCalled();
+    });
+
+    it('asks for the passphrase of an encrypted folder and passes it on', async () => {
+      await online();
+      choose('replace');
+      tauri.e2eeCheck.mockResolvedValue({ blocked: 'e2ee_active', encrypted: false, undecryptable: 0 });
       dialogService.confirmAsync.mockResolvedValueOnce(false);
-      await dialog.handleSave();
+      await connect({ 'settings-server-url': B });
       expect(tauri.replaceWithNewTarget).not.toHaveBeenCalled();
       expect(tauri.saveSettings).not.toHaveBeenCalled();
-      expect(dialog.serverUrlInput.value).toBe('http://a.local');
+      expect($('settings-server-url').value).toBe(A.url);
 
-      dialog.serverUrlInput.value = 'http://b.local';
-      tauri.replaceWithNewTarget.mockResolvedValue();
       dialogService.confirmAsync.mockImplementationOnce(async ({ submit }) => {
         await submit('secret');
         return true;
       });
-      await dialog.handleSave();
-      expect(tauri.replaceWithNewTarget).toHaveBeenCalledWith('http://b.local', 'admin', 'pw', 'notes', 'secret');
-      expect(dialog.dialog.classList.contains('hidden')).toBe(true);
+      await connect({ 'settings-server-url': B });
+      expect(tauri.replaceWithNewTarget).toHaveBeenCalledWith(B, 'admin', 'pw', 'notes', 'secret');
+      expect(reconnected).toHaveBeenCalledWith({ online: true, switched: true });
     });
   });
 
-  describe('handleCancel()', () => {
-    it('should restore original theme on cancel', async () => {
-      tauri.getSettings.mockResolvedValue({
-        theme: 'light',
-        autosave: true,
-        minimize_to_tray: false,
-        autostart: false,
-        sync_folder: 'notes',
-      });
-
-      const dialog = new SettingsDialog();
-      await dialog.show();
-
-      // User changes theme but cancels
-      dialog.selectTheme('dark');
-      dialog.handleCancel();
-
-      // Theme should be reverted to 'light'
-      // (applyTheme removes data-theme for light)
-      expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+  describe('encryption', () => {
+    it('offers to unlock the folder and shows the new state afterwards', async () => {
+      tauri.e2eeStatus
+        .mockResolvedValueOnce({ blocked: 'e2ee_active', encrypted: false, undecryptable: 0 })
+        .mockResolvedValue({ blocked: null, encrypted: true, undecryptable: 0 });
+      const onAction = vi.fn().mockResolvedValue(undefined);
+      dialog.onEncryptionAction(onAction);
+      await online();
+      await vi.waitFor(() => expect($('encryption-group').hidden).toBe(false));
+      expect($('encryption-btn').textContent).toBe('Unlock');
+      $('encryption-btn').click();
+      await vi.waitFor(() => expect($('encryption-state').textContent).toBe('On'));
+      expect(onAction).toHaveBeenCalledWith('unlock');
+      expect($('encryption-btn').hidden).toBe(true);
     });
 
-    it('should hide dialog on cancel', async () => {
-      const dialog = new SettingsDialog();
-      await dialog.show();
-      dialog.handleCancel();
-
-      expect(dialog.dialog.classList.contains('hidden')).toBe(true);
-    });
-
-    it('should not call saveSettings on cancel', async () => {
-      const dialog = new SettingsDialog();
-      await dialog.show();
-      dialog.handleCancel();
-
-      // saveSettings is NOT called during cancel
-      // (it might be called during init loadAppVersion, but not for settings)
-      expect(tauri.saveSettings).not.toHaveBeenCalled();
+    it('is not shown in offline mode', async () => {
+      await dialog.show('connection');
+      expect($('encryption-group').hidden).toBe(true);
+      expect(tauri.e2eeStatus).not.toHaveBeenCalled();
     });
   });
 
-  describe('applyTheme()', () => {
-    it('should set dark theme and data-mode', () => {
-      const dialog = new SettingsDialog();
-      dialog.applyTheme('dark');
-      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
-      expect(document.documentElement.getAttribute('data-mode')).toBe('dark');
-    });
-
-    it('should set light theme by removing data-theme, mode=light', () => {
-      document.documentElement.setAttribute('data-theme', 'dark');
-      const dialog = new SettingsDialog();
-      dialog.applyTheme('light');
-      expect(document.documentElement.getAttribute('data-theme')).toBeNull();
-      expect(document.documentElement.getAttribute('data-mode')).toBe('light');
-    });
-
-    it('should use system preference for system theme (light OS)', () => {
-      const dialog = new SettingsDialog();
-      dialog.applyTheme('system');
-      // matchMedia is mocked to return false for prefers-color-scheme: dark
-      expect(document.documentElement.getAttribute('data-theme')).toBeNull();
-      expect(document.documentElement.getAttribute('data-mode')).toBe('light');
-    });
-
-    it('should apply catppuccin-macchiato as dark mode', () => {
-      const dialog = new SettingsDialog();
-      dialog.applyTheme('catppuccin-macchiato');
-      expect(document.documentElement.getAttribute('data-theme')).toBe('catppuccin-macchiato');
-      expect(document.documentElement.getAttribute('data-mode')).toBe('dark');
-    });
-
-    it('should fall back to light for unknown theme', () => {
-      const dialog = new SettingsDialog();
-      dialog.applyTheme('unknown-theme-xyz');
-      expect(document.documentElement.getAttribute('data-theme')).toBeNull();
-      expect(document.documentElement.getAttribute('data-mode')).toBe('light');
+  describe('updates', () => {
+    it('are offered on Windows only', async () => {
+      await settled();
+      expect($('updates-section').hidden).toBe(true);
+      tauri.getPlatform.mockResolvedValue('windows');
+      document.body.innerHTML = page;
+      dialog = new SettingsDialog();
+      await vi.waitFor(() => expect($('updates-section').hidden).toBe(false));
+      await dialog.show('about');
+      tauri.checkForUpdates.mockResolvedValue('0.2.0');
+      $('check-updates-btn').click();
+      await vi.waitFor(() => expect($('update-status').textContent).toBe('Version 0.2.0 is available'));
+      expect($('install-update-btn').hidden).toBe(false);
     });
   });
 
-  describe('selectTheme()', () => {
-    it('should mark the selected card with aria-pressed', () => {
-      const dialog = new SettingsDialog();
-      dialog.selectTheme('nord');
-      const nordCard = dialog.themeGrid.querySelector('[data-theme-id="nord"]');
-      const otherCard = dialog.themeGrid.querySelector('[data-theme-id="dark"]');
-      expect(nordCard.getAttribute('aria-pressed')).toBe('true');
-      expect(otherCard.getAttribute('aria-pressed')).toBe('false');
-    });
+  it('describes a log entry with its reason', () => {
+    expect(dialog._describeActivityEntry({ op: 'CONFLICT', title: 'Note', why: 'if_match_412' })).toBe(
+      'Conflict detected: Note (if_match_412)',
+    );
+    expect(dialog._describeActivityEntry({ op: 'CONFLICT', title: 'Note' })).toBe('Conflict detected: Note');
+    expect(dialog._describeActivityEntry({ op: 'CONFLICT', why: 'x' })).toBe('Conflict detected (x)');
+  });
 
-    it('should restore selected card on cancel', async () => {
-      tauri.getSettings.mockResolvedValue({
-        theme: 'catppuccin-mocha',
-        autosave: true,
-        minimize_to_tray: false,
-        autostart: false,
-        sync_folder: 'notes',
-      });
-      const dialog = new SettingsDialog();
-      await dialog.show();
-
-      dialog.selectTheme('nord');
-      dialog.handleCancel();
-
-      const mochaCard = dialog.themeGrid.querySelector('[data-theme-id="catppuccin-mocha"]');
-      expect(mochaCard.getAttribute('aria-pressed')).toBe('true');
-    });
+  it('follows the system theme and falls back to light', () => {
+    const { dataset } = document.documentElement;
+    const cases = [
+      ['system', false, 'light'],
+      ['system', true, 'dark'],
+      ['catppuccin-macchiato', false, 'catppuccin-macchiato'],
+      ['unknown', true, 'light'],
+    ];
+    for (const [theme, dark, expected] of cases) {
+      dialog._mql = { matches: dark };
+      dialog.applyTheme(theme);
+      expect(dataset.theme).toBe(expected);
+    }
+    dataset.desktop = 'kde';
+    dialog._mql = { matches: true };
+    dialog.applyTheme('system');
+    expect([dataset.theme, dataset.mode]).toEqual(['breeze-dark', 'dark']);
+    delete dataset.desktop;
   });
 });

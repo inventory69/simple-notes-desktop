@@ -79,7 +79,7 @@ export function showImageMenu(anchor, image, onChange, point) {
     closeMenu();
     copyImageToClipboard(assetName).catch((error) => {
       console.error('Failed to copy image:', error);
-      dialogService.error({ title: 'Copy Image', message: error.message || String(error) });
+      dialogService.error({ title: 'Not copied', message: error.message || String(error) });
     });
   });
   const info = makeButton(`${icon('info', 17)}<span>Information</span>`, async () => {

@@ -27,6 +27,7 @@ import {
   toggle,
   withoutBlank,
 } from '../utils/checklistNesting.js';
+import { pickFolder } from '../utils/folderMenu.js';
 import { icon } from '../utils/icons.js';
 import { computeImageRewrite, parseImageAlt } from '../utils/imageAltTokens.js';
 import { markdownHighlightExtensions } from '../utils/markdownHighlight.js';
@@ -407,7 +408,7 @@ export class NoteEditor {
       applyImage(this.editorView, `.assets/${name}`, this.defaultImageSizePercent);
     } catch (error) {
       console.error('Failed to insert image:', error);
-      await dialogService.error({ title: 'Insert Image', message: error.message || String(error) });
+      await dialogService.error({ title: 'Image not inserted', message: error.message || String(error) });
     }
   }
 
@@ -818,7 +819,7 @@ export class NoteEditor {
         await exportToCalendar(payload.title, payload.description);
       } catch (error) {
         console.error('Failed to export item to calendar:', error);
-        await dialogService.error({ title: 'Calendar', message: error.message || String(error) });
+        await dialogService.error({ title: 'Not added to the calendar', message: error.message || String(error) });
       }
     });
 
@@ -1041,7 +1042,7 @@ export class NoteEditor {
       {
         icon: 'pin',
         label: note.isPinned ? 'Unpin' : 'Pin',
-        run: () => this._change('Pin Failed', (id) => noteService.pinNotes([id], !note.isPinned)),
+        run: () => this._change('Not pinned', (id) => noteService.pinNotes([id], !note.isPinned)),
       },
       { icon: 'folder', label: 'Move to folder', run: () => this._showFolderMenu() },
       ...(note.noteType === 'CHECKLIST' ? [{ icon: 'tune', label: 'Sort items', run: () => this.showSortMenu() }] : []),
@@ -1056,17 +1057,9 @@ export class NoteEditor {
   }
 
   _showFolderMenu() {
-    const current = this.currentNote.folderName ?? null;
-    const target = (name, extra) => ({
-      ...extra,
-      label: name ?? 'No folder',
-      on: name?.toLowerCase() === current?.toLowerCase(),
-      run: () => this._change('Move Failed', (id) => noteService.moveNotes([id], name)),
-    });
-    openMenu(this.menuBtn, [
-      target(null),
-      ...noteService.getFolders().map((folder) => target(folder.name, { icon: 'folder' })),
-    ]);
+    pickFolder(this.menuBtn, this.currentNote.folderName ?? null, (name) =>
+      this._change('Not moved', (id) => noteService.moveNotes([id], name)),
+    );
   }
 
   /** Änderung, die im Backend an der gespeicherten Notiz passiert. true, wenn sie durch ist. */
@@ -1088,14 +1081,14 @@ export class NoteEditor {
     if (!this.currentNote) return;
     const payload = buildCalendarPayload(this.currentNote);
     if (!payload) {
-      await dialogService.error({ message: 'Note is empty' });
+      await dialogService.error({ message: 'This note is empty.' });
       return;
     }
     try {
       await exportToCalendar(payload.title, payload.description);
     } catch (error) {
       console.error('Failed to export to calendar:', error);
-      await dialogService.error({ title: 'Calendar', message: error.message || String(error) });
+      await dialogService.error({ title: 'Not added to the calendar', message: error.message || String(error) });
     }
   }
 
@@ -1137,7 +1130,7 @@ export class NoteEditor {
     if (!note) return;
     const md = noteToMarkdown(note);
     if (!md.trim()) {
-      await dialogService.error({ message: 'Note is empty' });
+      await dialogService.error({ message: 'This note is empty.' });
       return;
     }
     try {
@@ -1146,7 +1139,7 @@ export class NoteEditor {
       this._flash('Copied');
     } catch (error) {
       console.error('Failed to copy note with images:', error);
-      await dialogService.error({ title: 'Copy with Images', message: error.message || String(error) });
+      await dialogService.error({ title: 'Not copied', message: error.message || String(error) });
     }
   }
 
@@ -1158,7 +1151,7 @@ export class NoteEditor {
     if (!note) return;
     const md = noteToMarkdown(note);
     if (!md.trim()) {
-      await dialogService.error({ message: 'Note is empty' });
+      await dialogService.error({ message: 'This note is empty.' });
       return;
     }
     const root = document.getElementById('print-root');
@@ -1171,7 +1164,7 @@ export class NoteEditor {
     } catch (error) {
       root.replaceChildren();
       console.error('Failed to print note:', error);
-      await dialogService.error({ title: 'Print', message: error.message || String(error) });
+      await dialogService.error({ title: 'Not printed', message: error.message || String(error) });
     }
   }
 
@@ -1181,7 +1174,7 @@ export class NoteEditor {
     if (!note) return;
     const text = noteToPlainText(note);
     if (!text.trim()) {
-      await dialogService.error({ message: 'Note is empty' });
+      await dialogService.error({ message: 'This note is empty.' });
       return;
     }
     try {
@@ -1189,7 +1182,7 @@ export class NoteEditor {
       this._flash('Copied');
     } catch (error) {
       console.error('Failed to copy note as text:', error);
-      await dialogService.error({ title: 'Share', message: error.message || String(error) });
+      await dialogService.error({ title: 'Not copied', message: error.message || String(error) });
     }
   }
 
@@ -1630,11 +1623,11 @@ export class NoteEditor {
     }
     // F4: Server-Deletion-Warnungsdialog (gemeinsame Komponente mit F6)
     if (!(await dialogService.confirmDeletion(1))) return;
-    await this._remove('Move to Trash Failed', (id) => noteService.deleteNote(id));
+    await this._remove('Not moved to the trash', (id) => noteService.deleteNote(id));
   }
 
   handleArchive() {
-    return this._remove('Archive Failed', (id) => noteService.archiveNotes([id], true));
+    return this._remove('Not archived', (id) => noteService.archiveNotes([id], true));
   }
 
   /** Wie _change, danach ist die Notiz aus der Liste und der Editor leer. */
@@ -1652,7 +1645,7 @@ export class NoteEditor {
   /** Zurück aus Papierkorb oder Archiv: die Notiz bleibt offen, die Liste zeigt wieder alle. */
   async handleRestore() {
     const { trashedAt } = this.currentNote;
-    const restored = await this._change('Restore Failed', (id) =>
+    const restored = await this._change('Not restored', (id) =>
       trashedAt ? noteService.restoreNote(id) : noteService.archiveNotes([id], false),
     );
     if (!restored) return;

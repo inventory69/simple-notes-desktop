@@ -5,6 +5,7 @@ import { dialogService } from '../services/DialogService.js';
 import noteService, { editedAt, matchesQuery } from '../services/noteService.js';
 import { pickColor } from '../utils/ColorPicker.js';
 import { sortGroups } from '../utils/checklistNesting.js';
+import { pickFolder } from '../utils/folderMenu.js';
 import { icon } from '../utils/icons.js';
 import { parseImageAlt } from '../utils/imageAltTokens.js';
 import { flattenTableRows } from '../utils/markdownTable.js';
@@ -81,7 +82,7 @@ export class NotesList {
     // Escape geht einen Schritt zurück: Auswahl, Suche, Ordner. Offene Menüs und Dialoge schließen
     // sich selbst, und im Editor gehört die Taste dem Editor.
     document.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape' || menuIsOpen() || document.querySelector('.dialog:not(.hidden)')) return;
+      if (e.key !== 'Escape' || menuIsOpen() || document.querySelector('dialog[open]')) return;
       if (this.selectionMode) this.exitSelectionMode();
       else if (e.target.closest?.('.editor-area')) return;
       else if (this.searchInput.value) this.clearSearch();
@@ -189,11 +190,11 @@ export class NotesList {
   // F6: anheften, oder lösen wenn schon alle angeheftet sind
   pinSelected() {
     const pinned = !this._selectedNotes().every((n) => n.isPinned);
-    return this._batch('Pin Failed', (ids) => noteService.pinNotes(ids, pinned));
+    return this._batch('Not pinned', (ids) => noteService.pinNotes(ids, pinned));
   }
 
   archiveSelected() {
-    return this._batch('Archive Failed', (ids) => noteService.archiveNotes(ids, true));
+    return this._batch('Not archived', (ids) => noteService.archiveNotes(ids, true));
   }
 
   // Farbe mehrerer Notizen setzen
@@ -202,7 +203,7 @@ export class NotesList {
     const colors = this._selectedNotes().map((n) => n.color ?? null);
     const sharedColor = colors.every((c) => c === colors[0]) ? colors[0] : null;
     pickColor(document.getElementById('batch-color-btn'), sharedColor, (color) =>
-      this._batch('Color Failed', (ids) => noteService.colorNotes(ids, color)),
+      this._batch('Color not changed', (ids) => noteService.colorNotes(ids, color)),
     );
   }
 
@@ -210,25 +211,22 @@ export class NotesList {
   async deleteSelected() {
     const count = this.selectedIds.size;
     if (count === 0 || !(await dialogService.confirmDeletion(count))) return;
-    await this._batch('Move to Trash Failed', async (ids) => {
+    await this._batch('Not moved to the trash', async (ids) => {
       const { success, failed } = await noteService.deleteNotes(ids);
       if (failed.length === 0) return;
-      await dialogService.warning({
-        title: 'Partial Move to Trash',
-        message: `${success.length} notes moved to trash. ${failed.length} notes could not be moved.`,
+      await dialogService.error({
+        title: `${failed.length} of ${count} notes not moved`,
+        message: `The other ${success.length} are in the trash.`,
       });
     });
   }
 
   // Move selected notes to a folder
-  async moveSelected() {
+  moveSelected() {
     if (this.selectedIds.size === 0) return;
-    const target = await dialogService.chooseFolder({
-      folders: noteService.getFolders(),
-      currentFolder: noteService.getCurrentFolder(),
-    });
-    if (target === undefined) return; // cancelled
-    await this._batch('Move Failed', (ids) => noteService.moveNotes(ids, target));
+    pickFolder(document.getElementById('batch-move-btn'), undefined, (name) =>
+      this._batch('Not moved', (ids) => noteService.moveNotes(ids, name)),
+    );
   }
 
   // F6: Notify parent about selection changes
@@ -503,26 +501,26 @@ export class NotesList {
 
   async _emptyTrash() {
     const confirmed = await dialogService.confirm({
-      title: 'Empty Trash',
-      message: 'Permanently delete all notes in trash? This cannot be undone.',
-      confirmText: 'Empty Trash',
-      type: 'danger',
+      title: 'Empty trash?',
+      message: 'All notes in the trash are deleted for good.',
+      confirmText: 'Empty trash',
+      danger: true,
     });
-    if (confirmed) await this._try('Empty Trash Failed', () => noteService.emptyTrash());
+    if (confirmed) await this._try('Trash not emptied', () => noteService.emptyTrash());
   }
 
   /** Knöpfe auf den Karten in Papierkorb und Archiv. */
   async _runAction(action, id) {
-    if (action === 'restore') await this._try('Restore Failed', () => noteService.restoreNote(id));
-    if (action === 'unarchive') await this._try('Unarchive Failed', () => noteService.archiveNotes([id], false));
+    if (action === 'restore') await this._try('Not restored', () => noteService.restoreNote(id));
+    if (action === 'unarchive') await this._try('Not restored', () => noteService.archiveNotes([id], false));
     if (action !== 'purge') return;
     const confirmed = await dialogService.confirm({
-      title: 'Delete Permanently',
-      message: 'Permanently delete this note? This cannot be undone.',
+      title: 'Delete this note?',
+      message: 'It is deleted for good and cannot be restored.',
       confirmText: 'Delete',
-      type: 'danger',
+      danger: true,
     });
-    if (confirmed) await this._try('Delete Failed', () => noteService.deleteNotePermanent(id));
+    if (confirmed) await this._try('Not deleted', () => noteService.deleteNotePermanent(id));
   }
 
   async _try(title, run) {
@@ -577,30 +575,28 @@ export class NotesList {
   }
 
   async _handleFolderSync(name) {
-    await this._try('Include in Sync Failed', () => noteService.setFolderLocalOnly(name, false));
+    await this._try('Folder not changed', () => noteService.setFolderLocalOnly(name, false));
   }
 
   /** Fragt, was mit den Kopien auf dem Server passieren soll. */
   async _handleFolderLocalOnly(name) {
     const choice = await dialogService.confirmFolderExclude({ folderName: name });
     if (choice === null) return;
-    await this._try('Make Local-Only Failed', () => noteService.setFolderLocalOnly(name, true, choice === 'remove'));
+    await this._try('Folder not changed', () => noteService.setFolderLocalOnly(name, true, choice === 'remove'));
   }
 
   async _handleRenameFolder(oldName) {
-    const result = await dialogService.promptFolderName({
-      title: 'Rename Folder',
-      defaultValue: oldName,
-    });
+    const taken = noteService.getFolders().map((f) => f.name);
+    const result = await dialogService.promptFolderName({ name: oldName, taken });
     if (!result || result.name === oldName) return;
-    await this._try('Rename Failed', () => noteService.renameFolder(oldName, result.name));
+    await this._try('Folder not renamed', () => noteService.renameFolder(oldName, result.name));
   }
 
   _handleSetFolderColor(folder, folderCard, point) {
     pickColor(
       folderCard,
       folder.color,
-      (color) => this._try('Color Failed', () => noteService.setFolderColor(folder.name, color)),
+      (color) => this._try('Color not changed', () => noteService.setFolderColor(folder.name, color)),
       point,
     );
   }
@@ -610,7 +606,7 @@ export class NotesList {
     const noteCount = counts.get(folderName) ?? 0;
     const result = await dialogService.confirmFolderDelete({ folderName, isNotEmpty: noteCount > 0 });
     if (!result.confirmed) return;
-    await this._try('Delete Failed', () => noteService.deleteFolder(folderName, result.keepNotes));
+    await this._try('Not deleted', () => noteService.deleteFolder(folderName, result.keepNotes));
   }
 
   // Sortieroptionen für die Notizliste (Android-Parität)
