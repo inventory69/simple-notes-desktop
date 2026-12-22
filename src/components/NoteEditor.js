@@ -178,6 +178,18 @@ const previewMarked = new Marked(tolerantTables).use({
   },
 });
 
+/** Für Vorschau und Druck: Erledigtes durchstreichen, die Unteraufgaben nicht. */
+function strikeDone(root) {
+  for (const box of root.querySelectorAll('li > input, li > p > input')) {
+    // marked setzt ein Leerzeichen hinter das Kästchen, den Abstand macht das CSS
+    if (box.nextSibling?.nodeType === Node.TEXT_NODE) box.nextSibling.data = box.nextSibling.data.trimStart();
+    if (!box.checked) continue;
+    const done = document.createElement('s');
+    while (box.nextSibling && !/^(UL|OL|P)$/.test(box.nextSibling.nodeName)) done.append(box.nextSibling);
+    box.after(done);
+  }
+}
+
 /**
  * Note Editor Component
  */
@@ -515,16 +527,7 @@ export class NoteEditor {
       this.previewDiv.style.minHeight = '';
     });
 
-    for (const box of this.previewDiv.querySelectorAll('li > input, li > p > input')) {
-      // marked setzt ein Leerzeichen hinter das Kästchen, den Abstand macht das CSS
-      if (box.nextSibling?.nodeType === Node.TEXT_NODE) box.nextSibling.data = box.nextSibling.data.trimStart();
-      if (!box.checked) continue;
-      // Erledigtes durchstreichen, die Unteraufgaben nicht
-      const done = document.createElement('s');
-      while (box.nextSibling && !/^(UL|OL|P)$/.test(box.nextSibling.nodeName)) done.append(box.nextSibling);
-      box.after(done);
-    }
-
+    strikeDone(this.previewDiv);
     this._warmAssetDataUrls();
   }
 
@@ -1167,6 +1170,7 @@ export class NoteEditor {
     try {
       const dataUrls = await this._resolveShareDataUrls(collectAssetNames(md));
       root.innerHTML = DOMPurify.sanitize(markdownToShareHtml(md, dataUrls));
+      strikeDone(root);
       await Promise.all([...root.querySelectorAll('img')].map((img) => img.decode().catch(() => {})));
       window.addEventListener('afterprint', () => root.replaceChildren(), { once: true });
       window.print();

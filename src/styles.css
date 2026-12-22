@@ -157,6 +157,7 @@
   --field: color-mix(in srgb, var(--ink) 7%, var(--sheet));
   --field-2: color-mix(in srgb, var(--ink) 13%, var(--sheet));
   --line: color-mix(in srgb, var(--ink) 14%, var(--sheet));
+  --ring: var(--color-primary);
   /* Schwarz oder Weiß, je nachdem was auf der Akzentfarbe lesbar ist */
   --on-primary: oklch(from var(--color-primary) clamp(0.2, (0.59 - l) * 1000, 1) 0 0);
 }
@@ -166,6 +167,11 @@
 [data-theme="gruvbox-light"],
 [data-theme="rose-pine-dawn"] {
   --soft: 94%;
+}
+
+/* Das helle Blau von Breeze ist als dünner Rahmen auf hellem Grund kaum zu sehen */
+[data-theme="breeze-light"] {
+  --ring: color-mix(in srgb, var(--color-primary) 60%, var(--ink));
 }
 
 /* Notizfarbe wie in der Android-App: zur Hälfte mit der neutralen Karte gemischt */
@@ -199,8 +205,13 @@
 }
 
 :focus-visible {
-  outline: 2px solid var(--color-primary);
+  outline: 2px solid var(--ring);
   outline-offset: 2px;
+}
+
+::placeholder {
+  color: var(--ink-2);
+  opacity: 1;
 }
 
 .hidden {
@@ -351,6 +362,7 @@ body {
   flex: none;
   display: flex;
   flex-direction: column;
+  container-type: inline-size;
   font-size: 0.875rem;
   line-height: 1.45;
 }
@@ -402,7 +414,7 @@ body {
 }
 
 .search:focus-within {
-  outline: 2px solid var(--color-primary);
+  outline: 2px solid var(--ring);
 }
 
 .search-icon {
@@ -425,11 +437,6 @@ body {
   font: inherit;
 }
 
-.search input::placeholder {
-  color: var(--ink-2);
-  opacity: 1;
-}
-
 .btn-add {
   display: grid;
   place-items: center;
@@ -449,12 +456,26 @@ body {
 
 #batch-actions {
   gap: 0;
+  height: auto;
+  min-height: 58px;
 }
 
 .selection-count {
   flex: 1;
   font-weight: 600;
   white-space: nowrap;
+}
+
+/* Die sechs Knöpfe und „Select notes" passen nicht mehr nebeneinander: Die Aktionen rutschen in eine zweite Zeile */
+@container (max-width: calc(224px + 5.2rem)) {
+  #batch-actions {
+    flex-wrap: wrap;
+    justify-content: space-between;
+  }
+
+  .selection-count {
+    flex-basis: calc(100% - 34px);
+  }
 }
 
 /* Ordner stehen zu zweit in einer Zeile, alles andere allein. Kein Grid: Die Liste hat bei vielen
@@ -515,6 +536,13 @@ body {
 .note-item.multi-selected {
   outline: 2px solid color-mix(in srgb, var(--ink) 78%, var(--frame));
   outline-offset: -2px;
+}
+
+/* Innen, mit derselben Lücke wie außen: Am Rand der Liste würde der Ring sonst abgeschnitten */
+:is(.notes-list > *, .trash-empty-btn):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+  box-shadow: inset 0 0 0 4px var(--frame);
 }
 
 .note-item-title,
@@ -766,6 +794,8 @@ body {
 
 .hint > div > button {
   margin-top: 11px;
+  padding-block: 5px;
+  white-space: normal; /* lange Beschriftung in schmaler Leiste */
 }
 
 .hint .btn-secondary {
@@ -1103,7 +1133,7 @@ body {
 /* ponytail: !important needed — CM baseTheme rule has higher specificity (7 classes vs our 4) and no !important */
 .cm-selectionBackground {
   /* biome-ignore lint/complexity/noImportantStyles: must beat CM's higher-specificity baseTheme rule (see comment above) */
-  background-color: color-mix(in srgb, var(--color-primary) 35%, var(--color-bg)) !important;
+  background-color: color-mix(in srgb, var(--color-primary) 30%, var(--color-bg)) !important;
 }
 
 /* Vorschau, auch für den Druck (#print-root) */
@@ -1352,11 +1382,6 @@ body {
 
 .editor-page .checklist-item-text {
   line-height: 22px;
-}
-
-.checklist-item-text::placeholder {
-  color: var(--ink-2);
-  opacity: 1;
 }
 
 .checklist-item.checked .checklist-item-text {
@@ -1775,6 +1800,7 @@ body {
   flex: 1;
   min-width: 0;
   overflow: hidden scroll;
+  scroll-padding: 12px 0;
   font-size: 0.875rem;
   line-height: 1.45;
 }
@@ -2122,10 +2148,5 @@ body {
   #print-root img {
     max-width: 100%;
     break-inside: avoid;
-  }
-
-  #print-root li:has(> input:checked) {
-    text-decoration: line-through;
-    color: #555;
   }
 }
