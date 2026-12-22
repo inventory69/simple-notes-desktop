@@ -123,6 +123,13 @@ pub fn parse_folders_json(text: &str) -> Vec<FolderMeta> {
     result
 }
 
+/// Wie [`parse_folders_json`], aber `None`, sobald dort etwas unter den Tisch fiele.
+pub fn parse_folders_strict(text: &str) -> Option<Vec<FolderMeta>> {
+    let items: Vec<Value> = serde_json::from_str(text).ok()?;
+    let folders = parse_folders_json(text);
+    (folders.len() == items.len()).then_some(folders)
+}
+
 /// LWW-Merge zweier `FolderMeta`-Listen (case-insensitiver Schlüssel).
 /// Höhere `updatedAt` gewinnt; bei Gleichstand gewinnt Tombstone über Lebender.
 /// Insertion-Order der local-Liste bleibt erhalten (neue remote-Einträge hinten).

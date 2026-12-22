@@ -1,11 +1,14 @@
 use crate::crypto;
 use crate::error::{AppError, Result};
-use crate::folders::{is_dot_segment, parse_folders_json, sanitize_folder_name, FolderMeta};
+use crate::folders::{
+    is_dot_segment, parse_folders_json, parse_folders_strict, sanitize_folder_name, FolderMeta,
+};
 use crate::markdown;
 use crate::models::{DeletionLedger, DeletionRecord, Note};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::Regex;
-use reqwest::{Client, Method, StatusCode};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -55,6 +58,24 @@ static LAST_MODIFIED_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 static ETAG_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<(?:[a-z][\w.-]*:)?getetag>([^<]+)</(?:[a-z][\w.-]*:)?getetag>")
         .expect("getetag pattern is valid")
+});
+
+/// Anfang und Ende einer PROPFIND-Antwort, um eine abgeschnittene zu erkennen ([`parse_listing`]).
+static RESPONSE_START_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(?:[a-z][\w.-]*:)?response[\s/>]").expect("response start pattern is valid")
+});
+static MULTISTATUS_END_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)</(?:[a-z][\w.-]*:)?multistatus\s*>\s*$")
+        .expect("multistatus end pattern is valid")
+});
+
+/// Ein `<d:propstat>`: Eigenschaften mit gemeinsamem Status.
+static PROPSTAT_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<(?:[a-z][\w.-]*:)?propstat(?:\s[^>]*)?>(.*?)</(?:[a-z][\w.-]*:)?propstat>")
+        .expect("propstat pattern is valid")
+});
+static STATUS_OK_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)status(?:\s[^>]*)?>\s*HTTP/[\d.]+ 200\b").expect("status pattern is valid")
 });
 
 /// So lange darf eine Anfrage dauern, samt Antwort. Bilder bekommen Zeit nach Größe dazu.
@@ -137,7 +158,7 @@ static PROPFIND: LazyLock<Method> =
 static MKCOL: LazyLock<Method> =
     LazyLock::new(|| Method::from_bytes(b"MKCOL").expect("MKCOL is a valid HTTP method"));
 
-fn http_client(timeout: Duration) -> Result<Client> {
+fn http_client(timeout: Duration, redirects: Policy) -> Result<Client> {
     Client::builder()
         .danger_accept_invalid_certs(true)
         // Ohne User-Agent blockieren viele WAFs (z.B. Cloudflare-Regel
@@ -150,6 +171,7 @@ fn http_client(timeout: Duration) -> Result<Client> {
         // Apache schließt ruhende Verbindungen nach 5 s, so lange wartet auch der Scheduler bis
         // zum nächsten Sync. Dessen erster Request träfe sonst eine gerade geschlossene.
         .pool_idle_timeout(Duration::from_secs(2))
+        .redirect(redirects)
         .build()
         .map_err(network)
 }
@@ -179,7 +201,7 @@ pub struct WebDavClient {
 impl WebDavClient {
     /// Erstellt einen neuen WebDAV Client
     pub fn new(url: &str, username: &str, password: &str, sync_folder: &str) -> Result<Self> {
-        let client = http_client(REQUEST_TIMEOUT)?;
+        let client = http_client(REQUEST_TIMEOUT, Policy::default())?;
 
         let auth = format!("{}:{}", username, password);
         let auth_header = format!("Basic {}", STANDARD.encode(auth));
@@ -217,6 +239,15 @@ impl WebDavClient {
             master_key: Some(master_key),
             ..self.clone()
         }
+    }
+
+    /// Derselbe Client für das Einschalten der Verschlüsselung, siehe [`StrictClient`].
+    #[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4
+    pub fn strict(&self) -> Result<StrictClient> {
+        Ok(StrictClient(Self {
+            client: http_client(self.timeout, Policy::none())?,
+            ..self.clone()
+        }))
     }
 
     pub fn encrypted(&self) -> bool {
@@ -1161,7 +1192,7 @@ impl WebDavClient {
 
     // ── Interner PROPFIND-Helfer ─────────────────────────────────────────────────
 
-    async fn propfind_text(&self, url: &str, depth: &str) -> Result<String> {
+    fn propfind(&self, url: &str, depth: &str) -> RequestBuilder {
         let body = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
   <d:prop>
@@ -1173,16 +1204,16 @@ impl WebDavClient {
   </d:prop>
 </d:propfind>"#;
 
-        let response = self
-            .client
+        self.client
             .request(PROPFIND.clone(), url)
             .header("Authorization", &self.auth_header)
             .header("Depth", depth)
             .header("Content-Type", "application/xml")
             .body(body)
-            .send()
-            .await
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
+    }
+
+    async fn propfind_text(&self, url: &str, depth: &str) -> Result<String> {
+        let response = self.propfind(url, depth).send().await.map_err(network)?;
 
         if response.status() == StatusCode::NOT_FOUND {
             return Err(AppError::FolderNotFound(url.to_string()));
@@ -1199,6 +1230,244 @@ impl WebDavClient {
             .await
             .map_err(|e| AppError::NetworkError(e.to_string()))
     }
+}
+
+// ── Strenger Zugriff ────────────────────────────────────────────────────────
+
+/// Verzeichnis, das ein [`StrictClient`] anlegt oder listet, je nach Layout des Clients.
+#[derive(Clone, Copy)]
+pub enum Dir {
+    Notes,
+    #[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4
+    Assets,
+}
+
+/// Eintrag aus einem strengen Listing.
+#[derive(Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    pub etag: Option<String>,
+}
+
+/// Zugriff für das Einschalten der Verschlüsselung (Android: `WebDavClient.forMigration`). Dort ist
+/// die Antwort ein Beweis, „frei" oder „leer" kostet sonst Notizen. Der normale Sync darf raten, die
+/// Leser in [`WebDavClient`] bleiben deshalb nachsichtig.
+///
+/// Hier gilt: `None` heißt 404 und nichts anderes, `Ok` heißt eindeutig, alles Übrige ist ein Fehler.
+/// Umleitungen folgt der Client nicht. Ein PUT landete sonst anderswo oder würde zum GET, dessen 200
+/// wie Erfolg aussieht.
+pub struct StrictClient(WebDavClient);
+
+#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 4 (Bilder, Ordner- und Löschliste: 5)
+impl StrictClient {
+    /// Antwort nur mit einem Code aus `accept`. 404 kommt als `FolderNotFound`, keine Antwort als
+    /// `NetworkError`: Dann ist offen, ob der Server die Anfrage noch ausgeführt hat.
+    async fn send(&self, what: &str, request: RequestBuilder, accept: &[u16]) -> Result<Response> {
+        let response = request.send().await.map_err(network)?;
+        let status = response.status();
+        if accept.contains(&status.as_u16()) {
+            return Ok(response);
+        }
+        let location = response.headers().get("location");
+        let target = location.map(|l| format!(" to {}", String::from_utf8_lossy(l.as_bytes())));
+        Err(match status {
+            StatusCode::NOT_FOUND => AppError::FolderNotFound(what.to_string()),
+            StatusCode::UNAUTHORIZED => AppError::InvalidCredentials,
+            StatusCode::PRECONDITION_FAILED => AppError::PreconditionFailed,
+            _ => AppError::WebDav(format!("{what}: {status}{}", target.unwrap_or_default())),
+        })
+    }
+
+    fn dir_url(&self, dir: Dir) -> String {
+        match dir {
+            Dir::Notes => self.0.notes_root_url(),
+            Dir::Assets => self.0.assets_dir_url(),
+        }
+    }
+
+    /// Text von `e2ee.json`, wie er dort steht: auch abgeschnitten oder eine Fehlerseite mit 200.
+    /// Der Aufrufer vergleicht ihn mit dem eigenen.
+    pub async fn marker(&self) -> Result<Option<String>> {
+        let request = self
+            .0
+            .client
+            .get(self.0.e2ee_marker_url())
+            .header("Authorization", &self.0.auth_header);
+        let mut response = match self.send("GET e2ee.json", request, &[200]).await {
+            Err(AppError::FolderNotFound(_)) => return Ok(None),
+            response => response?,
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(network)? {
+            if push_capped(&mut body, &chunk) {
+                return Err(AppError::WebDav("e2ee.json is too large".to_string()));
+            }
+        }
+        String::from_utf8(body)
+            .map(Some)
+            .map_err(|e| AppError::ParseError(e.to_string()))
+    }
+
+    /// Schreibt den Marker, aber nie über einen vorhandenen (`PreconditionFailed`). `Ok` heißt, er
+    /// steht Zeichen für Zeichen dort.
+    pub async fn create_marker(&self, text: &str) -> Result<()> {
+        let request = self
+            .0
+            .client
+            .put(self.0.e2ee_marker_url())
+            .header("Authorization", &self.0.auth_header)
+            .header("Content-Type", "application/json")
+            .header("If-None-Match", "*")
+            .body(text.to_string());
+        // 202 und 207 bestätigen den Schreibvorgang nicht (Android-Parität).
+        self.send("PUT e2ee.json", request, &[200, 201, 204])
+            .await?;
+        if self.marker().await?.as_deref() != Some(text) {
+            let error = "e2ee.json on the server differs from what was written";
+            return Err(AppError::WebDav(error.to_string()));
+        }
+        Ok(())
+    }
+
+    /// `Ok` heißt: Dieser Aufruf hat das Verzeichnis angelegt. Legen zwei Geräte es gleichzeitig an,
+    /// bekommt genau eines 201.
+    pub async fn create_dir(&self, dir: Dir) -> Result<()> {
+        let url = self.dir_url(dir);
+        let request = self
+            .0
+            .client
+            .request(MKCOL.clone(), &url)
+            .header("Authorization", &self.0.auth_header);
+        self.send(&format!("MKCOL {url}"), request, &[201]).await?;
+        Ok(())
+    }
+
+    /// Alles in `dir`, ohne `dir` selbst.
+    pub async fn list(&self, dir: Dir) -> Result<Option<Vec<Entry>>> {
+        self.list_url(&self.dir_url(dir)).await
+    }
+
+    async fn list_url(&self, url: &str) -> Result<Option<Vec<Entry>>> {
+        let request = self.0.propfind(url, "1");
+        let response = match self.send(&format!("PROPFIND {url}"), request, &[207]).await {
+            Err(AppError::FolderNotFound(_)) => return Ok(None),
+            response => response?,
+        };
+        parse_listing(url, &response.text().await.map_err(network)?).map(Some)
+    }
+
+    /// Alle Notizdateien samt Unterordnern. Ist einer davon nicht lesbar, ist es die ganze Liste nicht.
+    pub async fn list_notes(&self) -> Result<Option<Vec<NoteFile>>> {
+        let Some(root) = self.list(Dir::Notes).await? else {
+            return Ok(None);
+        };
+        let mut files = strict_note_files(&root, None);
+        for dir in root.iter().filter(|e| e.is_dir && !self.0.encrypted()) {
+            // Versteckte Ordner legt der Server an, dort sucht auch der normale Sync nicht.
+            let Some(folder) = sanitize_folder_name(&dir.name) else {
+                continue;
+            };
+            let entries = if folder == dir.name {
+                self.list_url(&self.0.folder_json_dir_url(&folder)).await?
+            } else {
+                None
+            };
+            let entries = entries.ok_or_else(|| AppError::FolderNotFound(dir.name.clone()))?;
+            files.extend(strict_note_files(&entries, Some(&folder)));
+        }
+        Ok(Some(files))
+    }
+
+    /// `folders.json`, ein Fehler auch dann, wenn nur ein Eintrag unlesbar ist.
+    pub async fn folders(&self) -> Result<Option<Vec<FolderMeta>>> {
+        let url = self.0.folders_file_url();
+        let text = self.0.get_shared_file(&url, crypto::FOLDERS).await?;
+        let unreadable = || AppError::ParseError("folders.json is not readable".to_string());
+        text.map(|t| parse_folders_strict(&t).ok_or_else(unreadable))
+            .transpose()
+    }
+
+    pub async fn deletions(&self) -> Result<Option<DeletionLedger>> {
+        self.0.read_deletions_strict().await
+    }
+}
+
+fn strict_note_files(entries: &[Entry], folder: Option<&str>) -> Vec<NoteFile> {
+    let notes = entries.iter().filter(|e| !e.is_dir).filter_map(|e| {
+        let id = UUID_PATTERN.captures(&e.name)?;
+        (id[0] == e.name).then(|| NoteFile {
+            id: id[1].to_string(),
+            folder: folder.map(str::to_string),
+            etag: e.etag.clone(),
+        })
+    });
+    notes.collect()
+}
+
+/// Einträge der PROPFIND-Antwort auf `dir`, ohne `dir` selbst. [`note_files`] und
+/// [`parse_server_assets`] übergehen, was sie nicht verstehen. Hier ist jede Lücke ein Fehler: Die
+/// Antwort muss vollständig sein, `dir` genau einmal nennen und jeden Eintrag lesbar melden (Android:
+/// `PropfindParser`, `strict`).
+fn parse_listing(dir: &str, text: &str) -> Result<Vec<Entry>> {
+    let unusable = |why: &str| AppError::WebDav(format!("Unusable listing of {dir}: {why}"));
+    let base = Url::parse(dir).map_err(|e| unusable(&e.to_string()))?;
+    let root = path_segments(&base).ok_or_else(|| unusable("address"))?;
+
+    let blocks: Vec<_> = RESPONSE_BLOCK_PATTERN.captures_iter(text).collect();
+    if !MULTISTATUS_END_PATTERN.is_match(text)
+        || RESPONSE_START_PATTERN.find_iter(text).count() != blocks.len()
+    {
+        return Err(unusable("incomplete or not WebDAV"));
+    }
+    let mut entries = Vec::new();
+    let mut own = 0;
+    for block in &blocks {
+        // Server schreiben denselben Pfad absolut, mit Host oder mit `//`.
+        let href = HREF_PATTERN.captures(&block[1]);
+        let href = href.map_or(String::new(), |c| c[1].trim().replace("&amp;", "&"));
+        let url = base.join(&href).ok().filter(|_| !href.is_empty());
+        let path = url
+            .and_then(|u| path_segments(&u))
+            .ok_or_else(|| unusable("entry without a valid address"))?;
+        let props: String = PROPSTAT_PATTERN
+            .captures_iter(&block[1])
+            .filter(|c| STATUS_OK_PATTERN.is_match(&c[1]))
+            .map(|c| c[1].to_string())
+            .collect();
+        // Ein Ordner, der als Datei gälte, wäre eine Lücke: Niemand sähe hinein.
+        let is_dir = COLLECTION_PATTERN.is_match(&props);
+        if props.is_empty() || (href.ends_with('/') && !is_dir) {
+            return Err(unusable("entry without properties"));
+        }
+        match path.strip_prefix(root.as_slice()) {
+            Some([]) if is_dir => own += 1,
+            Some([name]) => entries.push(Entry {
+                name: name.clone(),
+                is_dir,
+                etag: ETAG_PATTERN
+                    .captures(&props)
+                    .map(|c| c[1].trim().to_string())
+                    .filter(|e| !e.is_empty()),
+            }),
+            _ => return Err(unusable("entry from elsewhere")),
+        }
+    }
+    if own != 1 {
+        return Err(unusable("the folder itself is missing"));
+    }
+    Ok(entries)
+}
+
+/// Dekodierte Segmente eines Pfads. `None`, wenn ein unkodiertes `?` oder `#` ihn abschneidet.
+fn path_segments(url: &Url) -> Option<Vec<String>> {
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    let segments = url.path_segments()?.filter(|s| !s.is_empty());
+    segments
+        .map(|s| urlencoding::decode(s).ok().map(|s| s.into_owned()))
+        .collect()
 }
 
 /// Fügt einen Lösch-Eintrag in ein Ledger ein, dedupliziert nach id (neuestes
@@ -2296,6 +2565,333 @@ mod tests {
         ));
     }
 
+    // ── Strenger Zugriff (StrictClient) ─────────────────────────────────────────
+
+    const LOGIN: &str = "<html><body>Login</body></html>";
+
+    /// Server, der auf alles gleich antwortet, und ein strenger Client dafür. Nach einer
+    /// Umleitung steht hinter `/gone` nichts und hinter `/login` eine Seite mit 200.
+    async fn strict_against(response: ResponseTemplate) -> (MockServer, StrictClient) {
+        let server = MockServer::start().await;
+        for (target, code) in [("/gone", 404), ("/login", 200)] {
+            Mock::given(path(target))
+                .respond_with(ResponseTemplate::new(code).set_body_string(LOGIN))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(wiremock::matchers::any())
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let client = WebDavClient::new(&server.uri(), "u", "p", "notes").unwrap();
+        (server, client.strict().unwrap())
+    }
+
+    /// Kein Beweis für irgendetwas: jedes Mal Halt, nie „leer" oder „frei".
+    #[tokio::test]
+    async fn test_strict_stops_at_every_unclear_answer() {
+        let mut answers: Vec<(String, ResponseTemplate)> = Vec::new();
+        for code in [
+            400, 401, 403, 405, 409, 410, 423, 429, 500, 502, 503, 504, 507,
+        ] {
+            answers.push((code.to_string(), ResponseTemplate::new(code)));
+        }
+        for code in [301, 302, 303, 307, 308] {
+            for target in ["/gone", "/login"] {
+                let response = ResponseTemplate::new(code).insert_header("Location", target);
+                answers.push((format!("{code} to {target}"), response));
+            }
+        }
+        for (code, body) in [(200, LOGIN), (202, ""), (204, ""), (207, LOGIN), (207, "")] {
+            let response = ResponseTemplate::new(code).set_body_string(body);
+            answers.push((format!("{code} {body:?}"), response));
+        }
+        for (name, response) in answers {
+            let (_server, client) = strict_against(response).await;
+            match client.marker().await {
+                Err(_) => {}
+                // Der Aufrufer vergleicht den Text. „Kein Marker" ist es jedenfalls nicht.
+                Ok(text) => assert_eq!((name.as_str(), text.as_deref()), HTML_MARKER),
+            }
+            assert!(client.create_marker("{}").await.is_err(), "PUT: {name}");
+            for dir in [Dir::Notes, Dir::Assets] {
+                assert!(client.create_dir(dir).await.is_err(), "MKCOL: {name}");
+                assert!(client.list(dir).await.is_err(), "PROPFIND: {name}");
+            }
+            assert!(client.list_notes().await.is_err(), "notes: {name}");
+            assert!(client.folders().await.is_err(), "folders.json: {name}");
+            assert!(client.deletions().await.is_err(), "deletions.json: {name}");
+        }
+    }
+
+    const HTML_MARKER: (&str, Option<&str>) =
+        ("200 \"<html><body>Login</body></html>\"", Some(LOGIN));
+
+    #[tokio::test]
+    async fn test_strict_only_404_means_missing() {
+        let (_server, client) = strict_against(ResponseTemplate::new(404)).await;
+        assert_eq!(client.marker().await.unwrap(), None);
+        assert_eq!(client.list(Dir::Notes).await.unwrap(), None);
+        assert_eq!(client.list(Dir::Assets).await.unwrap(), None);
+        assert_eq!(client.list_notes().await.unwrap(), None);
+        assert_eq!(client.folders().await.unwrap(), None);
+        assert!(client.deletions().await.unwrap().is_none());
+        // Schreiben ins Leere ist auch bei 404 kein Erfolg.
+        assert!(client.create_dir(Dir::Notes).await.is_err());
+        assert!(client.create_marker("{}").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_strict_errors_name_the_cause() {
+        let moved = ResponseTemplate::new(301).insert_header("Location", "https://new.example/");
+        let (_server, client) = strict_against(moved).await;
+        let error = client.marker().await.unwrap_err().to_string();
+        assert!(error.contains("301") && error.contains("https://new.example/"));
+
+        let (_server, client) = strict_against(ResponseTemplate::new(401)).await;
+        assert!(matches!(
+            client.create_dir(Dir::Notes).await,
+            Err(AppError::InvalidCredentials)
+        ));
+
+        // Keine Antwort ist etwas anderes als ein Nein: Der Ordner kann entstanden sein.
+        let unreachable = WebDavClient::new("http://127.0.0.1:1", "u", "p", "notes").unwrap();
+        assert!(matches!(
+            unreachable.strict().unwrap().create_dir(Dir::Notes).await,
+            Err(AppError::NetworkError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_strict_marker_is_read_completely() {
+        // Eine halbe Datei nach einem abgebrochenen PUT ist da, nur eben halb.
+        for body in ["", r#"{"format":"simple-no"#] {
+            let (_server, client) =
+                strict_against(ResponseTemplate::new(200).set_body_string(body)).await;
+            assert_eq!(client.marker().await.unwrap().as_deref(), Some(body));
+        }
+        let huge = " ".repeat(E2EE_MAX_BODY_BYTES);
+        let (_server, client) =
+            strict_against(ResponseTemplate::new(200).set_body_string(huge)).await;
+        assert!(client.marker().await.is_err());
+        let (_server, client) =
+            strict_against(ResponseTemplate::new(200).set_body_bytes(vec![0xff, 0xfe])).await;
+        assert!(client.marker().await.is_err());
+    }
+
+    fn entry(name: &str, is_dir: bool, etag: Option<&str>) -> Entry {
+        Entry {
+            name: name.to_string(),
+            is_dir,
+            etag: etag.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn test_parse_listing_real_servers() {
+        let note = "aaaaaaaa-1111-2222-3333-444444444444.json";
+        let cases = [
+            (
+                "https://app.koofr.net/dav/Koofr/notes/",
+                KOOFR_PROPFIND_ROOT,
+                vec![
+                    entry("folders.json", false, Some("\"18db5e92cbb866803c\"")),
+                    entry("ideas", true, None),
+                ],
+            ),
+            (
+                "http://server/dav/notes/",
+                APACHE_PROPFIND_ROOT,
+                vec![
+                    entry("folders.json", false, Some("\"55-65d065fe81930\"")),
+                    entry("ideas", true, Some("\"3c-65d065cac94d4\"")),
+                ],
+            ),
+            (
+                "http://server/dav/notes/ideas/",
+                APACHE_PROPFIND_IDEAS,
+                vec![entry(note, false, Some("W/\"ea-65d0657523f23\""))],
+            ),
+            (
+                "http://server/notes/",
+                WSGIDAV_PROPFIND_ROOT,
+                vec![
+                    entry("folders.json", false, Some("1095-1791131766-60")),
+                    entry("ideas", true, None),
+                ],
+            ),
+            (
+                "http://server/notes-assets/",
+                WSGIDAV_PROPFIND_ASSETS,
+                vec![entry("pic1.png", false, Some("1098-1791131766-123"))],
+            ),
+        ];
+        for (dir, body, expected) in cases {
+            assert_eq!(parse_listing(dir, body).unwrap(), expected, "{dir}");
+        }
+    }
+
+    /// Antwort auf `/dav/notes/`, `extra` sind weitere `<d:response>`.
+    fn multistatus(extra: &str) -> String {
+        format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/notes/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>{extra}</d:multistatus>"#
+        )
+    }
+
+    fn file(href: &str, status: &str) -> String {
+        format!(
+            "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype/>\
+             <d:getetag>\"e\"</d:getetag></d:prop><d:status>HTTP/1.1 {status}</d:status>\
+             </d:propstat></d:response>"
+        )
+    }
+
+    #[test]
+    fn test_parse_listing_accepts_every_spelling_of_a_path() {
+        let parse = |extra: &str| parse_listing("http://server/dav/notes/", &multistatus(extra));
+        assert_eq!(parse("").unwrap(), []);
+        for (href, name) in [
+            ("/dav/notes/a.json", "a.json"),
+            ("https://proxy.example/dav//notes/a.json", "a.json"),
+            ("/dav/notes/A%20&amp;%20B", "A & B"),
+            ("/dav/notes/Grüße%20%231", "Grüße #1"),
+        ] {
+            let found = parse(&file(href, "200 OK")).unwrap();
+            assert_eq!(found, [entry(name, false, Some("\"e\""))], "{href}");
+        }
+    }
+
+    #[test]
+    fn test_parse_listing_refuses_gaps() {
+        let dir = "http://server/dav/notes/";
+        let good = multistatus(&file("/dav/notes/a.json", "200 OK"));
+        assert_eq!(parse_listing(dir, &good).unwrap().len(), 1);
+
+        let own = multistatus("");
+        let own_block = &own[own.find("<d:response>").unwrap()..own.find("</d:multi").unwrap()];
+        let cases = [
+            ("no answer", String::new()),
+            ("html", LOGIN.to_string()),
+            ("cut off", good.replace("</d:multistatus>", "")),
+            ("cut off in an entry", good[..good.len() - 40].to_string()),
+            (
+                "damaged entry",
+                good.replace("</d:response></d:multi", "</d:multi"),
+            ),
+            ("no entry at all", own.replace(own_block, "")),
+            ("own folder missing", good.replace(own_block, "")),
+            ("own folder twice", multistatus(own_block)),
+            ("own folder is a file", own.replace("<d:collection/>", "")),
+            (
+                "a folder of unknown type",
+                multistatus(&file("/dav/notes/Work/", "200 OK")),
+            ),
+            ("another folder", good.replace("/dav/", "/other/")),
+            (
+                "a stranger",
+                multistatus(&file("/dav/other/a.json", "200 OK")),
+            ),
+            (
+                "too deep",
+                multistatus(&file("/dav/notes/b/a.json", "200 OK")),
+            ),
+            (
+                "no href",
+                good.replace("<d:href>/dav/notes/a.json</d:href>", ""),
+            ),
+            (
+                "no status",
+                good.replace("<d:status>HTTP/1.1 200 OK</d:status>", ""),
+            ),
+            (
+                "unreadable entry",
+                multistatus(&file("/dav/notes/a.json", "403 Forbidden")),
+            ),
+            (
+                "broken entry",
+                multistatus(&file("/dav/notes/a.json", "500 Error")),
+            ),
+            (
+                "cut off by #",
+                multistatus(&file("/dav/notes/a#b.json", "200 OK")),
+            ),
+        ];
+        for (name, body) in cases {
+            assert!(parse_listing(dir, &body).is_err(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_strict_note_list_has_no_gaps() {
+        const ID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+        let folder = |name: &str| {
+            file(&format!("/dav/notes/{name}/"), "200 OK").replace(
+                "<d:resourcetype/>",
+                "<d:resourcetype><d:collection/></d:resourcetype>",
+            )
+        };
+        // Antworten auf `/dav/notes/` mit diesen Einträgen und auf `/dav/notes/Work/` mit `work`.
+        let list = |root: String, work: ResponseTemplate| async move {
+            let server = MockServer::start().await;
+            let root = ResponseTemplate::new(207).set_body_string(multistatus(&root));
+            for (at, response) in [("/dav/notes/", root), ("/dav/notes/Work/", work)] {
+                let mock = Mock::given(path(at)).respond_with(response);
+                mock.mount(&server).await;
+            }
+            let url = format!("{}/dav", server.uri());
+            let client = WebDavClient::new(&url, "u", "p", "notes").unwrap();
+            client.strict().unwrap().list_notes().await
+        };
+        let in_work = || {
+            let body = multistatus(&file(&format!("/dav/notes/Work/{ID}.json"), "200 OK"));
+            let body = body.replace(
+                "<d:href>/dav/notes/</d:href>",
+                "<d:href>/dav/notes/Work/</d:href>",
+            );
+            ResponseTemplate::new(207).set_body_string(body)
+        };
+        let root = file("/dav/notes/folders.json", "200 OK")
+            + &file(&format!("/dav/notes/{ID}.json"), "200 OK")
+            + &file(&format!("/dav/notes/{ID}.json.bak"), "200 OK");
+
+        // Versteckte Ordner legt der Server an (`.DAV`), kein Client sieht darin Notizen.
+        let files = list(root.clone() + &folder("Work") + &folder(".DAV"), in_work()).await;
+        let note = |folder: Option<&str>| NoteFile {
+            id: ID.to_string(),
+            folder: folder.map(str::to_string),
+            etag: Some("\"e\"".to_string()),
+        };
+        assert_eq!(files.unwrap().unwrap(), [note(None), note(Some("Work"))]);
+
+        // Ein Unterordner fehlt, scheitert oder hat einen Namen, den der Sync nicht adressiert.
+        for code in [301, 403, 404, 423, 500] {
+            let files = list(root.clone() + &folder("Work"), ResponseTemplate::new(code)).await;
+            assert!(files.is_err(), "{code}");
+        }
+        assert!(list(root + &folder("a%3Ab"), in_work()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_strict_folders_json_is_complete_or_an_error() {
+        let read = |body: &'static str| async move {
+            let response = ResponseTemplate::new(200).set_body_string(body);
+            strict_against(response).await.1.folders().await
+        };
+        assert_eq!(read("[]").await.unwrap(), Some(Vec::new()));
+        let both = read(r#"[{"name":"Work","updatedAt":5},"Old"]"#).await;
+        assert_eq!(both.unwrap().unwrap().len(), 2);
+        for body in [
+            "",
+            "{}",
+            r#"{"error":"busy"}"#,
+            r#"[{"name":"Work","#,
+            r#"[{"name":"Work"},{"color":"red"}]"#,
+            r#"[{"name":"Work"},7]"#,
+        ] {
+            assert!(read(body).await.is_err(), "{body}");
+        }
+    }
+
     // ── Zeitgrenze für Bilder ───────────────────────────────────────────────────
 
     #[test]
@@ -2311,7 +2907,7 @@ mod tests {
     fn impatient(url: &str) -> WebDavClient {
         let timeout = std::time::Duration::from_secs(1);
         WebDavClient {
-            client: http_client(timeout).unwrap(),
+            client: http_client(timeout, Policy::default()).unwrap(),
             timeout,
             ..WebDavClient::new(url, "u", "p", "notes").unwrap()
         }

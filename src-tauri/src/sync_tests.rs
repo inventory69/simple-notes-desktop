@@ -6,7 +6,7 @@ use crate::error::AppError;
 use crate::models::{Note, SyncStatus};
 use crate::store::StoreExt;
 use crate::sync_engine::{load_bases, run_sync, save_bases, SyncSummary};
-use crate::webdav::WebDavClient;
+use crate::webdav::{Dir, WebDavClient};
 use crate::{
     assets, crypto, e2ee, local_store, DeviceIdState, SyncLockState, WebDavState,
     TRASH_RETENTION_MS,
@@ -24,7 +24,7 @@ use wiremock::{matchers, Mock, MockServer, Request, Respond, ResponseTemplate};
 type Hook = Box<dyn FnOnce(&mut Dav) + Send>;
 
 /// GET/PUT/DELETE/MKCOL/PROPFIND wie Apache und Nextcloud: 404 für Fehlendes, 409 ohne
-/// Elternordner, 412 bei falschem `If-Match`. Pfade sind die kodierten Request-Pfade, Ordner enden
+/// Elternordner, 412 bei falschem `If-Match` oder `If-None-Match: *` auf Vorhandenes. Pfade sind die kodierten Request-Pfade, Ordner enden
 /// auf `/`.
 #[derive(Default)]
 struct Dav {
@@ -32,6 +32,8 @@ struct Dav {
     dirs: BTreeSet<String>,
     /// Erzwungene Fehler je `"METHOD /pfad"`.
     forced: HashMap<String, u16>,
+    /// Umleitungen je `"METHOD /pfad"`: Code und neuer Pfad.
+    moved: HashMap<String, (u16, String)>,
     /// Läuft einmalig, während das nächste PUT einer Notiz unterwegs ist.
     during_put: Option<Hook>,
     /// Ebenso beim nächsten GET einer Notiz.
@@ -95,6 +97,9 @@ impl Respond for FakeDav {
         if let Some(code) = dav.forced.get(&key) {
             return ResponseTemplate::new(*code);
         }
+        if let Some((code, to)) = dav.moved.get(&key) {
+            return ResponseTemplate::new(*code).insert_header("Location", to.as_str());
+        }
         match req.method.as_str() {
             "GET" => {
                 if is_note_path(path) {
@@ -120,6 +125,9 @@ impl Respond for FakeDav {
                     if current != want.to_str().ok() {
                         return ResponseTemplate::new(412);
                     }
+                }
+                if current.is_some() && req.headers.contains_key("If-None-Match") {
+                    return ResponseTemplate::new(412);
                 }
                 if !dav.dirs.contains(&parent_of(path)) {
                     return ResponseTemplate::new(409);
@@ -2745,4 +2753,67 @@ async fn images_of_a_folder_taken_off_the_server_are_removed_there_only() {
     crate::restore_note(id, b.handle()).await.unwrap();
     b.sync().await;
     assert!(on_server());
+}
+
+// ── Verschlüsselung einschalten: strenger Zugriff ───────────────────────────
+
+#[tokio::test]
+async fn only_one_device_can_claim_the_encrypted_folder() {
+    let (server, a, b) = two_devices().await;
+    let (marker, key) = vector_marker();
+    let marker = String::from_utf8(marker).unwrap();
+    let strict = |device: &Device, key: &[u8]| {
+        let client = device.client.with_key(key.to_vec());
+        client.strict().unwrap()
+    };
+    let (first, second) = (strict(&a, &key), strict(&b, &[1; 32]));
+    assert_eq!(first.marker().await.unwrap(), None);
+    assert_eq!(first.list(Dir::Notes).await.unwrap(), None);
+    assert_eq!(first.list(Dir::Assets).await.unwrap(), None);
+
+    let claims = tokio::join!(first.create_dir(Dir::Notes), second.create_dir(Dir::Notes));
+    assert!(claims.0.is_ok() != claims.1.is_ok());
+    assert_eq!(first.list(Dir::Notes).await.unwrap(), Some(Vec::new()));
+
+    // Das verschlüsselte Layout ist flach. Ein Unterordner führt nie in den Klartextordner.
+    server.dav().dirs.insert("/notes-e2ee/Work/".to_string());
+    assert_eq!(first.list_notes().await.unwrap(), Some(Vec::new()));
+    server.dav().dirs.remove("/notes-e2ee/Work/");
+
+    first.create_marker(&marker).await.unwrap();
+    let foreign = second.create_marker("{}").await;
+    assert!(matches!(foreign, Err(AppError::PreconditionFailed)));
+    assert_eq!(first.marker().await.unwrap(), Some(marker));
+    assert_eq!(
+        server.dav().dirs.len(),
+        4,
+        "/, notes, notes-assets, notes-e2ee"
+    );
+}
+
+/// Der Grund für den eigenen Client: Dem gewöhnlichen antwortet am Ende die Anmeldeseite mit 200
+/// (303), oder die Datei landet woanders (301, 302).
+#[tokio::test]
+async fn a_redirected_upload_is_no_success() {
+    let (server, a, _b) = two_devices().await;
+    server.dav().put("/login", b"<html>Login</html>".to_vec());
+    let image = format!("/notes-assets/{IMAGE}");
+    let strict = a.client.with_key(vec![1; 32]).strict().unwrap();
+    for (code, to) in [(301, "/new1"), (302, "/new2"), (303, "/login")] {
+        for request in [
+            format!("PUT {image}"),
+            format!("PUT {MARKER}"),
+            "MKCOL /notes-e2ee/".to_string(),
+        ] {
+            let target = (code, to.to_string());
+            server.dav().moved.insert(request, target);
+        }
+        let upload = a.client.put_asset(IMAGE, b"pixels", "image/png").await;
+        assert!(upload.is_ok(), "{code}");
+        assert!(!server.dav().files.contains_key(&image), "{code}");
+
+        assert!(strict.create_dir(Dir::Notes).await.is_err(), "{code}");
+        assert!(strict.create_marker("{}").await.is_err(), "{code}");
+    }
+    assert!(server.dav().files.contains_key("/new1"));
 }
