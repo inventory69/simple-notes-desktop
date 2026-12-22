@@ -40,7 +40,7 @@ pub struct SyncSummary {
     pub conflicts_detected: usize,
     pub notes_deleted_on_server: usize,
     pub notes_healed: usize,
-    /// E2EE-Sperre ([`AppError::e2ee_why`]) oder Prüffehler: der Lauf hat nichts getan.
+    /// E2EE-Sperre ([`AppError::e2ee_why`]) oder Prüffehler: der Lauf hat keine Notiz abgeglichen.
     pub gate_error: Option<AppError>,
 }
 
@@ -569,6 +569,32 @@ fn mark_upload_conflict(
     );
 }
 
+/// Der Lauf endet am E2EE-Gate: gesperrt, oder der Marker ließ sich nicht prüfen.
+fn stop_at_gate(
+    app: &AppHandle<impl Runtime>,
+    marker_url: &str,
+    e: AppError,
+    mut summary: SyncSummary,
+) -> SyncSummary {
+    eprintln!("[sync] e2ee gate: {}", e);
+    if e.e2ee_why().is_some() {
+        record_e2ee_gate(app, marker_url, e.e2ee_why());
+    } else {
+        activity_log::log(
+            app,
+            Op::SyncFail,
+            Src::Local,
+            None,
+            None,
+            None,
+            None,
+            Some(&e.to_string()),
+        );
+    }
+    summary.gate_error = Some(e);
+    summary
+}
+
 /// Server-Sync: local_store ↔ Server reconcilen.
 ///
 /// Port von Android's `WebDavSyncService.syncNotes()`.
@@ -594,27 +620,7 @@ pub async fn run_sync(
             record_e2ee_gate(app, &marker_url, None);
             opened
         }
-        Err(e) if e.e2ee_why().is_some() => {
-            eprintln!("[sync] e2ee gate: {}", e);
-            record_e2ee_gate(app, &marker_url, e.e2ee_why());
-            summary.gate_error = Some(e);
-            return summary;
-        }
-        Err(e) => {
-            eprintln!("[sync] e2ee gate check failed: {}", e);
-            activity_log::log(
-                app,
-                Op::SyncFail,
-                Src::Local,
-                None,
-                None,
-                None,
-                None,
-                Some(&e.to_string()),
-            );
-            summary.gate_error = Some(e);
-            return summary;
-        }
+        Err(e) => return stop_at_gate(app, &marker_url, e, summary),
     };
 
     // 1. Offline-Queue abarbeiten (ausstehende Löschungen + Move-Cleanups + Ordner-Tombstones)
@@ -680,6 +686,17 @@ pub async fn run_sync(
         .iter()
         .map(|r| (r.id.clone(), r.deleted_at))
         .collect();
+
+    // Noch einmal das Gate: Das Lesen aller Notizen dauert, und inzwischen kann ein anderes Gerät
+    // ausgeschaltet und aufgeräumt haben. Der Rest des Laufs legte das Bilder-Verzeichnis neu an und
+    // lüde alle Bilder wieder hoch. Hier ist noch nichts zusammengeführt, und bis zu den Bildern folgt
+    // kein Request mehr.
+    // ponytail: zwischen Prüfung und MKCOL bleibt ein kleines Fenster.
+    if client.encrypted() {
+        if let Err(e) = crate::e2ee::open_target(client, app).await {
+            return stop_at_gate(app, &marker_url, e, summary);
+        }
+    }
 
     // Sicherheitswächter 1: leerer Server-Scan bei gefülltem Store → keine Löscherkennung
     let local_synced: Vec<Note> = local_store::list_notes(app)

@@ -20,7 +20,8 @@ use wiremock::{matchers, Mock, MockServer, Request, Respond, ResponseTemplate};
 
 // ── WebDAV im Speicher ───────────────────────────────────────────────────────
 
-type Hook = Box<dyn FnOnce() + Send>;
+/// Bekommt den Server, der ist währenddessen gesperrt.
+type Hook = Box<dyn FnOnce(&mut Dav) + Send>;
 
 /// GET/PUT/DELETE/MKCOL/PROPFIND wie Apache und Nextcloud: 404 für Fehlendes, 409 ohne
 /// Elternordner, 412 bei falschem `If-Match`. Pfade sind die kodierten Request-Pfade, Ordner enden
@@ -96,7 +97,7 @@ impl Respond for FakeDav {
             "GET" => {
                 if is_note_path(path) {
                     if let Some(hook) = dav.during_get.take() {
-                        hook();
+                        hook(&mut dav);
                     }
                 }
                 match dav.files.get(path) {
@@ -109,7 +110,7 @@ impl Respond for FakeDav {
             "PUT" => {
                 if is_note_path(path) {
                     if let Some(hook) = dav.during_put.take() {
-                        hook();
+                        hook(&mut dav);
                     }
                 }
                 let current = dav.files.get(path).map(|(_, etag)| etag.as_str());
@@ -398,7 +399,17 @@ async fn first_sync_uploads_and_second_sync_writes_nothing() {
     let id = a.write("Hello", None).await;
     assert_eq!(a.get(&id).sync_status, SyncStatus::Pending);
 
+    server.dav().requests.clear();
     assert_eq!(a.sync().await.notes_uploaded, 1);
+    // Im Klartext kostet die Verschlüsselung einen Request je Lauf.
+    let probe = format!("GET {MARKER}");
+    let probes = server
+        .dav()
+        .requests
+        .iter()
+        .filter(|r| **r == probe)
+        .count();
+    assert_eq!(probes, 1);
     assert_eq!(server.notes(), [format!("/notes/{id}.json")]);
     assert_eq!(a.get(&id).sync_status, SyncStatus::Synced);
 
@@ -447,7 +458,7 @@ async fn an_edit_saved_while_the_upload_is_running_stays_pending() {
     let id = a.write("Hello", None).await;
 
     let (app, note_id) = (a.handle(), id.clone());
-    server.dav().during_put = Some(Box::new(move || {
+    server.dav().during_put = Some(Box::new(move |_| {
         let mut note = local_store::get_note(&app, &note_id).unwrap();
         note.content = "typed meanwhile".to_string();
         note.updated_at += 1;
@@ -1350,7 +1361,7 @@ async fn an_edit_while_joining_is_kept() {
             phone.sync().await;
         }
         let (app, note_id) = (desktop.handle(), id.clone());
-        server.dav().during_get = Some(Box::new(move || {
+        server.dav().during_get = Some(Box::new(move |_| {
             let mut note = local_store::get_note(&app, &note_id).unwrap();
             note.content = "typed while joining".to_string();
             note.updated_at = chrono::Utc::now().timestamp_millis();
@@ -1627,6 +1638,38 @@ async fn leaving_stops_when_the_marker_is_back_or_the_server_fails() {
     assert_eq!(server.take_writes(), [""; 0]);
     let blocked = desktop.sync().await.gate_error;
     assert!(matches!(blocked, Some(AppError::E2eeMarkerGone)));
+}
+
+/// Der Lauf hat das Gate schon hinter sich, wenn das Handy ausschaltet und aufräumt.
+#[tokio::test]
+async fn turning_encryption_off_during_a_sync_brings_no_images_back() {
+    let (server, a, _b, _key) = two_encrypted_devices().await;
+    assets::save_asset(a.app.handle(), IMAGE, b"pixels").unwrap();
+    let id = a.write("Image", None).await;
+    a.edit(&id, &format!("![x](.assets/{IMAGE})")).await;
+    a.sync().await;
+    let image_path = format!("/notes-e2ee-assets/{IMAGE}");
+    assert!(server.dav().files.contains_key(&image_path));
+
+    a.edit(&id, &format!("open ![x](.assets/{IMAGE})")).await;
+    server.take_writes();
+    server.dav().during_get = Some(Box::new(|dav| {
+        dav.files.retain(|p, _| !p.starts_with("/notes-e2ee"));
+        dav.dirs.retain(|d| !d.starts_with("/notes-e2ee"));
+    }));
+    let blocked = a.sync().await.gate_error;
+
+    let encrypted = |p: &&String| p.starts_with("/notes-e2ee");
+    let dav = server.dav();
+    let left: Vec<_> = dav.dirs.iter().chain(dav.files.keys()).collect();
+    let left: Vec<_> = left.into_iter().filter(encrypted).collect();
+    assert_eq!(left, [""; 0]);
+    drop(dav);
+    assert_eq!(server.take_writes(), [""; 0]);
+    assert!(matches!(blocked, Some(AppError::E2eeMarkerGone)));
+    assert_eq!(a.e2ee_status().blocked.as_deref(), Some("e2ee_marker_gone"));
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Pending);
+    assert!(a.get(&id).trashed_at.is_none());
 }
 
 /// Die `.tmp` bleibt nach einem Absturz vor dem Umbenennen, unter Windows auch bei gesperrter Datei.
