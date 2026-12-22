@@ -1,0 +1,62 @@
+# Troubleshooting
+
+Find your symptom, then go through the checks in order.
+
+The **cloud** at the bottom of the note list is a good first stop: click it to see when the last sync succeeded and what went wrong. **Settings → Activity log** lists what happened to which note.
+
+## Connecting fails
+
+1. **"The server could not be reached."** Open the address in a browser on the same computer. If it does not load there, the problem is the network: wrong IP address, a firewall on the server, or a VPN that does not route to your home network.
+2. **"The username or password is wrong."** For the [Docker server](https://github.com/inventory69/simple-notes-sync/blob/main/server/README.md), compare the username with `users:` in `config.yml`. The password there is a hash, enter the password itself in the app.
+3. **Is the address right?** It needs `http://` or `https://`, the port, and for Nextcloud and ownCloud the full WebDAV path, see [the examples](SETUP.md#server). Leave out `notes/`, the app adds it.
+4. **Does the server accept Basic authentication?** Digest authentication is not supported.
+
+## Notes from the phone do not show up
+
+1. **Same address and same sync folder?** Compare Settings → Connection with the server settings of the Android app.
+2. **Click the cloud, then Sync now.** If it says that offline mode is on, connect the server first.
+3. **Is the note in a folder or in the archive?** Search from the start view covers all folders, but not the archive and the trash.
+4. **Is the folder kept on this computer?** A crossed out cloud on the folder means that it is not synced. Right-click it and choose **Sync this folder**.
+
+## "Sync paused"
+
+The sync folder is end-to-end encrypted and this computer has not joined yet. Your notes stay here and nothing on the server is changed. Click **Unlock** in the notice and enter the passphrase or the recovery code.
+
+If the notice says that `e2ee.json` is missing, look at your phone first: was encryption turned off there? Only then choose **Sync without encryption**.
+
+## "1 note to check"
+
+The note was changed here and on another device before the two could sync, or it is gone from the server. Open it and choose in the notice above the title. Until then it is neither uploaded nor overwritten.
+
+## The window is gone after closing it
+
+With **Minimize to system tray** the app keeps running. Click its icon in the tray, or start the app again to get the window back. GNOME shows tray icons only with the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/).
+
+## The AppImage does not start
+
+1. **Is it executable?** `chmod +x Simple.Notes.Desktop_*_amd64.AppImage`
+2. **"No suitable fusermount binary found":** install `fuse3` with your package manager, or start it with `--appimage-extract-and-run`.
+3. **Ubuntu 22.04, Debian 12 or newer?** Older systems are too old for it.
+
+## Scrolling is slow on Linux
+
+The app draws without the graphics card, because WebKitGTK shows an empty window on some systems otherwise. To try it with the graphics card:
+
+```bash
+WEBKIT_DISABLE_DMABUF_RENDERER=0 WEBKIT_DISABLE_COMPOSITING_MODE=0 simple-notes-desktop
+```
+
+## Windows warns about the installer
+
+The Windows installers are not signed yet. Windows may say that it protected your PC (**More info → Run anyway**), and a few antivirus engines that judge files purely by machine learning may flag the `.exe`. In v0.17.0 they flagged the installer wrapper (NSIS, supplied by Tauri), while the app inside it was clean on all engines.
+
+If in doubt, check that your file is the one our public build produced:
+
+- Compare its SHA-256 (`Get-FileHash <file>` in PowerShell) with the one shown next to the file on the [release page](https://github.com/inventory69/simple-notes-desktop/releases/latest).
+- For releases after v0.17.0, verify the signed build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify <file> --repo inventory69/simple-notes-desktop`
+
+If your antivirus flags the file, please [open an issue](https://github.com/inventory69/simple-notes-desktop/issues) with the name of the engine and the detection.
+
+## Reporting a bug
+
+[Open an issue](https://github.com/inventory69/simple-notes-desktop/issues/new) with your app version (Settings → About), your system and the steps that lead to the problem. The activity log contains note titles, so look through it before you post parts of it.

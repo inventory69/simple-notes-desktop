@@ -1,189 +1,82 @@
 <div align="center">
-<img src="src-tauri/icons/128x128.png" alt="Simple Notes Desktop" width="128" />
+<img src="src-tauri/icons/128x128@2x.png" width="128" alt="Logo" />
 </div>
 
 <h1 align="center">Simple Notes Desktop</h1>
 
-<h4 align="center">Local-first, cross-platform note-taking with WebDAV sync — the desktop companion to Simple Notes Sync.</h4>
-
 <div align="center">
 
-[![Windows](https://img.shields.io/badge/Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white)](#-download)
-[![Linux](https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black)](#-download)
-[![Tauri](https://img.shields.io/badge/Tauri_2.0-24C8DB?style=for-the-badge&logo=tauri&logoColor=white)](https://tauri.app/)
-[![License](https://img.shields.io/badge/License-AGPL_v3-F5C400?style=for-the-badge)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/inventory69/simple-notes-desktop?style=for-the-badge&label=Release)](https://github.com/inventory69/simple-notes-desktop/releases/latest)
+[![Windows](https://img.shields.io/badge/Windows-10%2B-0078D6?style=for-the-badge)](#install)
+[![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](#install)
+[![License](https://img.shields.io/badge/License-AGPL_v3-blue?style=for-the-badge&logo=gnu)](LICENSE)
+[![Donate](https://img.shields.io/liberapay/receives/inventory?style=for-the-badge&logo=liberapay&logoColor=white&label=Donate)](https://liberapay.com/inventory/)
+
+<strong>English</strong> · <a href="README.de.md">Deutsch</a>
 
 </div>
 
-<div align="center">
+Notes for Windows and Linux that work offline and sync with your own WebDAV server. No account, no cloud, no tracking.
 
-[📥 Download](#-download) · [📖 Documentation](#-documentation) · [🤝 Contributing](CONTRIBUTING.md)
-
-**🌍** [Deutsch](README.de.md) · **English**
-
-</div>
-
----
-
-## 📥 Download
-
-Download the latest release for your platform:
-
-| Platform | Download | Format |
-|----------|----------|--------|
-| **Windows** | [Download](https://github.com/inventory69/simple-notes-desktop/releases/latest) | `.msi` / `.exe` |
-| **Linux (Debian/Ubuntu)** | [Download](https://github.com/inventory69/simple-notes-desktop/releases/latest) | `.deb` |
-| **Linux (Fedora/RHEL)** | [Download](https://github.com/inventory69/simple-notes-desktop/releases/latest) | `.rpm` |
-| **Arch Linux** | [See installation guide](docs/ARCH_INSTALL.md) | AUR / AppImage |
-
-Windows installs update themselves via the built-in updater. On Linux, update through your package manager or by downloading the newest release.
-
----
-
-## 📱 Screenshots
+This is the desktop companion to [Simple Notes Sync](https://github.com/inventory69/simple-notes-sync) for Android, both apps use the same folder on the server. It also reaches servers a web app cannot, such as `localhost` or `http://192.168.x.x` at home. Without a server it works just as well.
 
 <p align="center">
-  <img src="screenshots/note_with_editmode.png" width="700" alt="Note Editor with Markdown Preview">
+  <img src="docs/screenshots/1-overview.png" width="820" alt="Note list with folders next to an open note with a picture">
 </p>
-
 <p align="center">
-  <img src="screenshots/checklist.png" height="380" alt="Checklist View">
-  <img src="screenshots/settings1.png" height="380" alt="Settings">
+  <img src="docs/screenshots/2-editor.png" width="405" alt="Markdown editor with formatting buttons">
+  <img src="docs/screenshots/3-checklist.png" width="405" alt="Checklist with sub-items in a dark theme">
+  <img src="docs/screenshots/4-connection.png" width="405" alt="Server settings">
+  <img src="docs/screenshots/5-themes.png" width="405" alt="Choice of themes">
 </p>
 
-<div align="center">
+## Install
 
-📝 Markdown Editor &nbsp;•&nbsp; ✅ Checklists &nbsp;•&nbsp; 📁 Folders &nbsp;•&nbsp; 🎨 15 Themes &nbsp;•&nbsp; 🔄 WebDAV Sync
+- **Windows 10 and 11:** `.exe` or `.msi` from the [latest release](https://github.com/inventory69/simple-notes-desktop/releases/latest). The app tells you about updates and installs them. If a warning appears, see [antivirus warnings](docs/TROUBLESHOOTING.md#windows-warns-about-the-installer).
+- **Debian, Ubuntu, Fedora:** `.deb` or `.rpm` from the [latest release](https://github.com/inventory69/simple-notes-desktop/releases/latest)
+- **Arch Linux:** [`simple-notes-desktop-bin`](https://aur.archlinux.org/packages/simple-notes-desktop-bin) in the AUR
+- **Other Linux:** the `.AppImage` from the [latest release](https://github.com/inventory69/simple-notes-desktop/releases/latest)
 
-</div>
+Commands and requirements are in the [setup guide](docs/SETUP.md#install).
 
----
+## Highlights
 
-## ✨ Highlights
+- **Your server, no account.** Notes live on your computer and sync over WebDAV with Nextcloud, ownCloud, a NAS or a small Docker server.
+- **The same notes as on your phone.** Folders, colors, pins, pictures, archive and trash look and work like in the Android app.
+- **No silent overwrites.** If a note changed on two devices, you compare both versions side by side and pick the one that stays.
+- **Markdown.** Highlighting while you write, buttons for formatting, tables and pictures, and a preview you can print.
+- **Checklists with sub-items.** Drag to sort, drag across the divider to check, sort by open, done or A to Z.
+- **End-to-end encryption.** If the Android app encrypted the sync folder, unlock it here with the passphrase or the recovery code. The server only sees encrypted files.
+- **Folders that stay here.** Mark a folder as local only and it never leaves this computer.
+- **At home on your desktop.** 14 themes, among them Breeze, Catppuccin, Nord and Gruvbox, system tray, autostart, keyboard shortcuts and a layout for narrow windows.
 
-- 🗄️ **Local-first & offline** — Notes are stored locally and are instantly editable with or without a server; WebDAV sync runs quietly in the background when connected
-- 📝 **Markdown editor** — Syntax highlighting, formatting toolbar, and live preview (CodeMirror 6)
-- ✅ **Checklists** — Tap-to-check items, drag-to-reorder, 5 sort modes, done/open separator
-- 📁 **Folders** — Organise notes into folders; mark a folder **local-only** to keep it off the server
-- 🗑️ **Trash** — Soft-delete with restore, permanent delete, and cross-device deletion sync
-- 📌 **Pin, color & sort** — Pin notes to the top, apply Keep-compatible colors, and sort the list five ways
-- 🔀 **Multi-select** — Batch pin, color, move, or delete notes (F6)
-- 🎨 **15 themes** — Breeze, Catppuccin, Nord, Gruvbox, Tokyo Night, Rosé Pine, and more — plus System/Light/Dark
-- 🔄 **WebDAV sync** — Works with Nextcloud, the Simple Notes server, and any WebDAV provider
-- 🔒 **Local server support** — Connect to `localhost` and private IPs that browser PWAs can't reach
-- 📄 **Markdown export** — Human-readable `.md` copies written alongside the JSON on the server
-- 🔍 **Search** — Filter notes by title or content as you type
-- 🖥️ **Native desktop** — System tray, autostart, resizable sidebar, and (on Windows) an in-app updater
+All features and shortcuts: [docs/FEATURES.md](docs/FEATURES.md)
 
----
+## Quick start
 
-## 🔗 Simple Notes Ecosystem
+Install the app and start writing. To sync with other devices:
 
-This app is part of the **Simple Notes** family — all apps share the same data format and sync seamlessly:
+1. Have a WebDAV server ready. If you have none, the [Android quick start](https://github.com/inventory69/simple-notes-sync/blob/main/QUICKSTART.md#1-server) sets one up with Docker in a few minutes.
+2. Open **Settings → Connection** and enter the address, username and password. If you use the Android app, enter the same address and sync folder as there.
+3. Click **Connect**. From now on your notes sync on their own.
 
-| App | Platform | Description |
-|-----|----------|-------------|
-| [**Simple Notes Sync**](https://github.com/inventory69/simple-notes-sync) | Android | Mobile app with offline-first sync |
-| **Simple Notes Desktop** | Windows/Linux | You're here! Native desktop experience |
+Addresses for Nextcloud and other servers, certificates and encryption are in the [setup guide](docs/SETUP.md).
 
-### Why Desktop?
+## What's next
 
-The desktop app solves a critical limitation: **local WebDAV servers** (localhost, private IPs like `192.168.x.x`, plain `http://`) cannot be accessed from browser-based PWAs due to:
-- Mixed Content (HTTPS → HTTP) blocking
-- CORS restrictions
+Signed Windows installers are in preparation, see the [code signing policy](#code-signing-policy). Everything else that is open, and the place for your own ideas, is in the [issues](https://github.com/inventory69/simple-notes-desktop/issues).
 
-Simple Notes Desktop uses native HTTP requests, bypassing these browser limitations.
+## Documentation
 
----
+- [Setup](docs/SETUP.md): installing, connecting a server, certificates, encryption
+- [Arch Linux](docs/ARCH_INSTALL.md): AUR, AppImage or from source
+- [Features](docs/FEATURES.md): everything the app does, and all shortcuts
+- [Troubleshooting](docs/TROUBLESHOOTING.md): ordered checks for the common problems
+- [Sync](https://github.com/inventory69/simple-notes-sync/blob/main/docs/SYNC.md): what lands on the server, described in the Android repository
+- [Building](BUILDING.md): from source, in German
+- [Changelog](CHANGELOG.md)
 
-## 🚀 Quick Start
-
-### 1. Download & install
-
-Grab the package for your platform from the [Releases](https://github.com/inventory69/simple-notes-desktop/releases/latest) page and install it. The app opens straight into a working, **offline** notebook — no account or server required.
-
-### 2. (Optional) Set up a WebDAV server
-
-Sync is only needed if you want your notes on other devices.
-
-**Option A — Simple Notes Server (Docker)**
-
-```bash
-git clone https://github.com/inventory69/simple-notes-sync.git
-cd simple-notes-sync/server
-cp .env.example .env
-# Edit .env and set your password
-docker compose up -d
-```
-
-**Option B — your existing Nextcloud**
-
-```
-https://your-nextcloud.com/remote.php/dav/files/USERNAME/Notes/
-```
-
-### 3. Connect
-
-1. Open **Settings** (⚙️)
-2. Turn **Offline mode** off and enter your WebDAV URL, username, and password
-3. Hit **Test connection**, then **Save**
-4. Your notes sync automatically in the background 🎉
-
-➡️ **Detailed setup:** [docs/SETUP.md](docs/SETUP.md)
-
----
-
-## ⌨️ Keyboard Shortcuts
-
-| Shortcut | Action |
-|----------|--------|
-| `Ctrl+N` | New note |
-| `Ctrl+Shift+N` | New checklist |
-| `Ctrl+S` | Save now |
-| `Ctrl+F` | Search notes |
-| `Ctrl+B` / `Ctrl+I` | Bold / italic (editor) |
-| `Ctrl+Z` | Undo |
-| `F6` | Toggle multi-select |
-| `Esc` | Close dialog / clear search |
-
----
-
-## 📚 Documentation
-
-| Document | Description |
-|----------|-------------|
-| [SETUP.md](docs/SETUP.md) | Detailed installation & configuration |
-| [BUILDING.md](BUILDING.md) | Build from source (developers) |
-| [CHANGELOG.md](CHANGELOG.md) | Version history |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup & conventions |
-
----
-
-## 🔧 Troubleshooting
-
-### Linux: AppImage doesn't start
-
-Install fuse2 (required for AppImage):
-```bash
-# Arch
-sudo pacman -S fuse2
-
-# Debian/Ubuntu
-sudo apt install libfuse2
-```
-
-### Windows: antivirus or VirusTotal warning
-
-The Windows installers are not code-signed yet, so a few engines that judge files purely by machine learning may flag the `.exe` setup. In v0.17.0 they flagged the installer wrapper (NSIS, supplied by Tauri), while the app inside it was clean on all engines. If in doubt, check that your file is the one our public build produced:
-
-- Compare its SHA-256 (`Get-FileHash <file>` in PowerShell) with the one shown next to the file on the [release page](https://github.com/inventory69/simple-notes-desktop/releases/latest).
-- For releases after v0.17.0, verify the signed build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify <file> --repo inventory69/simple-notes-desktop`
-
-If your antivirus flags the file, please [open an issue](https://github.com/inventory69/simple-notes-desktop/issues) with the name of the engine and the detection.
-
----
-
-## 🔏 Code signing policy
+## Code signing policy
 
 The Windows installers are not signed yet. We are applying to the SignPath Foundation; once the project is accepted, this applies to Windows releases: free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
@@ -191,37 +84,10 @@ The Windows installers are not signed yet. We are applying to the SignPath Found
 - **What gets signed:** only installers built by [GitHub Actions](https://github.com/inventory69/simple-notes-desktop/actions/workflows/build.yml) from a release tag of this repository. Each release is approved by hand.
 - **Privacy:** there is no telemetry. The app only connects to the WebDAV server you enter. On Windows it also asks GitHub for a new version at startup, which you can turn off in the settings, and downloads the update when you install it.
 
----
+## Contributing
 
-## 🤝 Contributing
+Bug reports and pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). If the app is useful to you, you can support it on [Liberapay](https://liberapay.com/inventory/).
 
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+## License
 
-```bash
-# Clone the repository
-git clone https://github.com/inventory69/simple-notes-desktop.git
-cd simple-notes-desktop
-
-# Install dependencies (pnpm required)
-pnpm install
-
-# Start development server
-pnpm dev
-
-# Build for production
-pnpm build
-```
-
----
-
-## 📄 License
-
-GNU Affero General Public License v3.0, the same license as the Android app. See [LICENSE](LICENSE)
-
----
-
-<div align="center">
-
-**v0.17.0** · Built with ❤️ using [Tauri](https://tauri.app/) + [CodeMirror](https://codemirror.net/)
-
-</div>
+GNU Affero General Public License v3.0, see [LICENSE](LICENSE).

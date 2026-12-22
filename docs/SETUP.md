@@ -1,192 +1,100 @@
-# Setup Guide
+# Setup
 
-This guide will help you install and configure Simple Notes Desktop.
+The app works without any server: install it and start writing. The second half of this guide is only for syncing with other devices.
 
-## Table of Contents
+## Install
 
-- [Installation](#installation)
-  - [Windows](#windows)
-  - [macOS](#macos)
-  - [Linux](#linux)
-- [WebDAV Server Setup](#webdav-server-setup)
-- [Connecting to Your Server](#connecting-to-your-server)
-- [Troubleshooting](#troubleshooting)
-
----
-
-## Installation
+All files are on the page of the [latest release](https://github.com/inventory69/simple-notes-desktop/releases/latest).
 
 ### Windows
 
-1. Download the `.msi` or `.exe` installer from the [Releases](https://github.com/inventory69/simple-notes-desktop/releases/latest) page
-2. Run the installer
-3. Follow the installation wizard
-4. Launch "Simple Notes Desktop" from the Start Menu
+Run the `.exe` or the `.msi`, both install the same app. You need Windows 10 or 11, 64-bit. If Windows or your antivirus warns about the file, see [Windows warns about the installer](TROUBLESHOOTING.md#windows-warns-about-the-installer).
 
-### macOS
-
-1. Download the `.dmg` file from the [Releases](https://github.com/inventory69/simple-notes-desktop/releases/latest) page
-   - **Apple Silicon (M1/M2/M3):** Download `_aarch64.dmg`
-   - **Intel:** Download `_x64.dmg`
-2. Open the DMG file
-3. Drag "Simple Notes Desktop" to your Applications folder
-4. Launch from Applications
-
-**If you see "App is damaged" error:**
-```bash
-xattr -cr "/Applications/Simple Notes Desktop.app"
-```
-
-### Linux
-
-#### Debian/Ubuntu (.deb)
+### Debian, Ubuntu
 
 ```bash
-# Download the .deb file, then:
-sudo dpkg -i Simple\ Notes\ Desktop_*_amd64.deb
+sudo apt install ./Simple.Notes.Desktop_*_amd64.deb
 ```
 
-#### Fedora/RHEL (.rpm)
+Debian 12, Ubuntu 22.04 or newer.
+
+### Fedora
 
 ```bash
-# Download the .rpm file, then:
-sudo rpm -i Simple\ Notes\ Desktop-*.x86_64.rpm
+sudo dnf install ./Simple.Notes.Desktop-*.x86_64.rpm
 ```
 
-#### Universal (AppImage)
+### Arch Linux
 
 ```bash
-# Download the .AppImage file
-chmod +x Simple\ Notes\ Desktop_*_amd64.AppImage
-
-# Run it
-./Simple\ Notes\ Desktop_*_amd64.AppImage
+yay -S simple-notes-desktop-bin
 ```
 
-**Required:** Install fuse2 for AppImage support:
-```bash
-# Arch Linux
-sudo pacman -S fuse2
+Other ways are in [ARCH_INSTALL.md](ARCH_INSTALL.md).
 
-# Debian/Ubuntu
-sudo apt install libfuse2
-
-# Fedora
-sudo dnf install fuse
-```
-
----
-
-## WebDAV Server Setup
-
-### Option 1: Simple Notes Server (Recommended)
-
-The easiest way to get started is using our Docker-based WebDAV server:
+### AppImage
 
 ```bash
-# Clone the repository
-git clone https://github.com/inventory69/simple-notes-sync.git
-cd simple-notes-sync/server
-
-# Copy example config
-cp .env.example .env
-
-# Edit .env and set your credentials
-nano .env  # or your preferred editor
-
-# Start the server
-docker compose up -d
+chmod +x Simple.Notes.Desktop_*_amd64.AppImage
+./Simple.Notes.Desktop_*_amd64.AppImage
 ```
 
-Your server will be available at: `http://YOUR_IP:8080/`
+### Updates
 
-### Option 2: Nextcloud
+On Windows a notice in the note list tells you about a new version, **Install** does the rest. On Arch the update comes with your AUR helper. For the other Linux packages, install the new file over the old one. An update never touches your notes.
 
-If you have a Nextcloud instance, you can use it directly:
+## Server
 
-**WebDAV URL format:**
-```
-https://your-nextcloud.com/remote.php/dav/files/USERNAME/Notes/
-```
+You need a WebDAV server. If you already use the Android app, skip this part and use the same one.
 
-Replace:
-- `your-nextcloud.com` with your Nextcloud domain
-- `USERNAME` with your Nextcloud username
-- `Notes/` with your desired folder (create it first in Nextcloud)
+If you have none, the Android repository contains a small Docker server. The [quick start](https://github.com/inventory69/simple-notes-sync/blob/main/QUICKSTART.md#1-server) there takes a few minutes.
 
-### Option 3: Other WebDAV Servers
+Enter the WebDAV address of your account. The app creates a folder `notes/` below it and keeps everything in there, so do not add it to the address. Examples:
 
-Any WebDAV server with Basic Auth support will work:
-- Apache with mod_dav
-- Nginx with ngx_http_dav_module
-- ownCloud
-- Synology NAS WebDAV
+| Server | Address |
+|---|---|
+| Nextcloud | `https://cloud.example.com/remote.php/dav/files/USERNAME/` |
+| ownCloud | `https://cloud.example.com/remote.php/webdav/` |
+| Docker server | `http://192.168.1.10:8080/` |
 
----
+## Connect
 
-## Connecting to Your Server
+1. Open **Settings → Connection**.
+2. Enter the address, username and password.
+3. The sync folder is `notes`. Change it only if you use another name on your other devices.
+4. Click **Connect**.
 
-1. **Launch** Simple Notes Desktop
-2. **Enter your WebDAV details:**
-   - **Server URL:** Your WebDAV endpoint (e.g., `http://192.168.1.100:8080/`)
-   - **Username:** Your WebDAV username
-   - **Password:** Your WebDAV password
-3. **Click "Connect"**
-4. Your notes will sync automatically
+Nothing changes until the server has answered. After that, notes you already wrote are uploaded and notes on the server are downloaded.
 
-### Tips
+If you change the server or the sync folder later, the app asks whether to take your notes along or to replace them with those on the new server.
 
-- Use **http://** for local servers
-- Use **https://** for remote servers (recommended)
-- The URL should point to the notes folder, not the root
+### When the app syncs
 
----
+On start, about five seconds after a change is saved, and every five minutes. The cloud at the bottom of the note list shows the state, a click on it offers **Sync now**. With **Minimize to system tray** (Settings → System) the app keeps syncing when you close the window.
 
-## Troubleshooting
+If the server cannot be reached, for example because you are on another network, the app tries again every minute. Your changes wait on this computer.
 
-### Connection Failed
+## HTTP, HTTPS and certificates
 
-1. **Check the URL format** - Make sure it ends with `/`
-2. **Verify credentials** - Test them with a WebDAV client like Cyberduck
-3. **Check server logs** - Look for authentication errors
-4. **Firewall** - Ensure the port is open
+Use `http://` only in your home network, because the password travels unencrypted.
 
-### Linux: AppImage doesn't start
+Self-signed certificates work without any setup. The app accepts every certificate and does not warn if one has changed. On the way through networks you do not trust, use a VPN to your server.
 
-AppImage requires fuse2:
-```bash
-# Arch Linux
-sudo pacman -S fuse2
+## Encrypted sync folder
 
-# Debian/Ubuntu
-sudo apt install libfuse2
-```
+End-to-end encryption is a beta and is turned on or off in the Android app, see [SYNC.md](https://github.com/inventory69/simple-notes-sync/blob/main/docs/SYNC.md#end-to-end-encryption).
 
-### macOS: "App is damaged"
+When this app finds an encrypted folder, it pauses the sync and shows a notice in the note list. Click **Unlock** and enter the passphrase or the recovery code, once per computer. Changes you made in the meantime are merged. If the text of a note was changed on both sides, you decide.
 
-This happens because the app isn't notarized by Apple:
-```bash
-xattr -cr "Simple Notes Desktop.app"
-```
+## Where your notes are
 
-### Sync Conflicts
+| System | Folder |
+|---|---|
+| Linux | `~/.local/share/com.inventory69.simple-notes-desktop/` |
+| Windows | `%APPDATA%\com.inventory69.simple-notes-desktop\` |
 
-If the same note is edited on multiple devices simultaneously:
-- The most recent change wins
-- Previous versions are not currently preserved
+`local.json` holds the notes and folders, `assets/` the pictures. For a backup, close the app and copy the whole folder. It also contains the server password and, for an encrypted sync folder, the key, so keep the copy private.
 
-**Best practice:** Let one device finish syncing before editing on another.
+## Something not working?
 
-### SSL Certificate Errors
-
-For self-signed certificates on your WebDAV server:
-1. Add the certificate to your system's trust store
-2. Or use HTTP for local network servers (acceptable for private networks)
-
----
-
-## Next Steps
-
-- 📱 Install [Simple Notes Sync](https://github.com/inventory69/simple-notes-sync) on your Android device
-- 🌐 Try [Simple Notes Web](https://github.com/inventory69/simple-notes-web) for browser access
-- 📖 Read the [Architecture docs](ARCHITECTURE.md) if you want to contribute
+See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
