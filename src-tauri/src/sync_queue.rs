@@ -1,12 +1,15 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
 
+use crate::error::Result;
 use crate::folders::FolderMeta;
 use crate::local_store;
 use crate::models::SyncStatus;
 use crate::store::StoreExt;
-use crate::sync_engine::{mark_upload_conflict, SyncSummary};
-use crate::webdav::{etags_match, NoteFile, WebDavClient};
+use crate::sync_engine::{mark_upload_conflict, Bases, SyncSummary};
+use crate::webdav::{etags_match, Listing, NoteFile, WebDavClient};
 
 const STORE_FILE: &str = "sync_state.json";
 const KEY_DELETIONS: &str = "pending_deletions";
@@ -129,6 +132,30 @@ pub fn all_deletions(app: &AppHandle<impl Runtime>) -> Vec<PendingDeletion> {
     load_deletions(app)
 }
 
+/// IDs aller Notizen, deren endgültige Löschung noch aussteht.
+pub fn purged(app: &AppHandle<impl Runtime>) -> HashSet<String> {
+    let queue = load_deletions(app).into_iter();
+    queue.filter(|d| !d.is_move).map(|d| d.id).collect()
+}
+
+/// Liegt in `file` eine Fassung, die dieses Gerät hatte: der letzte gemeinsame Stand, oder was ein
+/// eigener Upload an einem anderen Platz ersetzt hat?
+pub fn is_own_version(bases: &Bases, queue: &[PendingDeletion], file: &NoteFile) -> bool {
+    let replaced = queue.iter().filter(|d| d.id == file.id);
+    let mut known = replaced
+        .map(|d| d.etag.as_deref())
+        .chain([bases.etags.get(&file.id).map(String::as_str)]);
+    known.any(|etag| etags_match(etag, file.etag.as_deref()))
+}
+
+/// Die Notiz lebt weiter: Ihre Aufträge räumen nur noch alte Plätze auf (Android `keepNotes`).
+fn keep_note(app: &AppHandle<impl Runtime>, id: &str) {
+    let mut queue = load_deletions(app);
+    let orders = queue.iter_mut().filter(|d| d.id == id);
+    orders.for_each(|d| d.is_move = true);
+    save_deletions(app, &queue);
+}
+
 /// Entfernt erledigte Einträge. Inzwischen geänderte bleiben für den nächsten Lauf.
 fn remove_deletions(app: &AppHandle<impl Runtime>, done: &[PendingDeletion]) {
     if done.is_empty() {
@@ -245,19 +272,122 @@ async fn only_known_notes(
     }
 }
 
+/// Vor dem endgültigen Löschen auf dem Server nachsehen, ein Listing für alle Aufträge. Gibt die Notizen
+/// zurück, deren Aufträge jetzt laufen dürfen. Die übrigen sind verschont oder warten.
+async fn check_purges(
+    client: &WebDavClient,
+    app: &AppHandle<impl Runtime>,
+    bases: &Bases,
+) -> HashSet<String> {
+    let mut cleared = HashSet::new();
+    let mut unchecked = Vec::new();
+    for id in purged(app) {
+        match local_store::get_note(app, &id) {
+            // „Remove copies": Andere Geräte legen ihre Fassung in den Papierkorb, dort geht kein Text verloren.
+            Some(note) if local_store::is_local_only(app, note.folder_name.as_deref()) => {
+                cleared.insert(id);
+            }
+            // Danach wieder aus dem Ordner geholt. Um die Fassung auf dem Server kümmert sich der Upload.
+            Some(_) => keep_note(app, &id),
+            None if bases.knows(&id) => unchecked.push(id),
+            // Nie hochgeladen oder „Meine behalten": Es fehlt der Bezugspunkt.
+            None => {
+                cleared.insert(id);
+            }
+        }
+    }
+    if unchecked.is_empty() {
+        return cleared;
+    }
+    let listing = match client.list_notes_with_folders().await {
+        Ok(listing) if listing.failed.is_empty() => listing,
+        Ok(Listing { failed, .. }) => {
+            eprintln!("[drain_deletions] nicht geprüft, Ordner fehlen: {failed:?}");
+            return cleared;
+        }
+        Err(e) => {
+            eprintln!("[drain_deletions] nicht geprüft: {e}");
+            return cleared;
+        }
+    };
+    for id in unchecked {
+        match spare_unseen_edit(client, app, bases, &listing, &id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                cleared.insert(id);
+            }
+            Err(e) => eprintln!("[drain_deletions] {id} nicht geprüft: {e}"),
+        }
+    }
+    cleared
+}
+
+/// Bearbeiten schlägt Löschen (Android `RelocatedNotes.spareUnseenEdits`): Eine Datei mit einem Text, den
+/// dieses Gerät nie hatte, bleibt, der Auftrag entfällt, und der Download holt die Notiz aus ihr zurück.
+/// Ein neuer ETag allein reicht nicht, sonst käme sie auch nach Anheften oder Verschieben wieder.
+///
+/// `false`: nichts Neues. Dann gilt der Auftrag für alle Dateien der Notiz, egal in welchem Ordner.
+// ponytail: Was zwischen Listing und DELETE ankommt, entgeht der Prüfung, `If-Match` schlösse das nur auf
+// Servern, die es dort auswerten.
+async fn spare_unseen_edit(
+    client: &WebDavClient,
+    app: &AppHandle<impl Runtime>,
+    bases: &Bases,
+    listing: &Listing,
+    id: &str,
+) -> Result<bool> {
+    let mut orders = load_deletions(app);
+    orders.retain(|d| d.id == id);
+    let mut seen = Vec::new();
+    let mut unseen = false;
+    for file in listing.files_of(id) {
+        let known = is_own_version(bases, &orders, file)
+            || bases.knows_text(&client.get_note(id, file.folder.as_deref()).await?);
+        if known {
+            seen.push(file.clone());
+        } else {
+            unseen = true;
+        }
+    }
+    if unseen {
+        eprintln!("[drain_deletions] {id} wurde anderswo bearbeitet, bleibt erhalten");
+        // Die eigenen Fassungen gehen trotzdem. Wäre eine die neuere, verdeckte sie die fremde.
+        for file in seen {
+            let folder = file.folder.as_deref();
+            client.delete_note_by_id_folder(id, folder).await?;
+        }
+        remove_deletions(app, &orders);
+        return Ok(true);
+    }
+    // Anderswo verschoben: Auch dieser Platz gehört zum Auftrag, sonst käme sie von dort zurück.
+    seen.retain(|file| {
+        let mut places = orders
+            .iter()
+            .map(|d| client.server_folder(d.folder.as_deref()));
+        !places.any(|place| place == file.folder.as_deref())
+    });
+    enqueue(app, seen.into_iter(), false);
+    Ok(false)
+}
+
 /// Führt ausstehende Löschungen aus und schreibt erfolgreich gelöschte IDs ins Lösch-Ledger. Läuft am
 /// Anfang des Syncs (sonst käme Gelöschtes wieder herunter) und nach dem Hochladen, damit die alte
 /// Datei einer verschobenen Notiz nicht bis zum nächsten Sync liegen bleibt: Ein anderes Gerät schriebe
 /// seine Änderung noch hinein.
+/// `bases`: was dieses Gerät zuletzt mit dem Server gemeinsam hatte, im laufenden Sync dessen Stand.
 /// Port von Android's `processPendingServerDeletions`.
 pub async fn drain_deletions(
     client: &WebDavClient,
     app: &AppHandle<impl Runtime>,
+    bases: &Bases,
     device_id: &str,
     retention_ms: i64,
     summary: &mut SyncSummary,
 ) {
-    let deletions = all_deletions(app);
+    let cleared = check_purges(client, app, bases).await;
+    let mut deletions = all_deletions(app);
+    // Auch was während der Prüfung dazukam, ist nicht geprüft.
+    deletions.retain(|d| d.is_move || cleared.contains(&d.id));
     if !deletions.is_empty() {
         let now = chrono::Utc::now().timestamp_millis();
         let mut purged: Vec<PendingDeletion> = Vec::new(); // echte Löschungen → ins Ledger

@@ -489,11 +489,11 @@ fn make_plan(
 ) -> Result<BTreeMap<File, Vec<u8>>> {
     let bases = sync_engine::load_bases(app);
     let queue = sync_queue::all_deletions(app);
-    let purged = |id: &str| queue.iter().any(|d| d.id == id && !d.is_move);
+    let purged = sync_queue::purged(app);
     let private = |n: &Note| local_store::is_local_only(app, n.folder_name.as_deref());
     let local: HashMap<String, Note> = local_store::list_notes(app)
         .into_iter()
-        .filter(|n| !purged(&n.id))
+        .filter(|n| !purged.contains(&n.id))
         .map(|n| (n.id.clone(), n))
         .collect();
 
@@ -505,10 +505,16 @@ fn make_plan(
         // Gerade erst in einen nur lokalen Ordner geschoben: Diese Datei räumt die Warteschlange weg.
         let leaving = local.get(&note.id).is_some_and(&private)
             && queue.iter().any(|d| d.id == note.id && same_folder(d));
+        // Hier endgültig gelöscht, dort aber inzwischen bearbeitet: Dann kommt sie mit, und der erste Sync
+        // danach verschont sie wie sonst auch.
+        let gone = purged.contains(&note.id)
+            && (!bases.knows(&note.id)
+                || sync_queue::is_own_version(&bases, &queue, file)
+                || bases.knows_text(note));
         // Halb verschoben liegt sie an zwei Plätzen, dann gilt die neuere.
         let older = notes.get(note.id.as_str());
         let older = older.is_some_and(|n| n.updated_at > note.updated_at);
-        if !purged(&note.id) && !leaving && !older {
+        if !gone && !leaving && !older {
             notes.insert(&note.id, note);
             etags.insert(&note.id, file.etag.as_deref());
         }

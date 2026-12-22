@@ -3237,6 +3237,499 @@ async fn images_of_a_folder_taken_off_the_server_are_removed_there_only() {
     assert!(on_server());
 }
 
+// ── Endgültig gelöscht, ohne die letzte Bearbeitung eines anderen Geräts zu kennen ───
+
+/// Notiz, die beide Geräte schon kennen, im Klartext oder verschlüsselt.
+async fn shared_in(encrypted: bool, folder: Option<&str>) -> (Server, Device, Device, String) {
+    let (server, a, b, id) = if encrypted {
+        let (server, a, b, id, ..) = shared_encrypted_note(folder).await;
+        (server, a, b, id)
+    } else {
+        shared_note(folder).await
+    };
+    // Ein leerer Server gälte als Fehler, und B behielte die gelöschte Notiz.
+    a.write("Keep", None).await;
+    a.sync().await;
+    b.sync().await;
+    (server, a, b, id)
+}
+
+/// Ab jetzt ein Server ohne ETags, und die Geräte kennen keine von ihm.
+fn without_etags(server: &Server, devices: [&Device; 2]) {
+    server.dav().no_etags = true;
+    for device in devices {
+        let mut bases = load_bases(device.app.handle());
+        bases.etags.clear();
+        save_bases(device.app.handle(), &bases);
+    }
+}
+
+/// Alle Dateien der Notiz auf dem Server, je Pfad.
+fn copies_of(server: &Server, id: &str) -> BTreeMap<String, Note> {
+    let mut opened = decrypted(server);
+    let mut paths = server.notes();
+    paths.retain(|path| path.contains(id));
+    let read = |path: String| match opened.remove(&path) {
+        Some(body) => {
+            let body = body.expect("not decryptable");
+            (path, serde_json::from_slice(&body).unwrap())
+        }
+        None => {
+            let note = server.note_at(&path);
+            (path, note)
+        }
+    };
+    paths.into_iter().map(read).collect()
+}
+
+/// Steht die Notiz in der geteilten Löschliste?
+fn recorded(server: &Server, id: &str) -> bool {
+    let sealed = decrypted(server).remove(LEDGER).flatten();
+    let plain = server.dav().files.get(LEDGER_PLAIN).map(|f| f.0.clone());
+    let mut lists = [sealed, plain].into_iter().flatten();
+    lists.any(|body| String::from_utf8_lossy(&body).contains(id))
+}
+
+fn nothing_queued(device: &Device) -> bool {
+    crate::sync_queue::all_deletions(device.app.handle()).is_empty()
+}
+
+/// Beide Geräte syncen, dann steht `text` auf dem Server und auf beiden, und es kehrt Ruhe ein.
+async fn assert_spared(server: &Server, a: &Device, b: &Device, id: &str, text: &str, case: &str) {
+    for device in [a, b, a, b] {
+        assert!(device.sync().await.gate_error.is_none(), "{case}");
+    }
+    let copies = copies_of(server, id);
+    let texts: Vec<_> = copies.values().map(|n| n.content.as_str()).collect();
+    assert_eq!(texts, [text], "{case}: {:?}", copies.keys());
+    assert!(!recorded(server, id), "{case}: in the deletion list");
+    for device in [a, b] {
+        let note = device.find(id).unwrap_or_else(|| panic!("{case}: gone"));
+        assert_eq!(note.content, text, "{case}");
+        assert_eq!(note.sync_status, SyncStatus::Synced, "{case}");
+        assert!(note.trashed_at.is_none(), "{case}");
+        assert!(nothing_queued(device), "{case}");
+    }
+    server.take_writes();
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(server.take_writes(), [""; 0], "{case}");
+}
+
+/// Beide Geräte syncen, dann ist die Notiz überall weg.
+async fn assert_gone(server: &Server, a: &Device, b: &Device, id: &str, case: &str) {
+    for device in [a, b, a, b] {
+        assert!(device.sync().await.gate_error.is_none(), "{case}");
+    }
+    let copies = copies_of(server, id);
+    assert!(copies.is_empty(), "{case}: {:?}", copies.keys());
+    assert!(recorded(server, id), "{case}: not in the deletion list");
+    for device in [a, b] {
+        assert!(device.find(id).is_none(), "{case}");
+        assert!(nothing_queued(device), "{case}");
+    }
+}
+
+const LAYOUTS: [(bool, bool); 3] = [(false, true), (true, true), (false, false)];
+
+#[tokio::test]
+async fn purging_spares_an_edit_this_device_has_not_seen() {
+    for (encrypted, etags) in LAYOUTS {
+        for way in ["purge", "empty trash", "expired"] {
+            let case = format!("{way}, encrypted: {encrypted}, etags: {etags}");
+            let (server, a, b, id) = shared_in(encrypted, Some("Work")).await;
+            if !etags {
+                without_etags(&server, [&a, &b]);
+            }
+            b.edit(&id, "from b").await;
+            b.sync().await;
+            a.trash(&id).await;
+            match way {
+                "purge" => a.purge(&id).await,
+                "empty trash" => crate::empty_trash(a.handle()).await.unwrap(),
+                _ => {
+                    let mut expired = a.get(&id);
+                    expired.trashed_at = Some(1);
+                    local_store::put_note(a.app.handle(), &expired);
+                    crate::list_notes(a.handle()).await.unwrap();
+                }
+            }
+            assert!(a.find(&id).is_none(), "{case}");
+            assert_spared(&server, &a, &b, &id, "from b", &case).await;
+        }
+    }
+}
+
+/// Hier verschoben, danach schreibt jemand noch an den alten Platz. Auch wenn die eigene Datei die neuere
+/// ist, muss die fremde sichtbar werden und nicht nur liegen bleiben.
+#[tokio::test]
+async fn purging_spares_an_unseen_edit_in_the_old_folder() {
+    for own_is_newer in [false, true] {
+        let case = format!("own is newer: {own_is_newer}");
+        let (server, a, b, id) = shared_note(None).await;
+        a.create_folder("Work", false).await;
+        a.move_to(&id, Some("Work")).await;
+        a.sync().await;
+        let mut foreign = b.get(&id);
+        foreign.content = "from b".to_string();
+        let offset = if own_is_newer { -1 } else { 1 };
+        foreign.updated_at = a.get(&id).updated_at + offset;
+        let old = format!("/notes/{id}.json");
+        server
+            .dav()
+            .put(&old, serde_json::to_vec(&foreign).unwrap());
+        a.purge(&id).await;
+        assert_spared(&server, &a, &b, &id, "from b", &case).await;
+        assert!(copies_of(&server, &id).contains_key(&old), "{case}");
+    }
+}
+
+/// Angeheftet, verschoben oder eine alte Kopie ist kein neuer Text.
+#[tokio::test]
+async fn purging_without_a_foreign_edit_still_reaches_everywhere() {
+    let everywhere = [
+        "untouched",
+        "pinned by b",
+        "moved by b",
+        "pinned and moved by b",
+        "edited here before",
+        "trashed and synced before",
+    ];
+    for (encrypted, etags) in LAYOUTS {
+        // Eine zweite Datei gibt es nur im Klartext. Ohne ETags kennt sie hier erst der nächste Sync.
+        let left_behind = ["own copy left behind", "copy of b left behind"];
+        let more = left_behind.iter().filter(|_| !encrypted && etags);
+        for way in everywhere.iter().chain(more) {
+            let case = format!("{way}, encrypted: {encrypted}, etags: {etags}");
+            let (server, a, b, id) = shared_in(encrypted, None).await;
+            if !etags {
+                without_etags(&server, [&a, &b]);
+            }
+            let stuck = format!("DELETE /notes/{id}.json");
+            if way.contains("pinned") {
+                tick();
+                let ids = vec![id.clone()];
+                crate::pin_notes(ids, true, b.handle()).await.unwrap();
+            }
+            if way.contains("moved") {
+                b.create_folder("Work", false).await;
+                b.move_to(&id, Some("Work")).await;
+            }
+            match *way {
+                "edited here before" => a.edit(&id, "from a").await,
+                "trashed and synced before" => {
+                    a.trash(&id).await;
+                    a.sync().await;
+                }
+                "own copy left behind" => {
+                    a.create_folder("Work", false).await;
+                    a.edit(&id, "from a").await;
+                    a.move_to(&id, Some("Work")).await;
+                    server.fail(&stuck, 500);
+                    a.sync().await;
+                    assert_eq!(copies_of(&server, &id).len(), 2);
+                }
+                "copy of b left behind" => {
+                    // Diese Fassung sieht A nur als überholte Datei.
+                    b.edit(&id, "first").await;
+                    b.sync().await;
+                    b.create_folder("Work", false).await;
+                    b.edit(&id, "second").await;
+                    b.move_to(&id, Some("Work")).await;
+                    server.fail(&stuck, 500);
+                    b.sync().await;
+                    a.sync().await;
+                    assert_eq!(a.get(&id).content, "second");
+                    assert_eq!(copies_of(&server, &id).len(), 2);
+                }
+                _ => {
+                    b.sync().await;
+                }
+            }
+            server.recover();
+            a.purge(&id).await;
+            assert_gone(&server, &a, &b, &id, &case).await;
+        }
+    }
+}
+
+/// Lässt sich nicht nachsehen, wartet der Auftrag, auch über einen Neustart, und weiß dann noch, was er
+/// vergleichen muss.
+#[tokio::test]
+async fn purging_waits_while_the_server_copy_cannot_be_checked() {
+    for encrypted in [false, true] {
+        for fault in ["file", "listing", "garbage"] {
+            let case = format!("{fault}, encrypted: {encrypted}");
+            let (server, a, b, id) = shared_in(encrypted, Some("Work")).await;
+            b.edit(&id, "from b").await;
+            b.sync().await;
+            a.purge(&id).await;
+            let dir = if encrypted {
+                "/notes-e2ee/"
+            } else {
+                "/notes/Work/"
+            };
+            let path = format!("{dir}{id}.json");
+            let good = server.dav().files[&path].0.clone();
+            match fault {
+                "file" => server.fail(&format!("GET {path}"), 500),
+                "listing" => server.fail(&format!("PROPFIND {dir}"), 500),
+                _ => drop(server.dav().put(&path, b"garbage".to_vec())),
+            }
+            a.sync().await;
+            let a = a.restarted(&server);
+            a.sync().await;
+            assert!(server.dav().files.contains_key(&path), "{case}: deleted");
+            assert!(!recorded(&server, &id), "{case}");
+            assert!(!nothing_queued(&a), "{case}: forgotten");
+            assert!(a.find(&id).is_none(), "{case}: back without a check");
+
+            server.recover();
+            if fault == "garbage" {
+                server.dav().put(&path, good);
+            }
+            assert_spared(&server, &a, &b, &id, "from b", &case).await;
+        }
+    }
+}
+
+/// Beim Nachsehen scheitert das Listing, beim Herunterladen klappt es wieder: Die fremde Fassung gilt
+/// deshalb noch nicht als gesehen.
+#[tokio::test]
+async fn a_waiting_purge_does_not_take_the_download_for_seen() {
+    for encrypted in [false, true] {
+        let (server, a, b, id) = shared_in(encrypted, Some("Work")).await;
+        b.edit(&id, "from b").await;
+        b.sync().await;
+        a.purge(&id).await;
+        let (root, dir) = match encrypted {
+            true => ("/notes-e2ee/", "/notes-e2ee/"),
+            false => ("/notes/", "/notes/Work/"),
+        };
+        let (listing, folders) = (format!("PROPFIND {dir}"), format!("GET {root}folders.json"));
+        let fail_once: Hook = Box::new({
+            let listing = listing.clone();
+            move |dav| {
+                dav.forced.insert(listing, 500);
+                let works_again: Hook = Box::new(|dav| dav.forced.clear());
+                dav.during.insert(folders, works_again);
+            }
+        });
+        server.dav().during.insert(listing, fail_once);
+        a.sync().await;
+        assert!(server.dav().during.is_empty());
+        let case = format!("encrypted: {encrypted}");
+        assert_spared(&server, &a, &b, &id, "from b", &case).await;
+    }
+}
+
+/// Die Datei ist schon weg, nur die Löschliste fehlt noch. Inzwischen hat B seine Bearbeitung hochgeladen.
+#[tokio::test]
+async fn repeating_a_purge_spares_what_arrived_in_between() {
+    for encrypted in [false, true] {
+        let (server, a, b, id) = shared_in(encrypted, None).await;
+        b.edit(&id, "from b").await;
+        a.purge(&id).await;
+        let ledger = if encrypted { LEDGER } else { LEDGER_PLAIN };
+        server.fail(&format!("PUT {ledger}"), 500);
+        a.sync().await;
+        assert!(copies_of(&server, &id).is_empty());
+        b.sync().await;
+        server.recover();
+        let case = format!("encrypted: {encrypted}");
+        assert_spared(&server, &a, &b, &id, "from b", &case).await;
+    }
+}
+
+/// Endgültig gelöscht, während ein Sync läuft. Was A bis dahin nicht hatte, bleibt, alles andere geht.
+#[tokio::test]
+async fn purging_during_any_request_of_a_sync_decides_the_same() {
+    for (encrypted, b_edits) in [(false, true), (true, true), (false, false), (true, false)] {
+        for n in 0.. {
+            let case = format!("at {n}, encrypted: {encrypted}, b edits: {b_edits}");
+            let (server, a, b, id) = shared_in(encrypted, None).await;
+            let first = a.write("First", None).await;
+            a.sync().await;
+            b.sync().await;
+            if b_edits {
+                // „First" ist schon gelöscht: So läuft das Nachsehen, während der zweite Auftrag kommt.
+                b.edit(&first, "from b").await;
+                b.edit(&id, "from b").await;
+                b.sync().await;
+                a.purge(&first).await;
+            } else {
+                a.edit(&id, "from a").await;
+            }
+            let seen = Arc::new(Mutex::new(None));
+            let (app, note, text) = (a.handle(), id.clone(), seen.clone());
+            server.after_requests(n, move |_| {
+                let mine = local_store::get_note(&app, &note).unwrap();
+                *text.lock().unwrap() = Some(mine.content);
+                at_once(crate::delete_note_permanent(note, app));
+            });
+            a.sync().await;
+            let Some(seen) = seen.lock().unwrap().take() else {
+                assert!(n > 5, "{case}");
+                break;
+            };
+            if b_edits && seen != "from b" {
+                assert_spared(&server, &a, &b, &id, "from b", &case).await;
+            } else {
+                assert_gone(&server, &a, &b, &id, &case).await;
+            }
+            if b_edits {
+                assert_spared(&server, &a, &b, &first, "from b", &case).await;
+            }
+        }
+    }
+}
+
+/// „Take along" zu einer neuen Adresse, hinter der derselbe Ordner liegt.
+#[tokio::test]
+async fn a_purge_from_before_a_change_of_target_spares_an_unseen_edit() {
+    for (encrypted, b_edits) in [(false, true), (true, true), (false, false), (true, false)] {
+        let case = format!("encrypted: {encrypted}, b edits: {b_edits}");
+        let (server, a, b, id) = shared_in(encrypted, None).await;
+        if b_edits {
+            b.edit(&id, "from b").await;
+            b.sync().await;
+        }
+        a.purge(&id).await;
+        crate::migrate_to_new_target(a.handle()).await.unwrap();
+        if b_edits {
+            assert_spared(&server, &a, &b, &id, "from b", &case).await;
+        } else {
+            assert_gone(&server, &a, &b, &id, &case).await;
+        }
+    }
+}
+
+/// Zwischen Löschen und dem nächsten Sync ist die Verschlüsselung an- oder ausgegangen.
+#[tokio::test]
+async fn a_purge_from_before_a_change_of_encryption_spares_an_unseen_edit() {
+    for (turned_on, phone_edits) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("turned on: {turned_on}, phone edits: {phone_edits}");
+        let (server, desktop, phone, id) = if turned_on {
+            let (server, desktop, _b, id) = shared_in(false, None).await;
+            let phone = phone_encrypts(&server).await;
+            (server, desktop, phone, id)
+        } else {
+            joined_desktop().await
+        };
+        // Ein leerer Server gälte als Fehler.
+        phone.write("Phone", None).await;
+        phone.sync().await;
+        if phone_edits {
+            phone.edit(&id, "from the phone").await;
+            phone.sync().await;
+        }
+        desktop.purge(&id).await;
+        let phone = if turned_on {
+            desktop.join(PASSPHRASE).await.unwrap();
+            phone
+        } else {
+            phone_decrypts(&server, &phone);
+            desktop.leave().await.unwrap();
+            Device::connected_to(&server).await
+        };
+        for device in [&desktop, &phone, &desktop] {
+            device.sync().await;
+        }
+        let mut copies = copies_of(&server, &id);
+        // Beim Einschalten bleibt der Klartext liegen, wie er war.
+        let old = if turned_on { "/notes/" } else { "/notes-e2ee/" };
+        copies.retain(|path, _| !path.starts_with(old));
+        assert_eq!(copies.len(), usize::from(phone_edits), "{case}");
+        for device in [&desktop, &phone] {
+            let text = device.find(&id).map(|n| n.content);
+            let expected = phone_edits.then_some("from the phone");
+            assert_eq!(text.as_deref(), expected, "{case}");
+        }
+    }
+}
+
+/// Der alte Klartext geht nach dem Zurück auf Klartext weg, aber nur die Fassung, die `leave` gesehen hat.
+#[tokio::test]
+async fn plaintext_written_right_after_leaving_is_spared() {
+    let (server, desktop, _b, id) = shared_note(None).await;
+    desktop.write("Other", None).await;
+    desktop.sync().await;
+    let phone = phone_encrypts(&server).await;
+    desktop.join(PASSPHRASE).await.unwrap();
+    desktop.edit(&id, "edited, encrypted").await;
+    desktop.sync().await;
+    phone.sync().await;
+    phone.purge(&id).await;
+    phone.sync().await;
+    server.dav().files.remove(MARKER);
+    desktop.leave().await.unwrap();
+
+    let path = format!("/notes/{id}.json");
+    let mut note = server.note_at(&path);
+    note.content = "old client".to_string();
+    note.updated_at = chrono::Utc::now().timestamp_millis();
+    let body = serde_json::to_vec(&note).unwrap();
+    server.dav().put(&path, body);
+    for _ in 0..2 {
+        desktop.sync().await;
+    }
+    assert_eq!(server.note_at(&path).content, "old client");
+    assert_eq!(desktop.get(&id).content, "old client");
+}
+
+/// „Remove copies" löscht nur die Datei auf dem Server. Wer sie zuletzt bearbeitet hat, behält den Text im
+/// Papierkorb, deshalb hält hier nichts das Löschen auf.
+#[tokio::test]
+async fn taking_a_folder_off_the_server_leaves_an_unseen_edit_in_the_trash() {
+    for encrypted in [false, true] {
+        let (server, a, b, id) = shared_in(encrypted, Some("Work")).await;
+        b.write("Other", None).await;
+        b.edit(&id, "from b").await;
+        b.sync().await;
+        let folder = "Work".to_string();
+        let remove = crate::set_folder_local_only(folder, true, true, a.handle());
+        remove.await.unwrap();
+        a.sync().await;
+        b.sync().await;
+        assert!(copies_of(&server, &id).is_empty());
+        assert!(!recorded(&server, &id));
+        assert_eq!(a.get(&id).content, "Note text");
+        assert!(a.get(&id).trashed_at.is_none());
+        assert_eq!(b.get(&id).content, "from b");
+        assert!(b.get(&id).trashed_at.is_some());
+    }
+}
+
+/// Vor dem Sync wieder herausgeholt: Dann lebt die Notiz weiter, und der Auftrag darf die fremde
+/// Bearbeitung nicht mehr mitnehmen.
+#[tokio::test]
+async fn a_note_taken_out_of_a_removed_folder_again_loses_no_edit() {
+    for encrypted in [false, true] {
+        for way in ["moved", "folder deleted"] {
+            let case = format!("{way}, encrypted: {encrypted}");
+            let (server, a, b, id) = shared_in(encrypted, Some("Work")).await;
+            b.edit(&id, "from b").await;
+            b.sync().await;
+            let folder = "Work".to_string();
+            let remove = crate::set_folder_local_only(folder, true, true, a.handle());
+            remove.await.unwrap();
+            match way {
+                "moved" => a.move_to(&id, None).await,
+                _ => a.delete_folder("Work", true).await,
+            }
+            for device in [&a, &b, &a, &b] {
+                device.sync().await;
+            }
+            assert_eq!(a.get(&id).sync_status, SyncStatus::Conflict, "{case}");
+            assert_eq!(b.get(&id).content, "from b", "{case}");
+            assert!(b.get(&id).trashed_at.is_none(), "{case}");
+            a.resolve(&id, "use_server").await.unwrap();
+            assert_eq!(a.get(&id).content, "from b", "{case}");
+            assert!(!recorded(&server, &id), "{case}");
+        }
+    }
+}
+
 // ── Verschlüsselung einschalten: strenger Zugriff ───────────────────────────
 
 #[tokio::test]
@@ -5546,6 +6039,37 @@ async fn a_note_purged_elsewhere_during_the_copy_is_taken_out_again() {
     desktop.sync().await;
     assert!(desktop.find(other).is_none_or(|n| n.trashed_at.is_some()));
     assert!(!server.dav().files.contains_key(&copy));
+}
+
+/// Hier endgültig gelöscht, während der Auftrag offen ist. Die Bearbeitung vom Handy kennt der Desktop
+/// nicht, also kommt sie mit. Was nur angeheftet wurde, bleibt gelöscht.
+#[tokio::test]
+async fn a_purge_while_turning_on_spares_an_unseen_edit() {
+    for etags in [true, false] {
+        let server = Server::start().await;
+        server.dav().no_etags = !etags;
+        let world = World::on(server).await;
+        let (server, desktop, phone) = (&world.server, &world.desktop, &world.phone);
+        let (edited, pinned) = (world.id("Other"), world.id("List"));
+        phone.edit(edited, "from the phone").await;
+        let pin = crate::pin_notes(vec![pinned.to_string()], true, phone.handle());
+        pin.await.unwrap();
+        phone.sync().await;
+        for id in [edited, pinned] {
+            desktop.purge(id).await;
+        }
+        turn_on(desktop).await.unwrap();
+        let copy = encrypted_note(server, edited).expect("the edit is missing");
+        assert_eq!(copy.content, "from the phone");
+        assert!(encrypted_note(server, pinned).is_none());
+
+        both_agree(&world, "purged while turning on").await;
+        assert_eq!(desktop.get(edited).content, "from the phone");
+        assert_eq!(phone.get(edited).content, "from the phone");
+        assert!(!recorded(server, edited));
+        assert!(desktop.find(pinned).is_none() && phone.find(pinned).is_none());
+        assert!(recorded(server, pinned));
+    }
 }
 
 /// Halb verschoben liegt eine Notiz an zwei Plätzen. Die ältere Datei darf die neuere nicht verdrängen.

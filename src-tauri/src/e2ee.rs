@@ -264,21 +264,31 @@ pub async fn leave(
     let mut purged = Vec::new();
     if outdated {
         for record in purged_while_encrypted(client, app, &copies).await? {
-            let folder = copies
-                .notes
-                .remove(&record.id)
-                .and_then(|(n, _)| n.folder_name);
-            purged.push((record.id.clone(), folder));
+            purged.push((record.id.clone(), copies.notes.remove(&record.id)));
             ledger.deleted_notes.push(record);
         }
     }
 
-    let (bases, moved) = reconcile(app, bases, &copies, &ledger, outdated)?;
+    let (mut bases, moved) = reconcile(app, bases, &copies, &ledger, outdated)?;
+    // Genau diese Fassungen sind der alte Klartext. Schreibt dort noch jemand, bleibt es.
+    for (note, etag) in purged.iter().filter_map(|(_, copy)| copy.as_ref()) {
+        bases.set(note, etag.clone());
+    }
+    let orders: Vec<(String, Option<String>)> = purged
+        .into_iter()
+        .map(|(id, copy)| (id, copy.and_then(|(n, _)| n.folder_name)))
+        .collect();
     // Anders als verschlüsselt ist ein anderer Ordner hier eine andere Datei.
     sync_queue::enqueue_move_deletions(app, &moved);
     // Der nächste Sync löscht den alten Klartext und trägt die Notizen in die Löschliste ein.
-    sync_queue::enqueue_deletions(app, &purged);
+    sync_queue::enqueue_deletions(app, &orders);
     sync_engine::switch_target(app, &bases, None)?;
+    // Mit einer lebenden Notiz gälte der Auftrag als überholt.
+    for (id, _) in &orders {
+        if local_store::get_note(app, id).is_some_and(|n| n.sync_status == SyncStatus::Synced) {
+            local_store::remove_note(app, id);
+        }
+    }
     let url = client.e2ee_marker_url();
     delete_key(app, &url)?;
     if write_markdown {

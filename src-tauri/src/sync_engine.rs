@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
@@ -7,7 +7,7 @@ use crate::activity_log::{self, Op, Src};
 use crate::error::AppError;
 use crate::local_store;
 use crate::models::{Note, SyncStatus};
-use crate::store::StoreExt;
+use crate::store::{Store, StoreExt};
 use crate::sync_queue;
 use crate::webdav::{etags_match, Listing, NoteFile, WebDavClient};
 
@@ -16,6 +16,7 @@ const KEY_NOTE_CACHE: &str = "note_cache";
 const KEY_LAST_SYNC: &str = "last_sync_at";
 const KEY_NOTE_ETAGS: &str = "note_etags";
 const KEY_NOTE_TEXTS: &str = "note_texts";
+const KEY_NOTE_OLD_TEXTS: &str = "note_old_texts";
 /// Marker-URL der E2EE-Sperre. Bewusst die URL, kein Flag: gesperrt nur, solange sie zur
 /// aktuellen Konfiguration passt, ein Server-/Ordnerwechsel hebt die Anzeige ohne Reset-Hook auf.
 const KEY_E2EE_BLOCKED_MARKER: &str = "e2ee_blocked_marker";
@@ -82,7 +83,7 @@ pub fn save_note_cache(app: &AppHandle<impl Runtime>, cache: &HashMap<String, No
 // „so sah die Notiz aus, als dieses Gerät und der Server zuletzt gleich waren". Kein Eintrag heißt:
 // „keine Aussage" — und führt beim normalen Sync nie zu einem Konflikt.
 
-/// Je `note_id`. Beide werden immer zusammen gespeichert, damit sie denselben Stand beschreiben.
+/// Je `note_id`. Alle werden immer zusammen gespeichert, damit sie denselben Stand beschreiben.
 #[derive(Debug, Default)]
 pub struct Bases {
     /// Server-ETag der Fassung, auf der die lokale Notiz aufsetzt. Pendant zu `etag_json_<id>`.
@@ -90,6 +91,9 @@ pub struct Bases {
     /// [`Note::text_hash`] dieser Fassung, Pendant zu `content_hash_base_<id>`. Sagt beim Abgleich mit
     /// einem neuen Ziel (Verschlüsselung ein oder aus), welche Seite den Text geändert hat.
     pub texts: HashMap<String, String>,
+    /// [`Note::text_hash`] überholter Dateien, die ein Umzug liegen ließ. Dieses Gerät hat sie gesehen, also
+    /// halten sie das endgültige Löschen nicht auf (Android `getLeftovers`).
+    old_texts: HashMap<String, BTreeSet<String>>,
 }
 
 impl Bases {
@@ -105,40 +109,69 @@ impl Bases {
     pub fn forget(&mut self, id: &str) {
         self.etags.remove(id);
         self.texts.remove(id);
+        self.old_texts.remove(id);
     }
 
-    fn retain(&mut self, known: &HashSet<&str>) {
-        self.etags.retain(|id, _| known.contains(id.as_str()));
-        self.texts.retain(|id, _| known.contains(id.as_str()));
+    fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.etags.retain(|id, _| keep(id));
+        self.texts.retain(|id, _| keep(id));
+        self.old_texts.retain(|id, _| keep(id));
+    }
+
+    /// Gibt es einen gemeinsamen Stand? Nicht bei neuen Notizen und nach „Meine behalten".
+    pub fn knows(&self, id: &str) -> bool {
+        self.etags.contains_key(id) || self.texts.contains_key(id)
+    }
+
+    /// Hatte dieses Gerät den Text dieser Server-Fassung schon?
+    pub fn knows_text(&self, note: &Note) -> bool {
+        let hash = note.text_hash();
+        self.texts.get(&note.id) == Some(&hash)
+            || self
+                .old_texts
+                .get(&note.id)
+                .is_some_and(|old| old.contains(&hash))
+    }
+
+    fn write(&self, store: &Store) {
+        store.set(KEY_NOTE_ETAGS, serde_json::json!(self.etags));
+        store.set(KEY_NOTE_TEXTS, serde_json::json!(self.texts));
+        store.set(KEY_NOTE_OLD_TEXTS, serde_json::json!(self.old_texts));
     }
 }
 
 pub fn load_bases(app: &AppHandle<impl Runtime>) -> Bases {
     let store = app.store(SYNC_STORE).ok();
-    let map = |key: &str| {
-        let value = store.as_ref().and_then(|s| s.get(key));
+    fn map<T: serde::de::DeserializeOwned + Default>(store: Option<&Store>, key: &str) -> T {
+        let value = store.and_then(|s| s.get(key));
         value
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default()
-    };
+    }
+    let store = store.as_deref();
     Bases {
-        etags: map(KEY_NOTE_ETAGS),
-        texts: map(KEY_NOTE_TEXTS),
+        etags: map(store, KEY_NOTE_ETAGS),
+        texts: map(store, KEY_NOTE_TEXTS),
+        old_texts: map(store, KEY_NOTE_OLD_TEXTS),
     }
 }
 
 pub fn save_bases(app: &AppHandle<impl Runtime>, bases: &Bases) {
     if let Ok(store) = app.store(SYNC_STORE) {
-        store.set(KEY_NOTE_ETAGS, serde_json::json!(bases.etags));
-        store.set(KEY_NOTE_TEXTS, serde_json::json!(bases.texts));
+        bases.write(&store);
         let _ = store.save();
     }
 }
 
 /// Alles verwerfen — beim Wechsel des Sync-Ziels (Android-Parität `clearServerCaches`). ETags und
-/// Texte eines anderen Servers wären sonst falsche Vergleichswerte.
+/// Texte eines anderen Servers wären sonst falsche Vergleichswerte. Nur für wartende Löschaufträge bleiben
+/// die Texte: Oft ist es derselbe Ordner unter neuer Adresse, samt fremden Bearbeitungen.
 pub fn clear_bases(app: &AppHandle<impl Runtime>) {
-    save_bases(app, &Bases::default());
+    let mut bases = load_bases(app);
+    bases.etags.clear();
+    let purged = sync_queue::purged(app);
+    bases.retain(|id| purged.contains(id));
+    save_bases(app, &bases);
 }
 
 /// Nach `use_server`: die Fassung, die gerade lokal abgelegt wurde. Ohne das bliebe die alte Basis
@@ -218,8 +251,7 @@ pub fn switch_target(
     encrypts: Option<&str>,
 ) -> crate::error::Result<()> {
     let store = app.store(SYNC_STORE)?;
-    store.set(KEY_NOTE_ETAGS, serde_json::json!(bases.etags));
-    store.set(KEY_NOTE_TEXTS, serde_json::json!(bases.texts));
+    bases.write(&store);
     store.delete(KEY_E2EE_UNDECRYPTABLE);
     match encrypts {
         Some(url) => store.set(KEY_E2EE_TARGET, serde_json::json!(url)),
@@ -569,7 +601,8 @@ pub async fn run_sync(
     };
 
     // 1. Offline-Queue abarbeiten (ausstehende Löschungen + Move-Cleanups + Ordner-Tombstones)
-    sync_queue::drain_deletions(client, app, device_id, retention_ms, &mut summary).await;
+    let known = load_bases(app);
+    sync_queue::drain_deletions(client, app, &known, device_id, retention_ms, &mut summary).await;
     sync_queue::drain_folder_tombstones(client, app).await;
 
     // 2. Ordner-Sync
@@ -690,6 +723,11 @@ pub async fn run_sync(
         {
             continue;
         }
+        // Hier endgültig gelöscht, und der Auftrag wartet oder kam gerade erst. Heruntergeladen gälte eine
+        // fremde Fassung als gesehen, und er löschte sie.
+        if sync_queue::purged(app).contains(&sn.id) {
+            continue;
+        }
         let server_etag = server_etag.as_deref();
         let cached_etag = bases.etags.get(&sn.id).map(String::as_str);
         match local_store::get_note(app, &sn.id) {
@@ -803,6 +841,14 @@ pub async fn run_sync(
                 let etag = server_etag.map(str::to_string);
                 bases.set(&local, etag.or_else(|| bases.etags.get(&sn.id).cloned()));
             }
+        }
+    }
+
+    // Ab jetzt gesehen, siehe `Bases::old_texts`. Für wartende Löschaufträge nicht.
+    for (old, _) in &outdated {
+        if local_store::has_note(app, &old.id) {
+            let seen = bases.old_texts.entry(old.id.clone()).or_default();
+            seen.insert(old.text_hash());
         }
     }
 
@@ -1008,7 +1054,7 @@ pub async fn run_sync(
     }
 
     // 6.5 Die alten Dateien verschobener Notizen, sobald die neuen oben sind.
-    sync_queue::drain_deletions(client, app, device_id, retention_ms, &mut summary).await;
+    sync_queue::drain_deletions(client, app, &bases, device_id, retention_ms, &mut summary).await;
 
     // 7. Asset-Download + GC: fehlende referenzierte Assets nachladen (Referenzmenge aus dem
     // frisch gemergten Korpus), dann unreferenzierte Assets lokal + (guarded) remote aufräumen.
@@ -1083,8 +1129,11 @@ pub async fn run_sync(
         }
     }
 
-    // Gemeinsamen Stand sichern; Einträge zu verschwundenen Notizen würden sonst unbegrenzt wachsen.
-    bases.retain(&final_notes.iter().map(|n| n.id.as_str()).collect());
+    // Gemeinsamen Stand sichern; Einträge zu verschwundenen Notizen würden sonst unbegrenzt wachsen. Ein
+    // wartender Löschauftrag braucht seinen noch.
+    let present: HashSet<&str> = final_notes.iter().map(|n| n.id.as_str()).collect();
+    let purged = sync_queue::purged(app);
+    bases.retain(|id| present.contains(id) || purged.contains(id));
     save_bases(app, &bases);
 
     save_last_sync_at(app, now);

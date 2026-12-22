@@ -123,19 +123,19 @@ async fn connect<R: Runtime>(
     Ok(true)
 }
 
-/// Abgelaufene getrashte Notiz lokal entfernen — und, falls sie eine Server-Kopie hatte,
-/// eine echte Löschung (Server-Datei + Ledger-Tombstone) einreihen. Sonst würde die noch
-/// am Server liegende Kopie beim nächsten Sync wieder heruntergeladen (Ping-Pong) und nie
-/// vom Server entfernt. LOCAL_ONLY/DELETED_ON_SERVER-Notizen haben keine Server-Kopie.
-fn purge_expired_trashed(app: &AppHandle, note: &Note) {
+/// Notiz endgültig löschen: hier sofort, auf dem Server mit dem nächsten Sync. War sie nie dort, stünde
+/// sonst eine Notiz in der geteilten Löschliste, die niemand kennt.
+fn purge(app: &AppHandle<impl Runtime>, note: &Note, why: Option<&str>) {
+    // Der Auftrag erst danach, aber sofort: Solange die Notiz noch lebt, hält ein laufender Sync ihn für
+    // überholt, und kommt er spät, ist der gemeinsame Stand schon vergessen, gegen den er prüft.
+    local_store::remove_note(app, &note.id);
     if matches!(
         note.sync_status,
         SyncStatus::Synced | SyncStatus::Pending | SyncStatus::Conflict
     ) {
         sync_queue::enqueue_deletions(app, &[(note.id.clone(), note.folder_name.clone())]);
-        scheduler::trigger_sync(app);
     }
-    local_store::remove_note(app, &note.id);
+    scheduler::trigger_sync(app);
     activity_log::log(
         app,
         activity_log::Op::Purge,
@@ -143,13 +143,13 @@ fn purge_expired_trashed(app: &AppHandle, note: &Note) {
         Some(&note.id),
         Some(&note.title),
         note.folder_name.as_deref(),
-        Some("auto_purge_expired"),
+        why,
         None,
     );
 }
 
 #[tauri::command]
-async fn list_notes(app: AppHandle) -> Result<Vec<NoteMetadata>> {
+async fn list_notes<R: Runtime>(app: AppHandle<R>) -> Result<Vec<NoteMetadata>> {
     let now = chrono::Utc::now().timestamp_millis();
     let mut notes = Vec::new();
     for mut note in local_store::list_notes(&app) {
@@ -158,7 +158,7 @@ async fn list_notes(app: AppHandle) -> Result<Vec<NoteMetadata>> {
             if note.sync_status != SyncStatus::DeletedOnServer
                 && now - trashed_at > TRASH_RETENTION_MS
             {
-                purge_expired_trashed(&app, &note);
+                purge(&app, &note, Some("auto_purge_expired"));
             }
             continue; // getrashte Notizen erscheinen nicht in der Hauptliste
         }
@@ -424,29 +424,11 @@ async fn restore_note<R: Runtime>(id: String, app: AppHandle<R>) -> Result<()> {
 
 #[tauri::command]
 async fn delete_note_permanent<R: Runtime>(id: String, app: AppHandle<R>) -> Result<()> {
-    let note = local_store::get_note(&app, &id);
-    local_store::remove_note(&app, &id);
-    // Nur eine echte Server-Löschung einreihen, wenn die Notiz je am Server war —
-    // sonst landet ein Geister-Tombstone im geteilten Ledger (das auch Android liest).
-    if let Some(n) = note {
-        if matches!(
-            n.sync_status,
-            SyncStatus::Synced | SyncStatus::Pending | SyncStatus::Conflict
-        ) {
-            sync_queue::enqueue_deletions(&app, &[(id.clone(), n.folder_name.clone())]);
-        }
-        activity_log::log(
-            &app,
-            activity_log::Op::Purge,
-            activity_log::Src::Local,
-            Some(&id),
-            Some(&n.title),
-            n.folder_name.as_deref(),
-            None,
-            None,
-        );
+    match local_store::get_note(&app, &id) {
+        Some(note) => purge(&app, &note, None),
+        // Da, aber unlesbar.
+        None => local_store::remove_note(&app, &id),
     }
-    scheduler::trigger_sync(&app);
     Ok(())
 }
 
@@ -457,7 +439,7 @@ async fn list_trash(app: AppHandle) -> Result<Vec<NoteMetadata>> {
     for note in local_store::list_notes(&app) {
         if let Some(trashed_at) = note.trashed_at {
             if now - trashed_at > TRASH_RETENTION_MS {
-                purge_expired_trashed(&app, &note);
+                purge(&app, &note, Some("auto_purge_expired"));
             } else {
                 trashed.push(NoteMetadata::from(&note));
             }
@@ -468,37 +450,11 @@ async fn list_trash(app: AppHandle) -> Result<Vec<NoteMetadata>> {
 }
 
 #[tauri::command]
-async fn empty_trash(app: AppHandle) -> Result<()> {
-    let trashed: Vec<Note> = local_store::list_notes(&app)
-        .into_iter()
-        .filter(|n| n.trashed_at.is_some())
-        .collect();
-    // Nur Notizen mit Server-Kopie ins Lösch-Ledger einreihen (s. delete_note_permanent).
-    let server_deletions: Vec<(String, Option<String>)> = trashed
-        .iter()
-        .filter(|n| {
-            matches!(
-                n.sync_status,
-                SyncStatus::Synced | SyncStatus::Pending | SyncStatus::Conflict
-            )
-        })
-        .map(|n| (n.id.clone(), n.folder_name.clone()))
-        .collect();
-    for n in &trashed {
-        local_store::remove_note(&app, &n.id);
-        activity_log::log(
-            &app,
-            activity_log::Op::Purge,
-            activity_log::Src::Local,
-            Some(&n.id),
-            Some(&n.title),
-            n.folder_name.as_deref(),
-            None,
-            None,
-        );
+async fn empty_trash<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    let notes = local_store::list_notes(&app).into_iter();
+    for note in notes.filter(|n| n.trashed_at.is_some()) {
+        purge(&app, &note, None);
     }
-    sync_queue::enqueue_deletions(&app, &server_deletions);
-    scheduler::trigger_sync(&app);
     Ok(())
 }
 
