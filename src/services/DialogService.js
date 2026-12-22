@@ -1,3 +1,5 @@
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { normalizeCode } from '../utils/encryption.js';
 import { errorText } from '../utils/errorText.js';
 import { isValid } from '../utils/folderName.js';
 import { icon } from '../utils/icons.js';
@@ -13,6 +15,25 @@ function h(tag, props, ...children) {
 }
 
 const button = (id, className, label, type = 'button') => h('button', { id, className, type }, label);
+
+const MIN_PASSPHRASE = 10; // wie Android, das Backend prüft es nicht
+
+const secretInput = (id) => h('input', { type: 'password', id, autocomplete: 'off' });
+
+/** Das erste Feld mit einem Auge, das alle zusammen zeigt. */
+function withEye(...inputs) {
+  const show = h('button', { type: 'button', className: 'btn-round', title: 'Show what I type' });
+  show.setAttribute('aria-label', show.title);
+  show.setAttribute('aria-pressed', 'false');
+  show.innerHTML = icon('eye');
+  show.addEventListener('click', () => {
+    const visible = inputs[0].type === 'password';
+    for (const input of inputs) input.type = visible ? 'text' : 'password';
+    show.setAttribute('aria-pressed', String(visible));
+    inputs[0].focus();
+  });
+  return h('div', { className: 'dialog-secret' }, inputs[0], show);
+}
 
 /**
  * Alle Dialoge in einer Form: Aktionen rechts, die sichere Wahl hat den Fokus. `<dialog>` bringt die
@@ -155,28 +176,15 @@ class DialogService {
   /**
    * Rückfrage, die offen bleibt, bis `submit` durch ist.
    * @param {boolean} [secret] fragt nach Passphrase oder Recovery-Code, `submit` bekommt die Eingabe unverändert
-   * @returns {Promise<boolean>} true, sobald `submit` durch ist
+   * @returns {Promise<any>} false bei Abbruch, sonst das Ergebnis von `submit` oder true
    */
-  async confirmAsync({ title, message, confirmText, danger, secret, submit }) {
-    if (!secret) return this._ask({ title, message, ok: confirmText, danger, submit });
-    const input = h('input', { type: 'password', id: 'dialog-input', autocomplete: 'off' });
-    const show = h('button', { type: 'button', className: 'btn-round', title: 'Show what I type' });
-    show.setAttribute('aria-label', show.title);
-    show.setAttribute('aria-pressed', 'false');
-    show.innerHTML = icon('eye');
-    show.addEventListener('click', () => {
-      const visible = input.type === 'password';
-      input.type = visible ? 'text' : 'password';
-      show.setAttribute('aria-pressed', String(visible));
-      input.focus();
-    });
+  async confirmAsync({ title, message, confirmText, danger, cancel, secret, submit }) {
+    if (!secret) return this._ask({ title, message, ok: confirmText, danger, cancel, submit });
+    const input = secretInput('dialog-input');
     const done = await this._ask({
       title,
       message,
-      body: [
-        h('label', { htmlFor: 'dialog-input' }, 'Passphrase or recovery code'),
-        h('div', { className: 'dialog-secret' }, input, show),
-      ],
+      body: [h('label', { htmlFor: 'dialog-input' }, 'Passphrase or recovery code'), withEye(input)],
       ok: confirmText,
       submit: () => {
         if (!input.value) throw new Error('Enter the passphrase or the recovery code.');
@@ -185,6 +193,79 @@ class DialogService {
     });
     input.value = '';
     return done;
+  }
+
+  // ── Verschlüsselung einschalten: drei Dialoge, Escape beendet jeden ohne Folgen ────────────────
+
+  /** @returns {Promise<any>} false bei Abbruch, sonst das Ergebnis von `submit(passphrase)` */
+  async newPassphrase(submit) {
+    const [first, second] = [secretInput('dialog-input'), secretInput('dialog-repeat')];
+    const done = await this._ask({
+      title: 'Turn on encryption',
+      message:
+        'Update Simple Notes on all your devices first. They stop syncing until you enter the passphrase there.\n\n' +
+        'The readable notes, images and Markdown files already on the server stay there. No new Markdown files are written.\n\n' +
+        'If you lose both the passphrase and the recovery code, nobody can read the notes on the server any more.',
+      body: [
+        h('label', { htmlFor: 'dialog-input' }, 'Passphrase ', h('small', {}, `At least ${MIN_PASSPHRASE} characters`)),
+        withEye(first, second),
+        h('label', { htmlFor: 'dialog-repeat' }, 'Repeat passphrase'),
+        second,
+      ],
+      ok: 'Next',
+      submit: () => {
+        if (first.value.length < MIN_PASSPHRASE) throw new Error(`Use at least ${MIN_PASSPHRASE} characters.`);
+        if (first.value !== second.value) throw new Error('The passphrases don’t match.');
+        return submit(first.value);
+      },
+    });
+    first.value = '';
+    second.value = '';
+    return done;
+  }
+
+  /** @returns {Promise<boolean>} */
+  showRecoveryCode(code) {
+    const copy = button('recovery-copy', 'btn-secondary', 'Copy');
+    copy.setAttribute('aria-live', 'polite');
+    copy.addEventListener('click', async () => {
+      try {
+        await writeText(code);
+        copy.textContent = 'Copied';
+      } catch (error) {
+        console.error('Failed to copy:', error);
+        copy.textContent = 'Not copied';
+      }
+    });
+    return this._ask({
+      title: 'Your recovery code',
+      message:
+        'Write this code down and keep it somewhere safe. If you forget the passphrase, it is the only way to read the notes on the server.',
+      body: [h('div', { className: 'recovery' }, h('code', { id: 'recovery-code' }, code), copy)],
+      ok: 'Next',
+    });
+  }
+
+  /**
+   * @param {Function} submit läuft erst, wenn der Code stimmt
+   * @returns {Promise<any>} false bei Abbruch, 'back' für „noch einmal zeigen", sonst das Ergebnis von `submit`
+   */
+  async typeRecoveryCode(code, submit) {
+    const input = h('input', { type: 'text', id: 'dialog-input', autocomplete: 'off', spellcheck: false });
+    const done = await this._ask({
+      title: 'Type the recovery code',
+      message:
+        'This makes sure that you have it. The app then checks the server and syncs once more, which can take a moment.',
+      body: [h('label', { htmlFor: 'dialog-input' }, 'Recovery code'), input],
+      other: 'Show code again',
+      otherDanger: false,
+      ok: 'Turn on',
+      submit: () => {
+        if (normalizeCode(input.value) !== normalizeCode(code)) throw new Error('This is not the code shown before.');
+        return submit();
+      },
+    });
+    return done === 'other' ? 'back' : done;
   }
 
   /** Meldung mit einem Knopf. `message`: eigener Satz oder ein Fehler vom Backend. */

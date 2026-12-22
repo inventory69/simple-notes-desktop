@@ -9,6 +9,13 @@ it('turns errors of the backend into sentences', () => {
     ['Storage error: settings.json: Permission denied (os error 13)', 'The app cannot write to its data folder.'],
     [new Error('Note not found: 1'), 'Note not found: 1.'],
     ['Wrong passphrase or recovery code.', 'Wrong passphrase or recovery code.'],
+    ['WebDAV error: PUT http://nas/notes-e2ee/a.json: 507 Insufficient Storage', 'The server has no space left.'],
+    ['WebDAV error: PUT failed (507 Insufficient Storage)', 'The server has no space left.'],
+    [
+      'WebDAV error: GET e2ee.json: 301 Moved Permanently to https://nas.example/dav/notes-e2ee/e2ee.json',
+      'The server redirects to https://nas.example/dav.',
+    ],
+    ['WebDAV error: GET http://nas:3070/x: 404 Not Found', 'WebDAV error: GET http://nas:3070/x: 404 Not Found.'],
   ];
   for (const [error, text] of cases) expect(errorText(error)).toBe(text);
 });

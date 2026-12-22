@@ -497,10 +497,77 @@ describe('settings', () => {
       expect($('encryption-btn').hidden).toBe(true);
     });
 
-    it('is not shown in offline mode', async () => {
+    const job = (over) => ({ running: true, phase: 'COPY', done: 0, total: 0, error: null, ask: null, ...over });
+    const migrating = (over) =>
+      tauri.e2eeStatus.mockResolvedValue({
+        blocked: 'e2ee_migrating',
+        encrypted: false,
+        undecryptable: 0,
+        migration: job(over),
+      });
+    const buttons = () =>
+      ['encryption-cancel-btn', 'encryption-btn'].filter((id) => !$(id).hidden).map((id) => $(id).textContent);
+
+    it('is not shown in offline mode, unless it is still being turned on', async () => {
       await dialog.show('connection');
+      await settled();
       expect($('encryption-group').hidden).toBe(true);
-      expect(tauri.e2eeStatus).not.toHaveBeenCalled();
+      migrating({ running: false });
+      dialog.refresh();
+      await vi.waitFor(() => expect($('encryption-group').hidden).toBe(false));
+      expect($('encryption-text').textContent).toContain('when you turn off offline mode');
+      expect(buttons()).toEqual([]);
+    });
+
+    it('offers to turn it on', async () => {
+      const onAction = vi.fn().mockResolvedValue(undefined);
+      dialog.onEncryptionAction(onAction);
+      await online();
+      await vi.waitFor(() => expect($('encryption-state').textContent).toBe('Off'));
+      expect(buttons()).toEqual(['Turn on']);
+      $('encryption-btn').click();
+      expect(onAction).toHaveBeenCalledWith('turn_on');
+    });
+
+    it('follows the progress and keeps the focus on what is left to press', async () => {
+      const onAction = vi.fn().mockResolvedValue(undefined);
+      dialog.onEncryptionAction(onAction);
+      migrating({ running: false, error: 'Network error: timed out' });
+      await online();
+      await vi.waitFor(() => expect(buttons()).toEqual(['Cancel', 'Continue']));
+      expect($('encryption-text').textContent).toContain('Encryption has stopped. The server could not be reached.');
+      $('encryption-btn').focus();
+
+      dialog.showMigration(job({ done: 1, total: 4 }));
+      expect(buttons()).toEqual(['Cancel']);
+      expect(document.activeElement).toBe($('encryption-cancel-btn'));
+      expect($('encryption-progress').textContent).toContain('Encrypting 1 of 4 files');
+      expect($('encryption-progress').querySelector('progress').value).toBe(1);
+      $('encryption-cancel-btn').click();
+      expect(onAction).toHaveBeenCalledWith('cancel');
+
+      dialog.showMigration(job({ phase: 'PUBLISH' }));
+      expect(buttons()).toEqual([]);
+      dialog.showMigration(job({ phase: 'PUBLISH', running: false, error: 'Network error: x' }));
+      expect(buttons()).toEqual(['Cancel', 'Continue']);
+      dialog.showMigration(job({ phase: null, running: false }));
+      expect(buttons()).toEqual(['Cancel']);
+    });
+
+    it('drops the old error of the connection as soon as it runs again', async () => {
+      migrating({ running: false, error: 'Network error: timed out' });
+      dialog.refresh('Network error: timed out');
+      await online();
+      await vi.waitFor(() => expect(status()).toBe('The last sync failed'));
+      dialog.showMigration(job({ done: 1, total: 4 }));
+      await vi.waitFor(() => expect(status()).toBe('Connected'));
+    });
+
+    it('takes the reason from the last sync if the job never ran', async () => {
+      migrating({ running: false });
+      dialog.refresh('Network error: timed out');
+      await online();
+      await vi.waitFor(() => expect($('encryption-text').textContent).toContain('could not be reached'));
     });
   });
 

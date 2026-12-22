@@ -806,6 +806,60 @@ body {
   margin: -6px -5px 0 -8px;
 }
 
+/* Fortschritt beim Verschlüsseln, im Hinweis und in den Einstellungen */
+.progress {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 0.95em;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-row > .progress {
+  flex-basis: 100%;
+  margin: 0 0 4px;
+}
+
+.progress progress {
+  --track: color-mix(in srgb, var(--ink) 16%, transparent);
+  width: 100%;
+  height: 6px;
+  border: 0;
+  border-radius: 3px;
+  overflow: hidden;
+  appearance: none;
+  background: var(--track);
+}
+
+.progress ::-webkit-progress-bar {
+  background: none;
+}
+
+.progress ::-webkit-progress-value {
+  border-radius: 3px;
+  background: var(--color-primary);
+}
+
+.progress progress:indeterminate {
+  background:
+    linear-gradient(90deg, transparent 30%, var(--color-primary) 50%, transparent 70%) 50% 0 / 200% 100% var(--track);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .progress progress:indeterminate {
+    animation: slide 1.6s linear infinite;
+  }
+}
+
+@keyframes slide {
+  from {
+    background-position: 150% 0;
+  }
+  to {
+    background-position: -50% 0;
+  }
+}
+
 /* ── Menüs ────────────────────────────────────────────────────────────────── */
 
 .pop {
@@ -1652,6 +1706,32 @@ body {
   right: 2px;
 }
 
+.dialog label small {
+  color: var(--ink-2);
+  font-size: 0.93em;
+  font-weight: 400;
+}
+
+.recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.recovery code {
+  font:
+    600 1.08em / 1.5 ui-monospace,
+    "Cascadia Mono",
+    Menlo,
+    monospace;
+}
+
 .dialog-error {
   color: color-mix(in srgb, var(--color-danger) 58%, var(--ink));
   font-weight: 550;
@@ -1886,6 +1966,12 @@ body {
   color: var(--ink-2);
   font-size: 0.93em;
   font-weight: 400;
+}
+
+.row-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .settings-row small:empty {

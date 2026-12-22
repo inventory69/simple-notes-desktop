@@ -32,6 +32,7 @@ describe('server not reachable at the start', () => {
       settingsDialog: { refresh: vi.fn(), connecting: false },
       syncIcon: $('sync-icon'),
       syncLabel: $('sync-label'),
+      syncBlockedBanner: $('sync-blocked-banner'),
       online: true,
       syncState: { busy: false, error: null, paused: false, at: 0 },
     });

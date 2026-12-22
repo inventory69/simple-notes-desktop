@@ -45,6 +45,7 @@
               <div>
                 <strong id="sync-blocked-title"></strong>
                 <p id="sync-blocked-text"></p>
+                <label id="sync-blocked-progress" class="progress" aria-live="off" hidden><span></span><progress></progress></label>
                 <button id="sync-blocked-btn" class="btn-primary" type="button" hidden></button>
               </div>
             </div>
@@ -244,9 +245,13 @@
                 <h2>Encryption</h2>
                 <div class="settings-group">
                   <div class="settings-row">
-                    <div>End-to-end encryption<small id="encryption-text"></small></div>
+                    <div role="status">End-to-end encryption<small id="encryption-text"></small></div>
                     <output id="encryption-state"></output>
-                    <button id="encryption-btn" class="btn-primary" type="button" hidden></button>
+                    <div class="row-buttons">
+                      <button id="encryption-cancel-btn" class="btn-secondary" type="button" hidden>Cancel</button>
+                      <button id="encryption-btn" class="btn-primary" type="button" hidden></button>
+                    </div>
+                    <label id="encryption-progress" class="progress" aria-live="off" hidden><span></span><progress></progress></label>
                   </div>
                 </div>
               </div>

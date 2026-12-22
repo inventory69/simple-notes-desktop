@@ -302,8 +302,9 @@ class NoteService {
    * Run server sync and refresh local data.
    */
   async sync() {
-    await tauri.sync();
+    const outcome = await tauri.sync();
     await this.reload();
+    return outcome;
   }
 
   /**

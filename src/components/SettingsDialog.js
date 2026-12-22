@@ -2,7 +2,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { dialogService } from '../services/DialogService.js';
 import noteService from '../services/noteService.js';
 import * as tauri from '../services/tauri.js';
-import { describeEncryption } from '../utils/encryption.js';
+import { describeEncryption, showEncryption } from '../utils/encryption.js';
 import { errorText } from '../utils/errorText.js';
 import { menuIsOpen } from '../utils/menu.js';
 import { isNarrow } from '../utils/narrow.js';
@@ -78,9 +78,13 @@ export class SettingsDialog {
     this.connectBtn = document.getElementById('connect-btn');
 
     this.encryptionGroup = document.getElementById('encryption-group');
-    this.encryptionText = document.getElementById('encryption-text');
     this.encryptionState = document.getElementById('encryption-state');
-    this.encryptionBtn = document.getElementById('encryption-btn');
+    this.encryptionView = {
+      text: document.getElementById('encryption-text'),
+      progress: document.getElementById('encryption-progress'),
+      button: document.getElementById('encryption-btn'),
+      cancel: document.getElementById('encryption-cancel-btn'),
+    };
 
     this.activityLogList = document.getElementById('activity-log-list');
     this.activityLogEmpty = document.getElementById('activity-log-empty');
@@ -101,6 +105,7 @@ export class SettingsDialog {
     this._stored = NO_TARGET; // das gespeicherte Ziel, nie das getippte
     this._offline = true;
     this._syncError = null;
+    this._encryption = null; // zuletzt gelesen, siehe `e2eeStatus`
     this.connecting = false;
     this._problem = null; // was dem Verbinden im Weg steht, bis zur nächsten Eingabe: [Überschrift, Text]
     this._saving = Promise.resolve();
@@ -539,23 +544,39 @@ export class SettingsDialog {
 
   /** Gespeichertes Ziel, nicht was gerade getippt wird. */
   async _refreshEncryption() {
-    let view = null;
     try {
-      if (!this._offline) view = describeEncryption(await tauri.e2eeStatus());
+      this._encryption = await tauri.e2eeStatus();
     } catch (_e) {
-      /* nur zur Information */
+      this._encryption = null; // nur zur Information
     }
+    this._renderEncryption();
+  }
+
+  /** Fortschritt beim Einschalten, für jede Datei einmal. */
+  showMigration(migration) {
+    if (!this.isOpen || !this._encryption) return;
+    this._encryption = { ...this._encryption, migration };
+    if (migration.running && this._syncError) {
+      this._syncError = null; // galt dem letzten Versuch
+      this._refreshState();
+    }
+    this._renderEncryption();
+  }
+
+  _renderEncryption() {
+    const options = { offline: this._offline, syncError: this._syncError };
+    const view = this._encryption && describeEncryption(this._encryption, options);
     this.encryptionGroup.hidden = !view;
     if (!view) return;
-    this.encryptionText.textContent = view.title ? `${view.title}. ${view.text}` : view.text;
     this.encryptionState.textContent = view.state;
-    this.encryptionBtn.hidden = !view.action;
-    this.encryptionBtn.textContent = view.label ?? '';
-    this.encryptionBtn.className = view.action === 'unlock' ? 'btn-primary' : 'btn-secondary';
-    this.encryptionBtn.onclick = async () => {
-      await this.onEncryptionActionCallback?.(view.action);
+    showEncryption(this.encryptionView, view, async (action) => {
+      await this.onEncryptionActionCallback?.(action);
       await this._refreshEncryption();
-    };
+      this.encryptionGroup.scrollIntoView?.({ block: 'nearest' }); // mit dem Grund ist sie höher
+      // Der Knopf, zu dem der Dialog den Fokus zurückgab, kann inzwischen weg sein
+      const { cancel, button } = this.encryptionView;
+      if (document.activeElement === document.body) [cancel, button].find((b) => !b.hidden)?.focus();
+    });
   }
 
   // ── Protokoll ──────────────────────────────────────────────────────────────

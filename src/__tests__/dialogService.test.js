@@ -1,4 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: vi.fn() }));
+
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { dialogService } from '../services/DialogService.js';
 
 const $ = (id) => document.getElementById(id);
@@ -138,5 +142,74 @@ describe('dialogs', () => {
     const dropped = dialogService.promptFolderName({ taken });
     cancel().click();
     await expect(dropped).resolves.toBeNull();
+  });
+
+  it('takes a new passphrase only if it is long enough and typed twice', async () => {
+    const submit = vi.fn(async (passphrase) => ({ passphrase }));
+    const done = dialogService.newPassphrase(submit);
+    const [first, second] = [input(), $('dialog-repeat')];
+    expect(document.activeElement).toBe(first);
+    for (const [a, b, reason] of [
+      ['short 789', 'short 789', 'Use at least 10 characters.'],
+      ['long enough', 'long enougj', 'The passphrases don’t match.'],
+    ]) {
+      [first.value, second.value] = [a, b];
+      ok().click();
+      await vi.waitFor(() => expect(error()).toBe(reason));
+    }
+    expect(submit).not.toHaveBeenCalled();
+
+    document.querySelector('.dialog-secret button').click();
+    expect([first.type, second.type]).toEqual(['text', 'text']);
+    [first.value, second.value] = [' ten chars', ' ten chars'];
+    ok().click();
+    await expect(done).resolves.toEqual({ passphrase: ' ten chars' });
+    expect([first.value, second.value]).toEqual(['', '']);
+  });
+
+  it('shows and copies the recovery code', async () => {
+    const code = 'ABCD-EFGH-JKMN-PQRS-TVWX-YZ01';
+    const done = dialogService.showRecoveryCode(code);
+    expect($('recovery-code').textContent).toBe(code);
+    expect(document.activeElement).toBe(ok());
+    writeText.mockRejectedValueOnce('no clipboard');
+    $('recovery-copy').click();
+    await vi.waitFor(() => expect($('recovery-copy').textContent).toBe('Not copied'));
+    $('recovery-copy').click();
+    await vi.waitFor(() => expect($('recovery-copy').textContent).toBe('Copied'));
+    expect(writeText).toHaveBeenLastCalledWith(code);
+    ok().click();
+    await expect(done).resolves.toBe(true);
+  });
+
+  it('wants the same code back, in any spelling', async () => {
+    const code = '01CD-EFGH-JKMN-PQRS-TVWX-YZ01';
+    const submit = vi.fn().mockResolvedValue({ ask: 'replace_leftover', text: 'T' });
+    const done = dialogService.typeRecoveryCode(code, submit);
+    input().value = 'ABCD';
+    ok().click();
+    await vi.waitFor(() => expect(error()).toBe('This is not the code shown before.'));
+    expect(submit).not.toHaveBeenCalled();
+    input().value = 'oicd efgh jkmn pqrs tvwx yz0l';
+    ok().click();
+    await expect(done).resolves.toEqual({ ask: 'replace_leftover', text: 'T' });
+
+    const back = dialogService.typeRecoveryCode(code, submit);
+    $('dialog-other-btn').click();
+    await expect(back).resolves.toBe('back');
+  });
+
+  it('does nothing on Escape while turning on encryption', async () => {
+    const submit = vi.fn();
+    for (const ask of [
+      () => dialogService.newPassphrase(submit),
+      () => dialogService.showRecoveryCode('A'),
+      () => dialogService.typeRecoveryCode('A', submit),
+    ]) {
+      const left = ask();
+      pressEscape();
+      await expect(left).resolves.toBe(false);
+    }
+    expect(submit).not.toHaveBeenCalled();
   });
 });

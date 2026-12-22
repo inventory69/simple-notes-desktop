@@ -8,7 +8,7 @@ import { UpdateToast } from './components/UpdateToast.js';
 import { dialogService } from './services/DialogService.js';
 import noteService from './services/noteService.js';
 import * as tauri from './services/tauri.js';
-import { encryptionWarning } from './utils/encryption.js';
+import { encryptionWarning, questionText, showEncryption, startError } from './utils/encryption.js';
 import { errorText } from './utils/errorText.js';
 import { createFolder } from './utils/folderMenu.js';
 import { fillIcons, icon } from './utils/icons.js';
@@ -41,6 +41,7 @@ export class App {
     this.syncBlockedBanner = document.getElementById('sync-blocked-banner');
     this.syncBlockedTitle = document.getElementById('sync-blocked-title');
     this.syncBlockedText = document.getElementById('sync-blocked-text');
+    this.syncBlockedProgress = document.getElementById('sync-blocked-progress');
     this.syncBlockedBtn = document.getElementById('sync-blocked-btn');
     this.localFoldersHint = document.getElementById('local-folders-hint');
     this.settingsBtn = document.getElementById('settings-btn');
@@ -92,6 +93,7 @@ export class App {
       await noteService.reload();
       await this.noteEditor.refresh();
     });
+    listen('e2ee-progress', ({ payload }) => this.showMigration(payload));
 
     // Lokalen Online/Offline-Status prüfen und Haupt-UI SOFORT zeigen — local_store-Reads
     // sind unmittelbar, kein Netzwerk. Der eigentliche Server-Connect (Netzwerk-Roundtrip,
@@ -401,6 +403,7 @@ export class App {
 
   /** `error`: Text vom Backend, null nach einem vollständigen Lauf. */
   _syncFinished(error) {
+    this.syncState.busy = false;
     this.syncState.error = error ?? null;
     if (!error) {
       this.syncState.at = Date.now();
@@ -410,7 +413,7 @@ export class App {
       noteService.firstSyncPending = false;
       noteService.notify(); // sonst steht in der leeren Liste weiter „Syncing…"
     }
-    this.renderSyncState();
+    this._renderEncryption();
     this.settingsDialog.refresh(this.syncState.error);
   }
 
@@ -420,6 +423,10 @@ export class App {
     const open = noteService.getNotes().filter(needsDecision).length;
     const last = at ? `Last synced ${ago(at)}.` : 'Not synced yet on this computer.';
     if (!this.online) return ['cloudoff', 'Offline mode', 'Offline mode is on', 'Your notes stay on this computer.'];
+    if (this.migration) {
+      const { progress, short, title: heading, text } = this.migration;
+      return [progress ? 'sync' : 'cloudwarn', short, heading, progress ? `${progress}. ${text}` : text];
+    }
     if (busy) return ['sync', 'Syncing…', 'Syncing…', last];
     if (paused) {
       return [
@@ -445,11 +452,18 @@ export class App {
   }
 
   renderSyncState() {
-    const [name, label] = this._describeSync();
+    const [name, label, title, text] = this._describeSync();
     if (this._syncIconName !== name) this.syncIcon.innerHTML = icon(name, 20);
     this._syncIconName = name;
-    // Nur bei neuem Text anfassen, sonst liest ein Screenreader ihn jedes Mal vor
+    // Nur bei neuem Text anfassen, sonst liest ein Screenreader ihn jedes Mal vor. Den Zähler liest er nie.
+    this.syncLabel.setAttribute('aria-live', this.migration?.total ? 'off' : 'polite');
     if (this.syncLabel.textContent !== label) this.syncLabel.textContent = label;
+    if (this.migration && this._syncBox?.isConnected) this._fillSyncBox(title, text);
+  }
+
+  _fillSyncBox(title, text) {
+    this._syncBox.querySelector('strong').textContent = title;
+    this._syncBox.querySelector('p').textContent = text;
   }
 
   showSyncState() {
@@ -458,28 +472,29 @@ export class App {
     const box = document.createElement('div');
     box.className = 'sync-state';
     box.innerHTML = '<strong></strong><p></p><button type="button" class="btn-primary"></button>';
-    box.querySelector('strong').textContent = title;
-    box.querySelector('p').textContent = text;
+    this._syncBox = box;
+    this._fillSyncBox(title, text);
     const button = box.querySelector('button');
     const conflict = !busy && !error && noteService.getNotes().find(needsDecision);
     const [label, run] = !this.online
       ? ['Connect a server', () => this.openSettings('connection')]
-      : conflict
-        ? [
-            'Decide now',
-            () => {
-              this.settingsDialog.hide();
-              this.notesList.selectNote(conflict.id);
-            },
-          ]
-        : ['Sync now', () => this.handleSync()];
+      : this.migration
+        ? ['Open settings', () => this.openSettings('connection')]
+        : conflict
+          ? ['Decide now', () => this._showNote(conflict.id)]
+          : ['Sync now', () => this.handleSync()];
     button.textContent = label;
-    button.hidden = busy || paused;
+    button.hidden = !this.migration && (busy || paused);
     button.addEventListener('click', () => {
       closeMenu();
       run();
     });
     openPop(this.syncBtn, [box], { label: title });
+  }
+
+  _showNote(id) {
+    this.settingsDialog.hide();
+    this.notesList.selectNote(id);
   }
 
   async checkAutoConnect() {
@@ -522,22 +537,43 @@ export class App {
 
   // Banner from the state the last sync stored, so it also shows after a restart without server.
   async refreshSyncBlocked() {
-    let warning = null;
     try {
-      warning = this.online ? encryptionWarning(await tauri.e2eeStatus()) : null;
+      this._encryption = this.online ? await tauri.e2eeStatus() : null;
     } catch (_e) {
-      /* keep hidden */
+      this._encryption = null; // keep hidden
     }
+    this._renderEncryption();
+  }
+
+  /** Stand beim Einschalten der Verschlüsselung, für jede Datei einmal. `null`: Der Auftrag ist weg. */
+  showMigration(migration) {
+    // Solange der letzte Dialog noch wartet, sähe der angefangene Auftrag dahinter wie angehalten aus
+    if (this._turningOn) return;
+    if (!migration || migration.running) this.syncState.error = null; // galt dem letzten Versuch
+    if (!migration) {
+      this.settingsDialog.refresh();
+      this.refreshSyncBlocked();
+      return;
+    }
+    this._encryption = { ...this._encryption, migration };
+    this._renderEncryption();
+    this.settingsDialog.showMigration(migration);
+  }
+
+  _renderEncryption() {
+    const warning = this.online && this._encryption ? encryptionWarning(this._encryption, this.syncState.error) : null;
+    this.migration = this._encryption?.migration ? warning : null;
     this.syncState.paused = !!warning?.paused;
     this.renderSyncState();
     this.syncBlockedBanner.hidden = !warning;
     if (!warning) return;
-    this.syncBlockedTitle.textContent = warning.title;
-    this.syncBlockedText.textContent = warning.text;
-    this.syncBlockedBtn.hidden = !warning.action;
-    this.syncBlockedBtn.textContent = warning.label ?? '';
-    this.syncBlockedBtn.className = warning.action === 'unlock' ? 'btn-primary' : 'btn-secondary';
-    this.syncBlockedBtn.onclick = () => this.handleEncryption(warning.action);
+    const view = {
+      title: this.syncBlockedTitle,
+      text: this.syncBlockedText,
+      progress: this.syncBlockedProgress,
+      button: this.syncBlockedBtn,
+    };
+    showEncryption(view, warning, (action) => this.handleEncryption(action));
   }
 
   /**
@@ -591,11 +627,113 @@ export class App {
     }
   }
 
-  /** Button in the banner and in the settings. `action`: see encryptionWarning. */
+  /** Button in the banner and in the settings. `action`: see describeEncryption. */
   async handleEncryption(action) {
-    const done = action === 'unlock' ? await this._unlock() : await this._leaveEncryption();
-    if (done) await this.handleSync();
+    const { migration } = this._encryption ?? {};
+    if (action === 'turn_on') {
+      await this._turnOnEncryption();
+    } else if (action === 'continue') {
+      await this._continueEncryption();
+    } else if (action === 'replace') {
+      const question = questionText({ ask: 'replace_leftover', text: migration.error });
+      if (await dialogService.confirm(question)) {
+        await this._continueEncryption(() => tauri.continueEncryption(true));
+      }
+    } else {
+      const run = { unlock: '_unlock', leave: '_leaveEncryption', cancel: '_cancelEncryption' }[action];
+      if (await this[run]()) await this.handleSync();
+    }
     await this.refreshSyncBlocked();
+  }
+
+  /** Bis zur letzten Antwort ist nichts passiert. Danach kopiert das Backend im Hintergrund. */
+  async _turnOnEncryption() {
+    const conflicts = noteService.getNotes().filter((note) => note.syncStatus === 'CONFLICT');
+    if (conflicts.length > 0) {
+      const notes = conflicts.length === 1 ? '1 note was' : `${conflicts.length} notes were`;
+      const show = await dialogService.confirm({
+        title: 'Resolve the conflicts first',
+        message: `${notes} changed on two devices. Decide which version to keep, then turn on encryption.`,
+        confirmText: 'Show note',
+      });
+      if (show) this._showNote(conflicts[0].id);
+      return;
+    }
+    if (!(await this._reachServer())) return;
+
+    const secrets = await dialogService.newPassphrase(async (passphrase) => ({
+      passphrase,
+      code: await tauri.createRecoveryCode(),
+    }));
+    if (!secrets) return;
+    const start = async (confirmed) => {
+      this._turningOn = true;
+      try {
+        return await tauri.startEncryption(secrets.passphrase, secrets.code, confirmed);
+      } catch (error) {
+        // Ein anderes Gerät war schneller: Der Sync merkt sich die Sperre, dann gibt es „Unlock"
+        if (String(error).startsWith('Sync paused')) this.handleSync();
+        throw new Error(startError(error));
+      } finally {
+        this._turningOn = false;
+      }
+    };
+    let answer;
+    do {
+      if (!(await dialogService.showRecoveryCode(secrets.code))) return;
+      answer = await dialogService.typeRecoveryCode(secrets.code, () => start({}));
+    } while (answer === 'back');
+    await this._answerQuestions(answer, start);
+  }
+
+  async _cancelEncryption() {
+    const cancel = 'Keep going';
+    const answer = await dialogService.confirmAsync({
+      title: 'Cancel encryption?',
+      message:
+        'The unfinished encrypted copy is deleted from the server. Your notes stay on this computer and readable on the server. The passphrase and the recovery code no longer apply.',
+      confirmText: 'Cancel encryption',
+      danger: true,
+      cancel,
+      submit: () => tauri.cancelEncryption({}),
+    });
+    return this._answerQuestions(answer, tauri.cancelEncryption, cancel);
+  }
+
+  /**
+   * Fragt, bis das Backend nichts mehr wissen will. Nach jedem Ja derselbe Befehl mit allen Antworten.
+   * @returns {Promise<boolean>} false: abgebrochen
+   */
+  async _answerQuestions(answer, run, cancel) {
+    let confirmed = {};
+    let question = answer;
+    while (question.ask) {
+      const { sync_folder } = await tauri.getSettings();
+      confirmed = { ...confirmed, [question.ask]: true };
+      question = await dialogService.confirmAsync({
+        ...questionText(question, sync_folder || 'notes'),
+        cancel,
+        submit: () => run(confirmed),
+      });
+    }
+    return question;
+  }
+
+  /** `run` endet erst mit dem Auftrag. Dass etwas passiert, soll gleich zu sehen sein. */
+  async _continueEncryption(run) {
+    const { migration } = this._encryption ?? {};
+    if (migration) this.showMigration({ ...migration, running: true, done: 0, total: 0, error: null, ask: null });
+    await this.handleSync(run);
+  }
+
+  async _reachServer() {
+    try {
+      await this._ensureConnected();
+      return true;
+    } catch (error) {
+      await dialogService.error({ title: 'Server not reachable', message: error.message || String(error) });
+      return false;
+    }
   }
 
   _unlock() {
@@ -724,20 +862,22 @@ export class App {
 
   // Das Ergebnis steht in der Fußzeile. Die offene Notiz und die Liste aktualisiert der Listener für
   // 'notes-synced', den das Backend nach jedem Lauf auslöst.
-  async handleSync() {
+  async handleSync(run = () => noteService.sync()) {
     this.syncState.busy = true;
     this.renderSyncState();
     try {
       // Online mode but the client was dropped (e.g. server down at startup): reconnect first,
       // so a success really means the server was reached.
       if (this.online) await this._ensureConnected();
-      await noteService.sync();
+      const outcome = await run();
+      // Es läuft schon einer. Fertig ist er mit 'notes-synced', und das kann auch schon da gewesen sein.
+      if (outcome === 'busy') return;
+      if (outcome === 'offline' && this.online) throw new Error('Not connected to server');
+      this.syncState.busy = false;
+      this.renderSyncState();
     } catch (error) {
       console.error('Sync failed:', error);
       this._syncFinished(error.message || String(error));
-    } finally {
-      this.syncState.busy = false;
-      this.renderSyncState();
     }
   }
 
