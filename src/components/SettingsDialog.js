@@ -98,7 +98,7 @@ export class SettingsDialog {
     this._stored = NO_TARGET; // das gespeicherte Ziel, nie das getippte
     this._offline = true;
     this._syncError = null;
-    this._connecting = false;
+    this.connecting = false;
     this._problem = null; // was dem Verbinden im Weg steht, bis zur nächsten Eingabe: [Überschrift, Text]
     this._saving = Promise.resolve();
     this._pendingUpdateVersion = null;
@@ -325,7 +325,7 @@ export class SettingsDialog {
   }
 
   async _refreshState() {
-    if (this._connecting) return;
+    if (this.connecting) return;
     if (this._problem) return this._showState(...this._problem);
     const typed = targetArgs(this._typedTarget());
     const stored = targetArgs({ ...this._stored, url: withoutSlash(this._stored.url) });
@@ -342,7 +342,7 @@ export class SettingsDialog {
       this._showState('The last sync failed', connectionErrorText(this._syncError));
     } else {
       const connected = await tauri.isConnected().catch(() => false);
-      if (!this._connecting) this._showState(connected ? 'Connected' : 'Not connected', APPLY_HINT);
+      if (!this.connecting) this._showState(connected ? 'Connected' : 'Not connected', APPLY_HINT);
     }
   }
 
@@ -399,7 +399,7 @@ export class SettingsDialog {
   }
 
   _setConnecting(connecting) {
-    this._connecting = connecting;
+    this.connecting = connecting;
     this.connectionFields.disabled = connecting;
     // Ein gesperrter Knopf verliert den Fokus. Zurück nur, wenn ihn inzwischen nichts anderes hat
     if (!connecting && document.activeElement === document.body) this.connectBtn.focus();

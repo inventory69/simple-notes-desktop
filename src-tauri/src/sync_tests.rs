@@ -1921,6 +1921,22 @@ async fn local_folders_from_before_the_offline_mode_stay_local() {
 }
 
 #[tokio::test]
+async fn a_late_connection_does_not_replace_a_new_target() {
+    let server = Server::start().await;
+    let a = Device::offline(&server);
+    let saved = || crate::is_saved_target(a.app.handle(), &a.client).unwrap();
+    assert!(!saved());
+    a.set_setting("server_url", format!("{}/", server.http.uri()));
+    a.set_setting("sync_folder", "");
+    assert!(saved());
+    a.set_setting("sync_folder", "other");
+    assert!(!saved());
+    a.set_setting("sync_folder", "notes");
+    a.set_setting("server_url", "http://localhost:1");
+    assert!(!saved());
+}
+
+#[tokio::test]
 async fn syncing_a_folder_again_takes_newer_notes_without_a_conflict() {
     let (server, a, b, unchanged) = shared_note(Some("Work")).await;
     let edited = a.write("Edited", Some("Work")).await;

@@ -85,7 +85,6 @@ export class App {
     // garantiert vor dem Hintergrund-Connect weiter unten, der das Event irgendwann
     // emittieren kann.
     listen('notes-synced', async ({ payload: error }) => {
-      noteService.firstSyncPending = false;
       this._syncFinished(error);
       this.refreshSyncBlocked();
       await noteService.reload();
@@ -94,7 +93,7 @@ export class App {
 
     // Lokalen Online/Offline-Status prüfen und Haupt-UI SOFORT zeigen — local_store-Reads
     // sind unmittelbar, kein Netzwerk. Der eigentliche Server-Connect (Netzwerk-Roundtrip,
-    // bis zu 30s Timeout) läuft dahinter im Hintergrund weiter (siehe _backgroundConnect).
+    // bis zu 30s Timeout) läuft dahinter im Hintergrund weiter (siehe reconnect).
     await this.checkAutoConnect();
 
     // Post-Update "What's new"-Teaser (alle Plattformen, kein Netzwerk) — unabhängig vom
@@ -319,7 +318,10 @@ export class App {
       this.renderSyncState();
       if (!this.localFoldersHint.hidden) this.checkLocalFolders(); // über das Menü eines Ordners geändert
     });
-    setInterval(() => this.renderSyncState(), 60000);
+    setInterval(() => {
+      this.renderSyncState();
+      this.reconnect();
+    }, 60000);
 
     // F1: Global keyboard shortcuts
     document.addEventListener('keydown', (e) => {
@@ -390,6 +392,10 @@ export class App {
     if (!error) {
       this.syncState.at = Date.now();
       localStorage.setItem(LAST_SYNC_KEY, String(this.syncState.at));
+    }
+    if (noteService.firstSyncPending) {
+      noteService.firstSyncPending = false;
+      noteService.notify(); // sonst steht in der leeren Liste weiter „Syncing…"
     }
     this.renderSyncState();
     this.settingsDialog.refresh(this.syncState.error);
@@ -481,26 +487,23 @@ export class App {
     // local_store ist die sofortige Quelle der Wahrheit (local-first seit v0.9.0).
     await this.handleConnected();
 
-    // Online mode: best-effort connect with saved credentials, als Fire-and-Forget im
-    // Hintergrund. Fehlerbehandlung bleibt wie zuvor rein informativ (console.log),
-    // kein blockierender Dialog — die UI ist zu diesem Zeitpunkt bereits sichtbar.
-    if (online) this._backgroundConnect(settings);
+    // Nicht awaiten, die UI ist schon sichtbar. Fehler stehen in der Fußzeile.
+    this.reconnect();
   }
 
-  // Netzwerk-Connect + ggf. Hintergrund-Sync, entkoppelt von der UI-Anzeige (checkAutoConnect
-  // wartet NICHT auf dieses Promise). Fehler werden nur geloggt, kein Dialog — ein
-  // Verbindungsfehlschlag beim Start bedeutet nur, dass Sync noch nicht live ist; der
-  // Sync-Button bleibt sichtbar und ein manueller/periodischer Sync kann es später erneut
-  // versuchen.
-  async _backgroundConnect(settings) {
+  /**
+   * Ohne Verbindung synchronisiert das Backend im Hintergrund nicht. Läuft beim Start und dann jede Minute,
+   * falls der Server da noch nicht erreichbar war (Autostart vor dem WLAN).
+   */
+  async reconnect() {
+    // Während in den Einstellungen verbunden wird, sind die gespeicherten Daten vielleicht erst halb die neuen
+    if (!this.online || this.syncState.busy || this.settingsDialog.connecting) return;
     try {
-      const credentials = await tauri.getCredentials();
-      if (credentials) {
-        await tauri.connect(credentials.url, credentials.username, credentials.password, settings.sync_folder || null);
-      }
+      await this._ensureConnected();
     } catch (error) {
-      console.log('Auto-connect failed:', error);
-      this._syncFinished(error.message || String(error));
+      console.log('Not connected:', error);
+      // Inzwischen von anderer Stelle verbunden: dann gilt deren Ergebnis
+      if (this.online && !(await tauri.isConnected())) this._syncFinished(error.message || String(error));
     }
   }
 

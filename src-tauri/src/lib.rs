@@ -107,6 +107,11 @@ async fn connect(
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
     e2ee::check_connection(&client, &app, markdown_export_enabled(&app)).await?;
 
+    // Hat der Nutzer inzwischen ein anderes Ziel gewählt, darf ein später Versuch es nicht ersetzen.
+    if !is_saved_target(&app, &client)? {
+        return Ok(false);
+    }
+
     let _ = get_or_create_device_id(&app, &device_id_state)?;
     *lock_recover(&state.0) = Some(client);
     // Sofort synchronisieren (nicht erst nach Debounce), damit die Liste gleich aktuell ist.
@@ -1279,6 +1284,12 @@ async fn md_mirror_exists(
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
     client.md_mirror_exists().await
+}
+
+/// Gleicher Server und gleicher Ordner wie gespeichert?
+fn is_saved_target(app: &AppHandle<impl Runtime>, client: &WebDavClient) -> Result<bool> {
+    let saved = configured_target(app)?;
+    Ok(saved.is_some_and(|c| c.e2ee_marker_url() == client.e2ee_marker_url()))
 }
 
 /// Client für das gespeicherte Ziel, nur für seine URLs. Geht auch ohne Verbindung.
