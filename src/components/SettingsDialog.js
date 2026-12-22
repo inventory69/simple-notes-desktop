@@ -3,7 +3,7 @@ import { dialogService } from '../services/DialogService.js';
 import noteService from '../services/noteService.js';
 import * as tauri from '../services/tauri.js';
 import { describeEncryption } from '../utils/encryption.js';
-import { connectionErrorText } from '../utils/errorText.js';
+import { errorText } from '../utils/errorText.js';
 import { menuIsOpen } from '../utils/menu.js';
 import { NOTE_COLORS, tint } from '../utils/noteColors.js';
 import { MODE_BY_ID, THEME_IDS, THEMES } from '../utils/themes.js';
@@ -284,7 +284,7 @@ export class SettingsDialog {
       // Im Speicher des Backends steht der neue Wert trotzdem
       await dialogService.error({
         title: 'Setting not saved',
-        message: `It applies until you close the app. ${error.message || error}`,
+        message: `${errorText(error)} The change applies until you close the app.`,
       });
     }
     try {
@@ -339,7 +339,7 @@ export class SettingsDialog {
     } else if (this._syncError?.startsWith('Sync paused')) {
       this._showState('Sync is paused', 'See Encryption below'); // dort steht der Grund mit dem Knopf dazu
     } else if (this._syncError) {
-      this._showState('The last sync failed', connectionErrorText(this._syncError));
+      this._showState('The last sync failed', errorText(this._syncError));
     } else {
       const connected = await tauri.isConnected().catch(() => false);
       if (!this.connecting) this._showState(connected ? 'Connected' : 'Not connected', APPLY_HINT);
@@ -390,7 +390,7 @@ export class SettingsDialog {
       await this.onReconnectCallback?.({ online: true, switched });
     } catch (error) {
       console.error('Failed to connect:', error);
-      this._problem = ['Could not connect', `${connectionErrorText(error)} Nothing was changed.`];
+      this._problem = ['Could not connect', `${errorText(error)} Nothing was changed.`];
     } finally {
       this._setConnecting(false);
       this._refreshState();

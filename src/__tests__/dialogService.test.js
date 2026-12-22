@@ -88,7 +88,7 @@ describe('dialogs', () => {
 
     input().value = ' wrong ';
     ok().click();
-    await vi.waitFor(() => expect(error()).toBe('Wrong passphrase'));
+    await vi.waitFor(() => expect(error()).toBe('Wrong passphrase.'));
     expect(submit).toHaveBeenCalledWith(' wrong ');
     expect(dialogService.isOpen).toBe(true);
     expect(ok().disabled).toBe(false);

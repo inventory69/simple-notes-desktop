@@ -1,3 +1,4 @@
+import { errorText } from '../utils/errorText.js';
 import { isValid } from '../utils/folderName.js';
 import { icon } from '../utils/icons.js';
 
@@ -117,7 +118,7 @@ class DialogService {
           finish(result ?? true);
         } catch (reason) {
           setBusy(false);
-          error.textContent = reason?.message || String(reason);
+          error.textContent = errorText(reason);
           (input ?? okBtn).focus(); // der gesperrte Knopf hatte den Fokus verloren
         }
       });
@@ -169,9 +170,9 @@ class DialogService {
     return done;
   }
 
-  /** Meldung mit einem Knopf. */
+  /** Meldung mit einem Knopf. `message`: eigener Satz oder ein Fehler vom Backend. */
   error({ title = 'That did not work', message }) {
-    return this._ask({ title, message, ok: 'OK', cancel: null });
+    return this._ask({ title, message: errorText(message), ok: 'OK', cancel: null });
   }
 
   confirmDeletion(count = 1) {
@@ -211,7 +212,7 @@ class DialogService {
       submit: () => {
         const value = input.value.trim();
         if (!value) throw new Error('Enter a name.');
-        if (!isValid(value)) throw new Error('These characters are not allowed: / \\ : * ? " < > |');
+        if (!isValid(value)) throw new Error('The characters / \\ : * ? " < > | are not allowed.');
         if (value !== name && taken.some((other) => other.toLowerCase() === value.toLowerCase())) {
           throw new Error('There is already a folder with this name.');
         }

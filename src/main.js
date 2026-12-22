@@ -9,7 +9,7 @@ import { dialogService } from './services/DialogService.js';
 import noteService from './services/noteService.js';
 import * as tauri from './services/tauri.js';
 import { encryptionWarning } from './utils/encryption.js';
-import { connectionErrorText } from './utils/errorText.js';
+import { errorText } from './utils/errorText.js';
 import { createFolder } from './utils/folderMenu.js';
 import { fillIcons, icon } from './utils/icons.js';
 import { closeMenu, openMenu, openPop } from './utils/menu.js';
@@ -416,7 +416,7 @@ export class App {
         'Your notes are saved on this computer. They sync again once the question about encryption is answered.',
       ];
     }
-    if (error) return ['cloudwarn', 'Sync failed', 'The last sync failed', `${connectionErrorText(error)} ${last}`];
+    if (error) return ['cloudwarn', 'Sync failed', 'The last sync failed', `${errorText(error)} ${last}`];
     if (open > 0) {
       const notes = open === 1 ? '1 note' : `${open} notes`;
       return [

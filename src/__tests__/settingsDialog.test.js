@@ -229,7 +229,10 @@ describe('settings', () => {
       toggle('autosave-checkbox');
       await vi.waitFor(() =>
         expect(dialogService.error).toHaveBeenCalledWith(
-          expect.objectContaining({ title: 'Setting not saved', message: expect.stringContaining('disk full') }),
+          expect.objectContaining({
+            title: 'Setting not saved',
+            message: expect.stringContaining('cannot write to its data folder'),
+          }),
         ),
       );
       toggle('autostart-checkbox');

@@ -27,6 +27,7 @@ import {
   toggle,
   withoutBlank,
 } from '../utils/checklistNesting.js';
+import { errorText } from '../utils/errorText.js';
 import { pickFolder } from '../utils/folderMenu.js';
 import { icon } from '../utils/icons.js';
 import { computeImageRewrite, parseImageAlt } from '../utils/imageAltTokens.js';
@@ -128,13 +129,6 @@ const sameContent = (a, b) => {
       .map((i) => [i.id, i.text, i.isChecked, i.indentationLevel ?? 0]),
   ];
   return JSON.stringify(key(a)) === JSON.stringify(key(b));
-};
-
-/** Was der Nutzer als Grund lesen soll, wenn das Speichern scheitert. */
-const saveErrorText = (error) => {
-  const text = error?.message || String(error);
-  // Linux und macOS melden 28, Windows 112
-  return /os error (28|112)\b/.test(text) ? 'The disk is full.' : text.replace(/\.?$/, '.');
 };
 
 /** Ordinal counter for `.md-img` renders, reset per `updatePreview()` call — see the `ponytail:`
@@ -1510,7 +1504,7 @@ export class NoteEditor {
       // If the note was switched before the response arrived, do NOT show an error that belongs to
       // the previous one.
       if (this.currentNote?.id === noteToSave.id) {
-        this._saveError = saveErrorText(err);
+        this._saveError = errorText(err);
         this._updateNotice();
       }
     });
@@ -1592,7 +1586,7 @@ export class NoteEditor {
       }
     } catch (error) {
       console.error('Failed to save note:', error);
-      if (this.currentNote?.id === noteToSave.id) this._saveError = saveErrorText(error);
+      if (this.currentNote?.id === noteToSave.id) this._saveError = errorText(error);
     }
     this._updateMeta();
     this._updateNotice();
