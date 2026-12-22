@@ -600,15 +600,6 @@ impl WebDavClient {
         subdirs
     }
 
-    /// Gibt alle Ordner-Namen zurück, die als physische Verzeichnisse auf dem Server existieren.
-    #[allow(dead_code)]
-    pub async fn discover_folders(&self) -> Vec<String> {
-        match self.propfind_text(&self.notes_root_url(), "1").await {
-            Ok(text) => self.extract_subdirs_from_propfind(&text),
-            Err(_) => Vec::new(),
-        }
-    }
-
     // ── Einzel-Notiz ────────────────────────────────────────────────────────────
 
     /// Lädt eine einzelne Notiz aus dem angegebenen Ordner.

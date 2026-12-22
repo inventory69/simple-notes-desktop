@@ -362,38 +362,6 @@ async fn fetch_server_notes(client: &WebDavClient) -> crate::error::Result<Serve
     Ok(server)
 }
 
-/// Menge aller Ordnernamen, die auf dem Server existieren (lowercased).
-/// Quelle: Ordner aus Notiz-Pfaden ∪ folders.json ∪ physische Verzeichnisse.
-async fn collect_server_folder_names(
-    client: &WebDavClient,
-) -> crate::error::Result<HashSet<String>> {
-    let (folders, complete): (Vec<_>, bool) = if client.encrypted() {
-        // Flaches Layout: der Ordner steht nur in der Notiz.
-        // ponytail: lädt alle Notizen einmal extra, nur nach einem Zielwechsel.
-        let server = fetch_server_notes(client).await?;
-        let folders = server.notes.into_iter().filter_map(|n| n.folder_name);
-        (folders.collect(), server.complete)
-    } else {
-        let (locations, _etags, complete) = client.list_notes_with_folders().await?;
-        let folders = locations.into_iter().filter_map(|(_id, folder)| folder);
-        (folders.collect(), complete)
-    };
-    // Ein Ordner, der hier fehlt, gilt danach für immer als nur-lokal.
-    if !complete {
-        return Err(AppError::WebDav("Not all notes could be read".to_string()));
-    }
-    let mut names: HashSet<String> = folders.iter().map(|f| f.to_lowercase()).collect();
-    for m in client.read_folders_meta().await? {
-        if !m.deleted {
-            names.insert(m.name.to_lowercase());
-        }
-    }
-    for d in client.discover_folders().await {
-        names.insert(d.to_lowercase());
-    }
-    Ok(names)
-}
-
 /// Ordner-Sync: `folders.json` per LWW mit den lokalen Ordnern mergen, fehlende
 /// Server-Verzeichnisse anlegen und nur bei Abweichung zurückschreiben.
 async fn sync_folders(client: &WebDavClient, app: &AppHandle<impl Runtime>, write_markdown: bool) {
@@ -636,14 +604,6 @@ pub async fn run_sync(
 
     // 1. Offline-Queue abarbeiten (ausstehende Löschungen + Move-Cleanups + Ordner-Tombstones)
     sync_queue::drain_sync_queue(client, app, device_id, retention_ms).await;
-
-    // 1.5 Einmalige local_only-Reconciliation (nur bei erreichbarem Server)
-    if !local_store::local_only_reconciled(app) {
-        if let Ok(server_names) = collect_server_folder_names(client).await {
-            local_store::reconcile_local_only(app, &server_names);
-        }
-        // Err → Server nicht erreichbar → Marker NICHT setzen, nächster Lauf versucht es erneut
-    }
 
     // 2. Ordner-Sync
     sync_folders(client, app, write_markdown).await;

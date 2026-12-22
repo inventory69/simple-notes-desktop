@@ -13,7 +13,6 @@ static STORE_LOCK: Mutex<()> = Mutex::new(());
 const STORE_FILE: &str = "local.json";
 const KEY_FOLDERS: &str = "folders";
 const KEY_NOTES: &str = "notes";
-const KEY_LOCAL_ONLY_RECONCILED: &str = "local_only_reconciled";
 
 fn load_folders(app: &AppHandle<impl Runtime>) -> Vec<FolderMeta> {
     let mut folders: Vec<FolderMeta> = app
@@ -159,67 +158,30 @@ pub fn migrate_from_note_cache(app: &AppHandle<impl Runtime>) {
         }
     }
     crate::sync_engine::clear_note_cache(app);
-
-    // Befund 4: reine Offline-Installation → alle Ordner als local_only markieren.
-    // upsert_folder nimmt intern den STORE_LOCK; kein Deadlock da wir ihn oben bereits freigegeben haben.
-    let offline_mode = app
-        .store("settings.json")
-        .ok()
-        .and_then(|s| s.get("offline_mode"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let has_credentials = app
-        .store("settings.json")
-        .ok()
-        .and_then(|s| s.get("server_url"))
-        .and_then(|v| v.as_str().map(|u| !u.is_empty()))
-        .unwrap_or(false);
-    if offline_mode || !has_credentials {
-        for folder in active_folders(app) {
-            upsert_folder(app, &folder.name, folder.color, false, true);
-        }
-    }
 }
 
-/// true, sobald die einmalige Server-Präsenz-Reconciliation gelaufen ist.
-pub fn local_only_reconciled(app: &AppHandle<impl Runtime>) -> bool {
-    app.store(STORE_FILE)
-        .ok()
-        .and_then(|s| s.get(KEY_LOCAL_ONLY_RECONCILED))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-}
-
-fn set_local_only_reconciled(app: &AppHandle<impl Runtime>) {
-    if let Ok(store) = app.store(STORE_FILE) {
-        store.set(KEY_LOCAL_ONLY_RECONCILED, serde_json::json!(true));
-        let _ = store.save();
+/// Einmaliger Umstieg von einer Version vor v0.9.0: `offline_mode` fehlt in den Einstellungen.
+/// Ein Server war eingerichtet → online lassen, sonst wäre die Notizliste nach dem Update leer.
+/// Damals standen in `local.json` nur Ordner, die auf diesem Gerät bleiben sollten, noch ohne
+/// Kennzeichen. Danach setzt `local_only` nur noch der Nutzer: Fehlt ein Ordner auf dem Server,
+/// kann er auch einfach noch nicht hochgeladen sein.
+pub fn migrate_to_offline_mode(app: &AppHandle<impl Runtime>) {
+    let Ok(settings) = app.store("settings.json") else {
+        return;
+    };
+    if settings.get("offline_mode").is_some() {
+        return;
     }
-}
-
-/// Einmalige Reconciliation des `local_only`-Flags anhand der tatsächlichen Server-Präsenz.
-/// Ein Ordner ist local-only ⇔ er existiert NICHT auf dem Server.
-/// - v0.8.0-Upgrader: keiner ihrer (local-only) Ordner ist am Server → alle korrekt `true`.
-/// - Dev/Mixed: synchronisierte Ordner sind am Server → `false` (heilt das WLAN-Badge);
-///   echte local-only-Ordner nicht am Server → `true`.
-///
-/// `server_names` MUSS lowercased sein. Setzt anschließend den Marker.
-// ponytail: ein synchronisierter Ordner, der offline angelegt und noch nicht hochgeladen wurde,
-// wird einmalig fälschlich als local-only markiert — korrigierbar via set_folder_local_only(false).
-pub fn reconcile_local_only(
-    app: &AppHandle<impl Runtime>,
-    server_names: &std::collections::HashSet<String>,
-) {
-    let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut folders = load_folders(app);
-    for f in folders.iter_mut() {
-        if f.deleted {
-            continue;
-        }
-        f.local_only = !server_names.contains(&f.name.to_lowercase());
+    {
+        let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut folders = load_folders(app);
+        // Auch gelöschte: ihr Grabstein darf keinen gleichnamigen Ordner auf dem Server treffen.
+        folders.iter_mut().for_each(|f| f.local_only = true);
+        save_folders(app, &folders);
     }
-    save_folders(app, &folders);
-    set_local_only_reconciled(app);
+    let online = settings.get("server_url").is_some();
+    settings.set("offline_mode", serde_json::json!(!online));
+    let _ = settings.save();
 }
 
 /// Farbe eines lokalen Ordners setzen.
@@ -405,15 +367,6 @@ pub fn clear_all_notes(app: &AppHandle<impl Runtime>) {
 pub fn clear_all_folders(app: &AppHandle<impl Runtime>) {
     let _g = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     save_folders(app, &Vec::new());
-}
-
-/// Reconcile-Marker zurücksetzen, damit das local_only-Flag nach einem Zielwechsel ohne Mitnehmen
-/// neu anhand der Server-Präsenz des neuen Ziels bestimmt wird (nächster run_sync).
-pub fn reset_local_only_reconciled(app: &AppHandle<impl Runtime>) {
-    if let Ok(store) = app.store(STORE_FILE) {
-        store.delete(KEY_LOCAL_ONLY_RECONCILED);
-        let _ = store.save();
-    }
 }
 
 /// Zählt nicht-synchronisierte Notizen für den Remote-Ziel-Wechsel-Dialog.

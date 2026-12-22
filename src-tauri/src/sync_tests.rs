@@ -229,14 +229,24 @@ impl Drop for Device {
 }
 
 impl Device {
-    /// Verbunden wie nach `connect`: Verzeichnisse angelegt, erster Sync gelaufen. Der ist
-    /// Voraussetzung für Ordner-Tests, `reconcile_local_only` läuft nur dort.
+    /// Verbunden wie nach `connect`: Verzeichnisse angelegt, erster Sync gelaufen.
     async fn connected_to(server: &Server) -> Self {
         Self::connected_with(server, None).await
     }
 
     /// `key`: Masterkey, den dieses Gerät für den verschlüsselten Ordner schon gespeichert hat.
     async fn connected_with(server: &Server, key: Option<&[u8]>) -> Self {
+        let device = Self::offline(server);
+        if let Some(key) = key {
+            let marker_url = device.client.e2ee_marker_url();
+            e2ee::save_key(device.app.handle(), &marker_url, key).unwrap();
+        }
+        device.connect().await;
+        device
+    }
+
+    /// Frisch installiert, noch ohne einen Request an den Server.
+    fn offline(server: &Server) -> Self {
         let dir = std::env::temp_dir().join(format!("simple-notes-test-{}", uuid::Uuid::new_v4()));
         let mut ctx = mock_context(noop_assets());
         // Tauri hängt den Identifier an den Datenordner des Nutzers. `Path::join` mit einem
@@ -250,15 +260,20 @@ impl Device {
         app.manage(WebDavState(Mutex::new(Some(client.clone()))));
         app.manage(DeviceIdState(Mutex::new(None)));
         app.manage(SyncLockState(tokio::sync::Mutex::new(())));
-        if let Some(key) = key {
-            e2ee::save_key(app.handle(), &client.e2ee_marker_url(), key).unwrap();
-        }
-        e2ee::check_connection(&client, app.handle(), false)
+        Self { app, client, dir }
+    }
+
+    /// Was beim Start der App mit den gespeicherten Daten passiert.
+    fn start(&self) {
+        local_store::migrate_from_note_cache(self.app.handle());
+        local_store::migrate_to_offline_mode(self.app.handle());
+    }
+
+    async fn connect(&self) {
+        e2ee::check_connection(&self.client, self.app.handle(), false)
             .await
             .unwrap();
-        let device = Self { app, client, dir };
-        device.sync().await;
-        device
+        self.sync().await;
     }
 
     fn handle(&self) -> AppHandle<MockRuntime> {
@@ -299,6 +314,13 @@ impl Device {
     async fn create_folder(&self, name: &str, local_only: bool) {
         tick();
         crate::create_folder(name.to_string(), None, local_only, self.handle())
+            .await
+            .unwrap();
+    }
+
+    async fn set_folder_local_only(&self, name: &str, local_only: bool) {
+        tick();
+        crate::set_folder_local_only(name.to_string(), local_only, false, self.handle())
             .await
             .unwrap();
     }
@@ -1776,19 +1798,6 @@ async fn notes_that_do_not_decrypt_are_counted_and_logged_once() {
 }
 
 #[tokio::test]
-async fn a_new_encrypted_target_keeps_folders_known_only_from_its_notes() {
-    let (server, desktop, phone, id) = joined_desktop().await;
-    let remote = phone.get(&id);
-    assert_eq!(remote.folder_name.as_deref(), Some("Work"));
-    server.dav().files.remove("/notes-e2ee/folders.json");
-    local_store::reset_local_only_reconciled(desktop.app.handle());
-    desktop.sync().await;
-    let folders = local_store::active_folders(desktop.app.handle());
-    assert!(folders.iter().all(|f| !f.local_only), "{folders:?}");
-    assert_eq!(desktop.get(&id).sync_status, SyncStatus::Synced);
-}
-
-#[tokio::test]
 async fn turning_on_markdown_uploads_nothing_into_an_encrypted_folder() {
     let (plain_server, plain, _b, id) = shared_note(None).await;
     let (server, encrypted, _phone, encrypted_id) = joined_desktop().await;
@@ -1857,18 +1866,83 @@ async fn notes_taken_along_to_an_empty_target_keep_their_folders() {
     assert!(!server.dav().files.keys().any(|k| k.contains(&private)));
 }
 
+// ── Ordner, die nur auf diesem Gerät bleiben ─────────────────────────────────
+
 #[tokio::test]
-async fn an_incomplete_listing_never_makes_a_folder_local_only() {
+async fn folders_made_before_the_first_connection_reach_the_server() {
+    let server = Server::start().await;
+    let a = Device::offline(&server);
+    a.start();
+    a.create_folder("Work", false).await;
+    a.create_folder("Private", true).await;
+    let work = a.write("Plan", Some("Work")).await;
+    let private = a.write("Secret", Some("Private")).await;
+    a.start();
+    a.connect().await;
+
+    assert_eq!(server.notes(), [format!("/notes/Work/{work}.json")]);
+    assert_eq!(a.get(&work).sync_status, SyncStatus::Synced);
+    assert_eq!(a.get(&private).sync_status, SyncStatus::LocalOnly);
+    assert!(!server.dav().requests.iter().any(|r| r.contains("Private")));
+}
+
+#[tokio::test]
+async fn restarting_in_offline_mode_keeps_synced_folders_synced() {
     let (server, a, _b, id) = shared_note(Some("Work")).await;
-    local_store::reset_local_only_reconciled(a.app.handle());
-    server.fail("PROPFIND /notes/Work/", 500);
+    a.set_setting("server_url", server.http.uri());
+    a.set_setting("offline_mode", true);
+    a.start();
+    a.edit(&id, "written offline").await;
     a.sync().await;
-    assert!(!local_store::local_only_reconciled(a.app.handle()));
-    server.recover();
-    a.sync().await;
-    assert!(local_store::local_only_reconciled(a.app.handle()));
-    assert!(!local_store::is_local_only(a.app.handle(), Some("Work")));
+
     assert_eq!(a.get(&id).sync_status, SyncStatus::Synced);
+    let path = format!("/notes/Work/{id}.json");
+    assert_eq!(server.note_at(&path).content, "written offline");
+}
+
+/// In v0.8.0 stand in `local.json` nur, was auf dem Gerät bleiben sollte, noch ohne Kennzeichen.
+#[tokio::test]
+async fn local_folders_from_before_the_offline_mode_stay_local() {
+    let server = Server::start().await;
+    let a = Device::offline(&server);
+    a.set_setting("server_url", server.http.uri());
+    a.create_folder("Private", false).await;
+    a.write("Secret", Some("Private")).await;
+    a.start();
+    a.connect().await;
+
+    assert_eq!(server.notes(), Vec::<String>::new());
+    let settings = a.app.handle().store("settings.json").unwrap();
+    assert_eq!(settings.get("offline_mode"), Some(false.into()));
+    // Einmalig: neue Ordner sind davon nicht betroffen.
+    a.create_folder("Work", false).await;
+    a.start();
+    assert!(!local_store::is_local_only(a.app.handle(), Some("Work")));
+}
+
+#[tokio::test]
+async fn syncing_a_folder_again_takes_newer_notes_without_a_conflict() {
+    let (server, a, b, unchanged) = shared_note(Some("Work")).await;
+    let edited = a.write("Edited", Some("Work")).await;
+    let gone = a.write("Gone", Some("Work")).await;
+    a.sync().await;
+    b.sync().await;
+    a.set_folder_local_only("Work", true).await;
+    a.edit(&edited, "from a").await;
+    b.edit(&unchanged, "from b").await;
+    b.edit(&edited, "from b").await;
+    b.sync().await;
+    let gone_path = format!("/notes/Work/{gone}.json");
+    server.dav().files.remove(&gone_path);
+
+    a.set_folder_local_only("Work", false).await;
+    a.sync().await;
+    assert_eq!(a.get(&unchanged).content, "from b");
+    assert_eq!(a.get(&unchanged).sync_status, SyncStatus::Synced);
+    // Auf beiden Seiten geändert: entscheidet der Nutzer.
+    assert_eq!(a.get(&edited).content, "from a");
+    assert_eq!(a.get(&edited).sync_status, SyncStatus::Conflict);
+    assert_eq!(server.note_at(&gone_path).content, "Gone text");
 }
 
 // ── Gemeinsamer Text ─────────────────────────────────────────────────────────

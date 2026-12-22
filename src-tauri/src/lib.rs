@@ -1065,8 +1065,14 @@ async fn set_folder_local_only<R: Runtime>(
                 && note.trashed_at.is_none()
             {
                 let mut n = note;
-                n.updated_at = now;
-                n.sync_status = SyncStatus::Pending;
+                if n.sync_status == SyncStatus::Synced {
+                    // Seit dem letzten Abgleich hier nicht geändert: Eine neuere Fassung vom Server
+                    // gewinnt dann ohne Konflikt, fehlt sie dort, wird diese hochgeladen.
+                    n.sync_status = SyncStatus::LocalOnly;
+                } else {
+                    n.updated_at = now;
+                    n.sync_status = SyncStatus::Pending;
+                }
                 local_store::put_note(&app, &n);
             }
         }
@@ -1187,8 +1193,6 @@ async fn count_unsynced(app: AppHandle) -> Result<UnsyncedCounts> {
 /// "Notizen mitnehmen": alle Notizen außer offenen Konflikten auf PENDING zurücksetzen. Der
 /// Frontend-Aufrufer verbindet danach mit dem neuen Ziel (`connect`), was einen normalen Merge-Sync
 /// anstößt — nichts wird hier gelöscht oder heruntergeladen.
-/// Den local_only-Reconcile-Marker nicht löschen: Der neue Server kennt die Ordner noch nicht, sie
-/// gälten alle als nur-lokal und kämen nie dort an.
 #[tauri::command]
 async fn migrate_to_new_target<R: Runtime>(app: AppHandle<R>) -> Result<()> {
     local_store::queue_upload(&app, |_| true)?;
@@ -1248,7 +1252,6 @@ async fn replace_with_new_target<R: Runtime>(
 
     local_store::clear_all_notes(&app);
     local_store::clear_all_folders(&app);
-    local_store::reset_local_only_reconciled(&app);
     sync_queue::clear_all(&app);
     sync_engine::clear_bases(&app);
     if let Some(unlocked) = unlocked {
@@ -1556,18 +1559,7 @@ pub fn run() {
         .setup(move |app| {
             // Einmalige Migration: note_cache → local_store
             local_store::migrate_from_note_cache(app.handle());
-
-            // Einmalige Migration: Upgrade von einer Version ohne Offline-Modus.
-            // Fehlt der offline_mode-Key, aber Credentials sind vorhanden, war der Nutzer
-            // vorher online → online lassen (sonst erscheint die Notizliste nach dem Update leer).
-            if let Ok(store) = app.handle().store("settings.json") {
-                let has_offline_key = store.get("offline_mode").is_some();
-                let has_credentials = store.get("server_url").is_some();
-                if !has_offline_key && has_credentials {
-                    store.set("offline_mode", serde_json::json!(false));
-                    let _ = store.save();
-                }
-            }
+            local_store::migrate_to_offline_mode(app.handle());
 
             // Hintergrund-Sync starten
             scheduler::spawn(app.handle().clone(), notify.clone());
