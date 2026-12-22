@@ -477,7 +477,12 @@ impl WebDavClient {
         let _ = to.set_username("");
         let _ = to.set_password(None);
         let to = to.as_str().trim_end_matches('/');
-        let place = asked.strip_prefix(&self.base_url).unwrap_or(asked);
+        // `asked` kann schon normalisiert sein (`Response::url`), die Adresse aus den Einstellungen nicht.
+        let base = Url::parse(&self.base_url).map_or(self.base_url.clone(), String::from);
+        let place = [self.base_url.as_str(), base.trim_end_matches('/')]
+            .iter()
+            .find_map(|base| asked.strip_prefix(base))
+            .unwrap_or(asked);
         Err(match to.strip_suffix(place.trim_end_matches('/')) {
             Some(base) => AppError::Redirected(base.to_string()),
             None => AppError::RedirectedToPage(to.to_string()),
@@ -1335,7 +1340,13 @@ impl StrictClient {
             return Ok(response);
         }
         let location = response.headers().get("location");
-        let target = location.map(|l| format!(" to {}", String::from_utf8_lossy(l.as_bytes())));
+        let location = location.map(|l| String::from_utf8_lossy(l.as_bytes()));
+        if let (true, Some(to)) = (status.is_redirection(), &location) {
+            if let Ok(to) = response.url().join(to) {
+                self.0.ensure_same_server(response.url().as_str(), &to)?;
+            }
+        }
+        let target = location.map(|to| format!(" to {to}"));
         Err(match status {
             StatusCode::NOT_FOUND => AppError::FolderNotFound(what.to_string()),
             StatusCode::UNAUTHORIZED => AppError::InvalidCredentials,
@@ -3003,12 +3014,36 @@ mod tests {
         }
     }
 
+    /// Genannt wird die Adresse für die Einstellungen, nicht die der einzelnen Datei.
+    #[tokio::test]
+    async fn test_strict_redirect_names_the_server() {
+        let id = "bdcd3b2f-1aaa-4276-a4e6-23f23806b1e4";
+        let to = format!("https://new.example/notes/{id}.json");
+        let moved = ResponseTemplate::new(302).insert_header("Location", to.as_str());
+        let (_server, client) = strict_against(moved).await;
+        let plain = client.0.strict_plain().unwrap();
+        let file = File::Note(None, id.to_string());
+        let error = plain.write(&file, Vec::new()).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The server redirects to https://new.example."
+        );
+    }
+
     #[tokio::test]
     async fn test_strict_errors_name_the_cause() {
         let moved = ResponseTemplate::new(301).insert_header("Location", "https://new.example/");
         let (_server, client) = strict_against(moved).await;
+        assert!(matches!(
+            client.marker().await,
+            Err(AppError::RedirectedToPage(to)) if to == "https://new.example"
+        ));
+
+        // Auf demselben Server ist die Adresse in den Einstellungen nicht das Problem.
+        let moved = ResponseTemplate::new(301).insert_header("Location", "/login");
+        let (_server, client) = strict_against(moved).await;
         let error = client.marker().await.unwrap_err().to_string();
-        assert!(error.contains("301") && error.contains("https://new.example/"));
+        assert!(error.contains("301") && error.contains("/login"));
 
         let (_server, client) = strict_against(ResponseTemplate::new(401)).await;
         assert!(matches!(
