@@ -39,7 +39,7 @@ vi.mock('marked', () => ({
 }));
 vi.mock('../services/tauri.js');
 vi.mock('../services/noteService.js', () => ({
-  default: { subscribe: vi.fn(() => vi.fn()), notify: vi.fn() },
+  default: { subscribe: vi.fn(() => vi.fn()), notify: vi.fn(), updateNoteLocally: vi.fn() },
   editedAt: (note) => note.updatedAt,
 }));
 vi.mock('../services/DialogService.js', () => ({
