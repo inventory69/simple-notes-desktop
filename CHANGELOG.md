@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Moving a note on one device and changing it on another no longer loses one of the changes ([1b1dc76](https://github.com/inventory69/simple-notes-desktop/commit/1b1dc769893e363f36021598c848571dbba3bb44))
   - If both happened before the devices synced, the note becomes a conflict and you decide
+- Permanently deleting a note no longer deletes a change from another device that this app had not seen yet ([d09b36e](https://github.com/inventory69/simple-notes-desktop/commit/d09b36ef8b235e4648d3379fb14ad58647127fb6))
+  - The note comes back with that change; if the server cannot be checked, the deletion waits for the next sync
 - Folders no longer stop syncing on their own ([396fe37](https://github.com/inventory69/simple-notes-desktop/commit/396fe37713bc23b4f9273b589eeedba2741573f5), [3589c5c](https://github.com/inventory69/simple-notes-desktop/commit/3589c5c59f72da660f118ef0d2a28186972cf7dc))
   - Every start in offline mode marked all folders as local-only, and so did the first connection to a server; their notes never arrived there although the sync was reported as successful
   - Whether a folder was meant to stay local cannot be told apart afterwards, so the app asks once and offers to sync these folders
@@ -57,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Every transfer was cut off after 30 seconds, so such a picture failed again with every sync; the time limit now grows with its size
 - "Take notes along" to another server or sync folder also uploads the notes in folders ([3fd8d1c](https://github.com/inventory69/simple-notes-desktop/commit/3fd8d1cc1d0a99b20b1e54ac6aabbf0d200eca1f))
 - Notes in folders with an "&" in the name are synced on every server ([aadfc39](https://github.com/inventory69/simple-notes-desktop/commit/aadfc39eed3551fd81cf0751013a874d552528f2))
+- Folder names with umlauts are treated like in the Android app ([ff18e17](https://github.com/inventory69/simple-notes-desktop/commit/ff18e17aa9f6a0f385a973a0fe04cdbb2b1a79b2))
+  - Long names were refused here, and a folder kept only on this computer was synced if its name differed in the case of an umlaut
 - The app connects by itself once the server is reachable again after a start without it ([53ad216](https://github.com/inventory69/simple-notes-desktop/commit/53ad2165047d289b5550c92fb2dfdf710a66bade))
 - A sync that could not read the list of notes from the server is shown as failed instead of successful ([726b593](https://github.com/inventory69/simple-notes-desktop/commit/726b5935995aaf8d57afe134bc72e8eeb35fa9ad))
 - Search from the start view finds notes in all folders ([9210fd0](https://github.com/inventory69/simple-notes-desktop/commit/9210fd0fa602cb79fa1546e4ba335a1a63fdf91a))
