@@ -1599,7 +1599,7 @@ pub fn run() {
                 .item(&quit_item)
                 .build()?;
 
-            let icon_bytes = include_bytes!("../icons/32x32.png");
+            let icon_bytes = include_bytes!("../icons/tray.png");
             let icon = tauri::image::Image::from_bytes(icon_bytes)
                 .expect("failed to load tray icon")
                 .to_owned();
