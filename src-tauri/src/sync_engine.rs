@@ -871,15 +871,16 @@ pub async fn run_sync(
     let server_assets = client.list_server_assets().await.unwrap_or_default();
     let server_asset_names: HashSet<String> =
         server_assets.iter().map(|(n, _)| n.clone()).collect();
-    // Inkl. Trash/Archiv, eine getrashte Notiz behält ihr Bild. Nicht aus local-only-Ordnern: Was
-    // dort liegt, verlässt das Gerät nicht. Beim Aufräumen (Schritt 7) zählen sie weiter mit.
+    // Inkl. Trash/Archiv, eine getrashte Notiz behält ihr Bild. Ohne Notizen, die nur noch hier
+    // liegen: aus local-only-Ordnern und auf dem Server gelöschte. Beim lokalen Aufräumen
+    // (Schritt 7) zählen sie weiter mit.
     let is_local_only = |n: &Note| {
         n.folder_name
             .as_deref()
             .is_some_and(|f| local_only_set.contains(&f.to_lowercase()))
     };
     let mut synced_notes = local_store::list_notes(app);
-    synced_notes.retain(|n| !is_local_only(n));
+    synced_notes.retain(|n| !is_local_only(n) && n.sync_status != SyncStatus::DeletedOnServer);
     let referenced = crate::assets::extract_all_referenced(&synced_notes);
     let local_asset_names: HashSet<String> = crate::assets::list_local(app)
         .unwrap_or_default()
@@ -1041,7 +1042,8 @@ pub async fn run_sync(
     // Guard (Android-Parität allowRemoteSweep): kein Remote-Sweep bei leerem Notizbestand oder
     // wenn die Download-Phase Fehler hatte — sonst löscht ein kaputter Zyklus fremde Assets. Auch
     // nicht, wenn eine Notiz ungelesen blieb: sie kann auf ein Bild zeigen, das hier niemand kennt.
-    let allow_remote_sweep = listing_complete
+    // Und nicht, wenn das Listing lückenhaft oder verdächtig leer war (Sicherheitswächter 1).
+    let allow_remote_sweep = !abort_deletion
         && unreadable.is_empty()
         && !final_notes.is_empty()
         && !asset_download_had_errors;
@@ -1053,15 +1055,24 @@ pub async fn run_sync(
         .map(|(n, _)| n)
         .collect();
     let mut in_use = crate::assets::extract_all_referenced(&on_server);
+    // Auf dem Server braucht es kein Bild, das nur Notizen aus local-only-Ordnern zeigen. Hier liegt
+    // es sicher: Fehlte es oben und scheiterte der Download, ist `allow_remote_sweep` aus.
+    let mut needed_on_server = in_use.clone();
+    for n in final_notes.iter().filter(|n| !is_local_only(n)) {
+        needed_on_server.extend(crate::assets::extract_asset_names(&n.content));
+    }
     in_use.extend(referenced_final);
     let local_mtimes_final = crate::assets::list_local(app).unwrap_or_default();
-    let (local_to_delete, remote_to_delete) = crate::assets::compute_gc_targets(
-        &in_use,
-        &local_mtimes_final,
+    let grace_ms = crate::assets::GRACE_MS;
+    let (local_to_delete, _) =
+        crate::assets::compute_gc_targets(&in_use, &local_mtimes_final, &[], now, false, grace_ms);
+    let (_, remote_to_delete) = crate::assets::compute_gc_targets(
+        &needed_on_server,
+        &[],
         &server_assets,
         now,
         allow_remote_sweep,
-        crate::assets::GRACE_MS,
+        grace_ms,
     );
     for name in &local_to_delete {
         crate::assets::delete_local(app, name);

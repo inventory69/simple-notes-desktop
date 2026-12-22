@@ -2706,3 +2706,43 @@ async fn a_folder_made_local_only_trashes_its_notes_elsewhere() {
     assert!(a.get(&id).trashed_at.is_none());
     assert!(b.get(&id).trashed_at.is_some());
 }
+
+#[tokio::test]
+async fn images_of_a_folder_taken_off_the_server_are_removed_there_only() {
+    let (server, a, b, id) = shared_note(Some("Work")).await;
+    a.write("Other", None).await;
+    assets::save_asset(a.app.handle(), IMAGE, b"pixels").unwrap();
+    a.edit(&id, &format!("![x](.assets/{IMAGE})")).await;
+    a.sync().await;
+    b.sync().await;
+    let on_server = || {
+        let path = format!("/notes-assets/{IMAGE}");
+        server.dav().files.contains_key(&path)
+    };
+
+    // „Keep copies": Die Notiz auf dem Server braucht ihr Bild.
+    a.set_folder_local_only("Work", true).await;
+    a.sync().await;
+    a.sync().await;
+    assert!(on_server());
+
+    // „Remove copies"
+    crate::set_folder_local_only("Work".into(), true, true, a.handle())
+        .await
+        .unwrap();
+    a.sync().await;
+    a.sync().await;
+    assert!(!on_server());
+    assert!(assets::is_cached(a.app.handle(), IMAGE));
+
+    // Beim anderen Gerät liegt die Notiz im Papierkorb, das Bild bringt sie nicht zurück.
+    b.sync().await;
+    b.sync().await;
+    assert!(b.get(&id).trashed_at.is_some());
+    assert!(!on_server());
+    assert!(assets::is_cached(b.app.handle(), IMAGE));
+
+    crate::restore_note(id, b.handle()).await.unwrap();
+    b.sync().await;
+    assert!(on_server());
+}
