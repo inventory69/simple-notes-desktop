@@ -83,7 +83,12 @@ describe('open note', () => {
     Object.assign(noteService, { currentFolder: null, trashMode: false, archiveMode: false, unsavedId: null });
     editor = new NoteEditor();
     list = new NotesList();
-    app = Object.assign(Object.create(App.prototype), { noteEditor: editor, notesList: list });
+    app = Object.assign(Object.create(App.prototype), {
+      noteEditor: editor,
+      notesList: list,
+      noteBackBtn: $('note-back-btn'),
+      addBtn: $('add-btn'),
+    });
     list.onSelect((id) => app.openNote(id));
     editor.onClose(() => list.clearSelection());
     await noteService.reload();
@@ -234,6 +239,27 @@ describe('open note', () => {
     await vi.advanceTimersByTimeAsync(5000);
     expect(store.get('new2').title).toBe('Party');
     expect(cards().filter((id) => id === 'new2')).toHaveLength(1);
+  });
+
+  it('goes back to the list: saves, drops a blank new note, stays when saving fails', async () => {
+    const isOpen = () => !$('editor-container').classList.contains('hidden');
+    type(firstItem(), 'milk and eggs');
+    await app.closeNote();
+    expect(isOpen()).toBe(false);
+    expect(store.get('a').checklistItems[0].text).toBe('milk and eggs');
+    expect(document.activeElement.dataset.id).toBe('a');
+
+    await app.handleNew('CHECKLIST');
+    await app.closeNote();
+    expect(cards()).toEqual(['a', 'b']);
+    expect(document.activeElement).toBe($('add-btn'));
+
+    await list.selectNote('b');
+    tauri.saveNote.mockRejectedValue('IO error: No space left on device (os error 28)');
+    type(firstItem(), 'rye bread');
+    await app.closeNote();
+    expect(isOpen()).toBe(true);
+    expect(notice()).toContain('This note could not be saved');
   });
 
   it('puts a new note into the open folder', async () => {

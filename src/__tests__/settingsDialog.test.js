@@ -149,6 +149,25 @@ describe('settings', () => {
       document.removeEventListener('keydown', behind);
     });
 
+    it('goes from the page to the categories first in a narrow window', async () => {
+      window.matchMedia.mockReturnValue({ matches: true, addEventListener: vi.fn() });
+      const onPage = () => $('main-container').classList.contains('show-page');
+      const pressEscape = () =>
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await dialog.show();
+      expect(onPage()).toBe(false);
+      document.querySelector('.settings-nav-item[data-section="system"]').click();
+      expect(onPage()).toBe(true);
+      pressEscape();
+      expect(onPage()).toBe(false);
+      expect(document.activeElement.dataset.section).toBe('system');
+      await dialog.show('connection'); // aus dem Hinweis zur Synchronisation: gleich die Seite
+      expect(onPage()).toBe(true);
+      $('settings-page-back-btn').click();
+      pressEscape();
+      expect(dialog.isOpen).toBe(false);
+    });
+
     it('opens links outside of the app', async () => {
       await dialog.show('about');
       document.querySelector('[data-section="about"] a').click();

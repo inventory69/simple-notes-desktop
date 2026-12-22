@@ -501,7 +501,7 @@ body {
 .sidebar {
   width: var(--sidebar-width, 312px);
   min-width: 240px;
-  max-width: 520px;
+  max-width: min(520px, 50vw); /* sonst bleibt neben einer breit gezogenen Liste kaum Platz für die Notiz */
   flex: none;
   display: flex;
   flex-direction: column;
@@ -1060,6 +1060,7 @@ body {
   min-width: 0;
   overflow: hidden scroll; /* der Platz für den Balken bleibt, sonst rückt der Text beim Schreiben */
   scroll-padding: 56px 0 48px;
+  container-type: inline-size;
   font-size: 0.875rem;
   line-height: 1.45;
 }
@@ -1106,6 +1107,33 @@ body {
 
 .markdown-toolbar span {
   width: 10px;
+}
+
+/* Zurück-Knopf und Leiste der Einstellungen gibt es nur im schmalen Fenster */
+.bar-back {
+  display: none;
+  margin-right: auto;
+}
+
+/* Zu wenig Platz neben der Liste: Die Formatierung bekommt eine eigene Zeile */
+@container (max-width: 500px) {
+  .editor-bar {
+    flex-wrap: wrap;
+  }
+
+  .markdown-toolbar {
+    order: 1;
+    flex: 1 0 100%;
+    justify-content: space-between;
+  }
+
+  .markdown-toolbar span {
+    display: none;
+  }
+
+  .editor-bar:has(.markdown-toolbar:not(.hidden)) + .editor-page #note-notice {
+    top: 79px;
+  }
 }
 
 .editor-page {
@@ -1776,7 +1804,7 @@ body {
 
 .versions {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   margin-top: 14px;
 }
@@ -2152,6 +2180,53 @@ body {
 .theme[aria-pressed="true"] .theme-preview {
   outline: 2px solid var(--ink-ring);
   outline-offset: 2px;
+}
+
+/* ── Schmales Fenster: Liste oder Notiz, Kategorien oder Seite ─────────────────
+   Die Breite steht auch in utils/narrow.js. Eine offene Notiz füllt das Fenster, „Zurück" schließt sie. */
+
+.settings-bar {
+  display: none;
+}
+
+@media (max-width: 720px) {
+  .sidebar {
+    flex: 1;
+    width: auto;
+    max-width: none;
+  }
+
+  .editor-area {
+    margin: 0;
+    border-radius: 0;
+  }
+
+  .sidebar-resize-handle,
+  .editor-area,
+  :is(.show-settings.show-page, #main-container:not(.show-settings):has(#editor-container:not(.hidden))) > .sidebar {
+    display: none;
+  }
+
+  :is(.show-settings.show-page, #main-container:not(.show-settings):has(#editor-container:not(.hidden))) > .editor-area,
+  .settings-bar {
+    display: flex;
+  }
+
+  .bar-back {
+    display: grid;
+  }
+
+  .settings {
+    scroll-padding-top: 56px;
+  }
+
+  .settings-page {
+    padding-top: 0;
+  }
+
+  .settings-row :is(input[type="text"], input[type="password"], select) {
+    flex-basis: 100%;
+  }
 }
 
 /* Print: only #print-root (filled by NoteEditor.print()), black on white regardless of theme */

@@ -12,7 +12,8 @@ import { encryptionWarning } from './utils/encryption.js';
 import { errorText } from './utils/errorText.js';
 import { createFolder } from './utils/folderMenu.js';
 import { fillIcons, icon } from './utils/icons.js';
-import { closeMenu, openMenu, openPop } from './utils/menu.js';
+import { closeMenu, menuIsOpen, openMenu, openPop } from './utils/menu.js';
+import { isNarrow } from './utils/narrow.js';
 import { ago } from './utils/time.js';
 
 const LAST_SYNC_KEY = 'lastSyncAt';
@@ -43,6 +44,7 @@ export class App {
     this.syncBlockedBtn = document.getElementById('sync-blocked-btn');
     this.localFoldersHint = document.getElementById('local-folders-hint');
     this.settingsBtn = document.getElementById('settings-btn');
+    this.noteBackBtn = document.getElementById('note-back-btn');
 
     // F6: Batch Actions
     this.listHeader = document.getElementById('list-header');
@@ -268,6 +270,7 @@ export class App {
     );
     this.syncBtn.addEventListener('click', () => this.showSyncState());
     this.settingsBtn.addEventListener('click', () => this.openSettings());
+    this.noteBackBtn.addEventListener('click', () => this.closeNote());
     document.getElementById('local-folders-sync').addEventListener('click', () => this.syncLocalFolders());
     document.getElementById('local-folders-dismiss').addEventListener('click', () => this._localFoldersDone());
 
@@ -364,8 +367,16 @@ export class App {
       if (e.ctrlKey && e.key === 'f') {
         e.preventDefault();
         this.settingsDialog.hide();
-        document.getElementById('search-input')?.focus();
+        this.focusSearch();
+        return;
       }
+
+      // Escape im schmalen Fenster: erst aus dem Text, dann zurück zur Liste. Was der Texteditor selbst
+      // braucht (Vorschläge schließen), hat er schon verhindert.
+      if (e.key !== 'Escape' || e.defaultPrevented || !isNarrow() || !this.noteEditor.currentNote) return;
+      if (menuIsOpen() || document.querySelector('dialog[open]')) return;
+      if (e.target.matches?.('textarea, [contenteditable="true"]')) e.target.blur();
+      else this.closeNote();
     });
   }
 
@@ -673,8 +684,24 @@ export class App {
     // Erst jetzt, direkt vor dem Laden: auch was beim Lesen getippt wurde, ist gesichert
     if (!(await this.noteEditor.flush())) return false;
     // Inzwischen eine andere angeklickt
-    if (this.notesList.selectedId === id) this.noteEditor.loadNote(note);
+    if (this.notesList.selectedId !== id) return true;
+    this.noteEditor.loadNote(note);
+    this.noteBackBtn.focus(); // nur im schmalen Fenster zu sehen, dort ist die Karte mit dem Fokus jetzt weg
     return true;
+  }
+
+  /** Schmales Fenster: von der Notiz zurück zur Liste. */
+  async closeNote() {
+    const { id } = this.noteEditor.currentNote;
+    if (!(await this.noteEditor.close())) return;
+    // Eine leere neue Notiz gibt es danach nicht mehr
+    if (!this.notesList.focusNote(id)) this.addBtn.focus();
+  }
+
+  async focusSearch() {
+    // Im schmalen Fenster liegt die Notiz vor der Suche
+    if (isNarrow() && !(await this.noteEditor.close())) return;
+    document.getElementById('search-input').focus();
   }
 
   /** Neue Notizen landen nie im Papierkorb oder Archiv. Gespeichert wird erst, was einen Inhalt hat. */

@@ -5,6 +5,7 @@ import * as tauri from '../services/tauri.js';
 import { describeEncryption } from '../utils/encryption.js';
 import { errorText } from '../utils/errorText.js';
 import { menuIsOpen } from '../utils/menu.js';
+import { isNarrow } from '../utils/narrow.js';
 import { NOTE_COLORS, tint } from '../utils/noteColors.js';
 import { MODE_BY_ID, THEME_IDS, THEMES } from '../utils/themes.js';
 import { ago } from '../utils/time.js';
@@ -57,6 +58,7 @@ export class SettingsDialog {
     this.root = document.getElementById('main-container');
     this.nav = document.getElementById('settings-nav');
     this.page = document.getElementById('settings');
+    this.pageBackBtn = document.getElementById('settings-page-back-btn');
     this.themeGrid = document.getElementById('theme-grid');
     this.compressionHint = document.getElementById('image-compression-hint');
     this.markdownFolder = document.getElementById('markdown-folder');
@@ -115,8 +117,9 @@ export class SettingsDialog {
     document.getElementById('settings-back-btn').addEventListener('click', () => this.hide());
     this.nav.addEventListener('click', (e) => {
       const item = e.target.closest('[data-section]');
-      if (item) this._showSection(item.dataset.section);
+      if (item) this._openPage(item.dataset.section);
     });
+    this.pageBackBtn.addEventListener('click', () => this._closePage());
 
     this.page.addEventListener('click', (e) => {
       const choice = e.target.closest('[data-setting] [data-value]');
@@ -151,14 +154,16 @@ export class SettingsDialog {
     this.checkUpdatesBtn.addEventListener('click', () => this._checkUpdates());
     this.installUpdateBtn.addEventListener('click', () => this._installUpdate());
 
-    // Escape geht einen Schritt zurück: erst aus dem Textfeld, dann aus den Einstellungen. Vor allen
-    // anderen, sonst täte die Liste dahinter dasselbe noch einmal.
+    // Escape geht einen Schritt zurück: erst aus dem Textfeld, im schmalen Fenster dann von der Seite zu den
+    // Kategorien, zuletzt aus den Einstellungen. Vor allen anderen, sonst täte die Liste dahinter dasselbe
+    // noch einmal.
     document.addEventListener(
       'keydown',
       (e) => {
         if (e.key !== 'Escape' || !this.isOpen || menuIsOpen() || document.querySelector('dialog[open]')) return;
         e.stopPropagation();
         if (e.target.matches?.('input:not([type="checkbox"])')) e.target.blur();
+        else if (isNarrow() && this.root.classList.contains('show-page')) this._closePage();
         else this.hide();
       },
       true,
@@ -184,7 +189,8 @@ export class SettingsDialog {
     return this.root.classList.contains('show-settings');
   }
 
-  async show(section = this._section) {
+  /** `section` öffnet gleich diese Seite, im schmalen Fenster stehen sonst erst die Kategorien da. */
+  async show(section) {
     if (!this.isOpen) {
       try {
         const [settings, creds, deviceId] = await Promise.all([
@@ -208,7 +214,21 @@ export class SettingsDialog {
       this._refreshEncryption();
       this.root.classList.add('show-settings');
     }
+    this._showSection(section ?? this._section);
+    this._closePage();
+    if (section) this._openPage(section);
+  }
+
+  // Im breiten Fenster ist beides zu sehen: `show-page` ändert dort nichts, und der Fokus bleibt auf der
+  // Kategorie, weil der Zurück-Knopf der Seite nicht angezeigt wird.
+  _openPage(section) {
     this._showSection(section);
+    this.root.classList.add('show-page');
+    this.pageBackBtn.focus();
+  }
+
+  _closePage() {
+    this.root.classList.remove('show-page');
     this.nav.querySelector('[aria-current]').focus();
   }
 

@@ -10,6 +10,7 @@ import { icon } from '../utils/icons.js';
 import { parseImageAlt } from '../utils/imageAltTokens.js';
 import { flattenTableRows } from '../utils/markdownTable.js';
 import { menuIsOpen, onRightClick, openMenu } from '../utils/menu.js';
+import { isNarrow } from '../utils/narrow.js';
 import { NOTE_COLORS, tint } from '../utils/noteColors.js';
 import { ago } from '../utils/time.js';
 
@@ -83,6 +84,7 @@ export class NotesList {
     // sich selbst, und im Editor gehört die Taste dem Editor.
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' || menuIsOpen() || document.querySelector('dialog[open]')) return;
+      if (isNarrow() && this.selectedId) return; // davor liegt die Notiz, main.js schließt sie
       if (this.selectionMode) this.exitSelectionMode();
       else if (e.target.closest?.('.editor-area')) return;
       else if (this.searchInput.value) this.clearSearch();
@@ -314,6 +316,13 @@ export class NotesList {
         .find((el) => focusKey(el) === focused)
         ?.focus({ preventScroll: true });
     }
+  }
+
+  /** false: Die Notiz steht nicht (mehr) in der Liste. */
+  focusNote(id) {
+    const card = this._entries().find((el) => el.dataset.id === id);
+    card?.focus();
+    return !!card;
   }
 
   /** Was in der Liste den Fokus bekommen kann, von oben nach unten. */

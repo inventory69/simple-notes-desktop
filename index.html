@@ -120,6 +120,7 @@
           <!-- Offene Notiz: scrollt als Ganzes, die Leiste bleibt oben -->
           <div id="editor-container" class="hidden">
             <div class="editor-bar">
+              <button id="note-back-btn" class="btn-round bar-back" data-icon="back" title="Back to the list" aria-label="Back to the list" type="button"></button>
               <div id="markdown-toolbar" class="markdown-toolbar hidden" role="group" aria-label="Formatting">
                 <button id="md-btn-bold" class="btn-round" data-icon="bold" title="Bold (Ctrl+B)" aria-label="Bold" type="button"></button>
                 <button id="md-btn-italic" class="btn-round" data-icon="italic" title="Italic (Ctrl+I)" aria-label="Italic" type="button"></button>
@@ -153,6 +154,9 @@
           <!-- Alles mit data-setting gilt sofort. Server, Ordner und Offline-Modus haben es mit Absicht
                nicht: Sie ändern sich nur über „Connect" und den Schalter selbst (SettingsDialog.js). -->
           <div id="settings" class="settings">
+            <div class="editor-bar settings-bar">
+              <button id="settings-page-back-btn" class="btn-round bar-back" data-icon="back" title="Back to settings" aria-label="Back to settings" type="button"></button>
+            </div>
             <section class="settings-page" data-section="appearance" hidden>
               <h1>Appearance</h1>
               <div id="theme-grid" class="themes" role="group" aria-label="Theme" data-setting="theme"></div>

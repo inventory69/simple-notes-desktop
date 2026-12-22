@@ -173,6 +173,7 @@ export class NoteEditor {
     this.titleInput = document.getElementById('note-title');
     this.metaEl = document.getElementById('note-meta');
     this.noticeEl = document.getElementById('note-notice');
+    this.bar = this.container?.querySelector('.editor-bar');
     this.menuBtn = document.getElementById('note-menu-btn');
     this.previewToggleBtn = document.getElementById('preview-toggle-btn');
     this.checklistContainer = document.getElementById('checklist-container');
@@ -422,7 +423,10 @@ export class NoteEditor {
         EditorView.lineWrapping,
         EditorView.contentAttributes.of({ 'aria-label': 'Note text' }),
         // Leiste und Hinweis liegen über dem Text, der darunter durchscrollt
-        EditorView.scrollMargins.of(() => ({ top: 56 + this.noticeEl.offsetHeight, bottom: 48 })),
+        EditorView.scrollMargins.of(() => ({
+          top: this.bar.offsetHeight + 6 + this.noticeEl.offsetHeight,
+          bottom: 48,
+        })),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && this.currentNote) {
             this.currentNote.content = update.state.doc.toString();
@@ -1612,6 +1616,13 @@ export class NoteEditor {
       await this.save();
       if (this._saveError) return false;
     }
+    return true;
+  }
+
+  /** Zurück zur Liste. false: Die Notiz ließ sich nicht speichern und bleibt offen. */
+  async close() {
+    if (!(await this.flush())) return false;
+    if (this.currentNote) this.clear();
     return true;
   }
 
