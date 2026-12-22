@@ -72,8 +72,10 @@ impl Dav {
                 ),
                 None => "<d:resourcetype><d:collection/></d:resourcetype>".to_string(),
             };
+            // Wie Apache und hacdias/webdav: `&` bleibt im Pfad stehen.
+            let href = p.replace("%26", "&amp;");
             xml += &format!(
-                "<d:response><d:href>{p}</d:href><d:propstat><d:prop>{props}</d:prop>\
+                "<d:response><d:href>{href}</d:href><d:propstat><d:prop>{props}</d:prop>\
                  <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
             );
         }

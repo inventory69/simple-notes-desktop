@@ -575,9 +575,7 @@ impl WebDavClient {
 
         for href in collection_hrefs {
             // URL-decode und letztes Pfadsegment ermitteln
-            let decoded = urlencoding::decode(href.trim_end_matches('/'))
-                .unwrap_or_else(|_| href.trim_end_matches('/').into())
-                .into_owned();
+            let decoded = decode_href(href.trim_end_matches('/'));
 
             let last_seg = match decoded.rsplit('/').next() {
                 Some(s) if !s.is_empty() => s,
@@ -1254,6 +1252,16 @@ fn to_if_match_value(etag: &str) -> String {
     format!("\"{}\"", normalize_etag(etag))
 }
 
+/// Klartext eines `href`. Apache und hacdias/webdav lassen `&` im Pfad stehen, im XML steht dann
+/// `&amp;`: Ohne die Umwandlung hieße der Ordner „A & B" hier „A &amp; B" und wäre nicht lesbar.
+fn decode_href(href: &str) -> String {
+    let href = href.replace("&amp;", "&");
+    match urlencoding::decode(&href) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => href,
+    }
+}
+
 /// Ist dieser Response-Block ein Verzeichnis? `/` am `href`-Ende **oder** Ordner-Marker im Block
 /// (Android-Parität; Koofr schickt Ordner ohne `/` am Ende).
 fn is_collection(block: &str, href: &str) -> bool {
@@ -1270,9 +1278,7 @@ fn parse_note_etags(text: &str) -> HashMap<String, String> {
             continue;
         };
         let href = href_cap[1].trim();
-        let decoded = urlencoding::decode(href)
-            .unwrap_or_else(|_| href.into())
-            .into_owned();
+        let decoded = decode_href(href);
         let Some(id) = UUID_PATTERN.captures(&decoded).map(|c| c[1].to_lowercase()) else {
             continue;
         };
@@ -1301,9 +1307,7 @@ fn parse_server_assets(text: &str) -> Vec<(String, Option<i64>)> {
         if is_collection(block, href) {
             continue; // das Verzeichnis selbst
         }
-        let decoded = urlencoding::decode(href)
-            .unwrap_or_else(|_| href.into())
-            .into_owned();
+        let decoded = decode_href(href);
         let Some(name) = decoded.rsplit('/').next().filter(|s| !s.is_empty()) else {
             continue;
         };
