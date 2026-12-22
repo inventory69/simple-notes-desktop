@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Folders no longer stop syncing on their own ([396fe37](https://github.com/inventory69/simple-notes-desktop/commit/396fe37713bc23b4f9273b589eeedba2741573f5), [3589c5c](https://github.com/inventory69/simple-notes-desktop/commit/3589c5c59f72da660f118ef0d2a28186972cf7dc))
   - Every start in offline mode marked all folders as local-only, and so did the first connection to a server; their notes never arrived there although the sync was reported as successful
   - Whether a folder was meant to stay local cannot be told apart afterwards, so the app asks once and offers to sync these folders
+- Pictures in folders set to "Keep on this device" are no longer uploaded ([6948118](https://github.com/inventory69/simple-notes-desktop/commit/69481183fae321f6cdec7d0a6f740db38d1eceda), [d0cd316](https://github.com/inventory69/simple-notes-desktop/commit/d0cd31662c308b48d40c5744a0f84341b35aae33))
+  - Pictures of such folders that are already on the server are removed there once no note on the server needs them; "Remove copies" now covers them too
 - "Take notes along" to another server or sync folder also uploads the notes in folders ([3fd8d1c](https://github.com/inventory69/simple-notes-desktop/commit/3fd8d1cc1d0a99b20b1e54ac6aabbf0d200eca1f))
 - Notes in folders with an "&" in the name are synced on every server ([aadfc39](https://github.com/inventory69/simple-notes-desktop/commit/aadfc39eed3551fd81cf0751013a874d552528f2))
 - The app connects by itself once the server is reachable again after a start without it ([53ad216](https://github.com/inventory69/simple-notes-desktop/commit/53ad2165047d289b5550c92fb2dfdf710a66bade))
