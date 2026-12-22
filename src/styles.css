@@ -894,6 +894,11 @@ body {
   line-height: 1.4;
 }
 
+/* Beide kommen nach demselben Update. Zusammen verdrängen sie im kleinen Fenster die Liste. */
+#local-folders-hint:not([hidden]) ~ #changelog-teaser {
+  display: none;
+}
+
 .hint > div {
   flex: 1;
   min-width: 0;

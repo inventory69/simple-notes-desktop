@@ -16,6 +16,7 @@ import { closeMenu, openMenu, openPop } from './utils/menu.js';
 import { ago } from './utils/time.js';
 
 const LAST_SYNC_KEY = 'lastSyncAt';
+const LOCAL_FOLDERS_KEY = 'localFoldersChecked';
 
 /**
  * Main Application
@@ -40,6 +41,7 @@ export class App {
     this.syncBlockedTitle = document.getElementById('sync-blocked-title');
     this.syncBlockedText = document.getElementById('sync-blocked-text');
     this.syncBlockedBtn = document.getElementById('sync-blocked-btn');
+    this.localFoldersHint = document.getElementById('local-folders-hint');
     this.settingsBtn = document.getElementById('settings-btn');
 
     // F6: Batch Actions
@@ -251,6 +253,7 @@ export class App {
       // Anderes Ziel: Die offene Notiz gibt es dort vielleicht nicht. Sonst bleibt alles, wie es ist.
       if (switched) await this.handleConnected();
       else await this.refreshSyncBlocked();
+      this.checkLocalFolders();
       if (online) await this.handleSync();
     });
 
@@ -266,6 +269,8 @@ export class App {
     );
     this.syncBtn.addEventListener('click', () => this.showSyncState());
     this.settingsBtn.addEventListener('click', () => this.openSettings());
+    document.getElementById('local-folders-sync').addEventListener('click', () => this.syncLocalFolders());
+    document.getElementById('local-folders-dismiss').addEventListener('click', () => this._localFoldersDone());
 
     // F6: Batch action buttons
     this.batchDeleteBtn?.addEventListener('click', () => {
@@ -312,6 +317,7 @@ export class App {
       this.trashViewBtn?.setAttribute('aria-pressed', String(noteService.isTrashMode()));
       this.archiveViewBtn?.setAttribute('aria-pressed', String(noteService.isArchiveMode()));
       this.renderSyncState();
+      if (!this.localFoldersHint.hidden) this.checkLocalFolders(); // über das Menü eines Ordners geändert
     });
     setInterval(() => this.renderSyncState(), 60000);
 
@@ -414,7 +420,9 @@ export class App {
         `The others are synced. ${last}`,
       ];
     }
-    return ['cloud', at ? `Synced ${ago(at)}` : 'Not synced yet', at ? 'Everything is synced' : 'Not synced yet', last];
+    const local = this._localFolders().length;
+    const text = local ? `${last} ${local === 1 ? '1 folder stays' : `${local} folders stay`} on this computer.` : last;
+    return ['cloud', at ? `Synced ${ago(at)}` : 'Not synced yet', at ? 'Everything is synced' : 'Not synced yet', text];
   }
 
   renderSyncState() {
@@ -516,6 +524,57 @@ export class App {
     this.syncBlockedBtn.onclick = () => this.handleEncryption(warning.action);
   }
 
+  /**
+   * Bis v0.17.0 konnte ein Ordner von selbst auf „nur auf diesem Gerät" springen: beim Start im Offline-Modus
+   * und beim ersten Verbinden. Ob es Absicht war, weiß nur der Nutzer, darum einmal fragen. Erst sinnvoll mit
+   * einem Server. Ohne solche Ordner ist die Frage erledigt: neue bleiben nur noch auf Wunsch hier.
+   */
+  checkLocalFolders() {
+    if (localStorage.getItem(LOCAL_FOLDERS_KEY)) return;
+    const names = this._localFolders();
+    if (names.length === 0) {
+      this._localFoldersDone();
+      return;
+    }
+    const one = names.length === 1;
+    const listed = names.slice(0, 3).map((name) => `“${name}”`);
+    if (names.length > 3) listed.push(`${names.length - 3} more`);
+    const last = listed.pop();
+    document.getElementById('local-folders-title').textContent = one
+      ? '1 folder is not synced'
+      : `${names.length} folders are not synced`;
+    document.getElementById('local-folders-text').textContent =
+      `${listed.length ? `${listed.join(', ')} and ` : ''}${last} ${one ? 'stays' : 'stay'} on this computer. ` +
+      'Earlier versions could switch this on by mistake. You can also change it in the menu of a folder.';
+    document.getElementById('local-folders-sync').textContent = one ? 'Sync this folder' : 'Sync all of them';
+    this.localFoldersHint.hidden = !this.online;
+  }
+
+  _localFolders() {
+    return noteService
+      .getFolders()
+      .filter((folder) => folder.localOnly)
+      .map((folder) => folder.name);
+  }
+
+  _localFoldersDone() {
+    localStorage.setItem(LOCAL_FOLDERS_KEY, '1');
+    this.localFoldersHint.hidden = true;
+  }
+
+  async syncLocalFolders() {
+    this.localFoldersHint.hidden = true;
+    try {
+      for (const name of this._localFolders()) await noteService.setFolderLocalOnly(name, false);
+      this._localFoldersDone();
+      await this.handleSync();
+    } catch (error) {
+      console.error('Failed to sync folders:', error);
+      await dialogService.error({ title: 'Folder not changed', message: error.message || String(error) });
+      this.checkLocalFolders();
+    }
+  }
+
   /** Button in the banner and in the settings. `action`: see encryptionWarning. */
   async handleEncryption(action) {
     const done = action === 'unlock' ? await this._unlock() : await this._leaveEncryption();
@@ -577,6 +636,7 @@ export class App {
 
     try {
       await noteService.reload();
+      this.checkLocalFolders();
     } catch (error) {
       noteService.firstSyncPending = false;
       console.error('Failed to load notes:', error);

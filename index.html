@@ -49,6 +49,17 @@
               </div>
             </div>
 
+            <!-- Einmal: Ordner, die eine frühere Version ungewollt vom Sync ausgenommen haben kann -->
+            <div id="local-folders-hint" class="hint" role="status" hidden>
+              <span data-icon="cloudoff" data-size="19"></span>
+              <div>
+                <strong id="local-folders-title"></strong>
+                <p id="local-folders-text"></p>
+                <button id="local-folders-sync" class="btn-primary" type="button"></button>
+              </div>
+              <button id="local-folders-dismiss" class="btn-round" data-icon="x" title="Leave them here" aria-label="Leave them here" type="button"></button>
+            </div>
+
             <!-- Update (nur Windows) -->
             <div id="update-toast" class="hint hidden" role="status">
               <span data-icon="down" data-size="19"></span>
