@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Runtime};
 
 use crate::error::{AppError, Result};
-use crate::folders::{is_dot_segment, same_name, FolderMeta};
+use crate::folders::{is_dot_segment, same_name, validate_folder_name, FolderMeta};
 use crate::models::{Note, SyncStatus};
 use crate::store::StoreExt;
 
@@ -126,6 +126,23 @@ pub fn merge_server_folders(
         save_folders(app, &merged);
     }
     merged.retain(|f| !f.local_only);
+    merged
+}
+
+/// `folders.json` für einen neuen Ordner auf dem Server, ohne hier etwas zu ändern. `server` ist die im
+/// alten. Nur lokale Ordner kommen von hier nicht dazu, Einträge des Servers dafür bleiben, wie sie sind.
+/// Androids strenger Leser lehnt die ganze Datei ab, wenn ein Name ungültig oder doppelt ist.
+pub fn folders_for_new_target(
+    app: &AppHandle<impl Runtime>,
+    server: Vec<FolderMeta>,
+) -> Vec<FolderMeta> {
+    let mut local = load_folders(app);
+    local.retain(|f| !f.local_only);
+    let mut merged = crate::folders::merge_by_name(local, server);
+    merged.retain(|f| validate_folder_name(&f.name));
+    for folder in &mut merged {
+        folder.updated_at = folder.updated_at.max(0);
+    }
     merged
 }
 

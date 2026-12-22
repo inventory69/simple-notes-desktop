@@ -4,16 +4,16 @@
 use crate::activity_log::{self, Op};
 use crate::e2ee_migration::{self, Confirmed, Migration, Phase};
 use crate::error::AppError;
-use crate::models::{Note, SyncStatus};
+use crate::models::{ChecklistItem, Note, SyncStatus};
 use crate::store::StoreExt;
 use crate::sync_engine::{load_bases, run_sync, save_bases, SyncSummary};
-use crate::webdav::{Dir, WebDavClient};
+use crate::webdav::{Dir, File, WebDavClient};
 use crate::{
-    assets, crypto, e2ee, local_store, DeviceIdState, SyncLockState, WebDavState,
+    assets, crypto, e2ee, folders, local_store, DeviceIdState, SyncLockState, WebDavState,
     TRASH_RETENTION_MS,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri::{App, AppHandle, Manager};
@@ -23,6 +23,17 @@ use wiremock::{matchers, Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// Bekommt den Server, der ist währenddessen gesperrt.
 type Hook = Box<dyn FnOnce(&mut Dav) + Send>;
+
+/// So reißt die Verbindung ab. Danach kommt keine Anfrage mehr an.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    /// Die Anfrage kommt nicht mehr an.
+    Before,
+    /// Sie wirkt, nur die Antwort geht verloren.
+    After,
+    /// Von einem PUT kommt die Hälfte an und bleibt liegen, wie bei hacdias/webdav.
+    Half,
+}
 
 /// GET/PUT/DELETE/MKCOL/PROPFIND wie Apache und Nextcloud: 404 für Fehlendes, 409 ohne
 /// Elternordner, 412 bei falschem `If-Match` oder `If-None-Match: *` auf Vorhandenes. Pfade sind die kodierten Request-Pfade, Ordner enden
@@ -44,6 +55,12 @@ struct Dav {
     /// Je `"METHOD /pfad"`: Die Anfrage wirkt, aber die Verbindung bricht vor der Antwort ab. Mit
     /// Länge kommen von einem PUT nur so viele Bytes an, wie hacdias/webdav sie liegen lässt.
     lost: HashMap<String, Option<usize>>,
+    /// Läuft einmalig nach so vielen weiteren Anfragen, bevor die nächste wirkt.
+    at: Option<(usize, Hook)>,
+    /// Gesetzt: Die laufende Anfrage reißt so ab, alle weiteren kommen nicht mehr an.
+    cut: Option<Cut>,
+    /// Ein Server, der keine ETags kennt.
+    no_etags: bool,
     requests: Vec<String>,
     etag_counter: u32,
 }
@@ -72,6 +89,7 @@ impl Dav {
         for p in children.filter(|p| *p == path || parent_of(p) == path) {
             let props = match self.files.get(p) {
                 // Alt genug für die Bild-Aufräumung (72 h).
+                Some(_) if self.no_etags => "<d:resourcetype/>".to_string(),
                 Some((_, etag)) => format!(
                     "<d:resourcetype/><d:getetag>{etag}</d:getetag>\
                      <d:getlastmodified>Mon, 01 Jan 2024 00:00:00 GMT</d:getlastmodified>",
@@ -88,6 +106,15 @@ impl Dav {
             );
         }
         ResponseTemplate::new(207).set_body_string(xml + "</d:multistatus>")
+    }
+}
+
+/// Antwort mit ETag, falls der Server welche kennt.
+fn with_etag(response: ResponseTemplate, etag: &str, dav: &Dav) -> ResponseTemplate {
+    if dav.no_etags {
+        response
+    } else {
+        response.insert_header("ETag", etag)
     }
 }
 
@@ -121,9 +148,10 @@ impl Respond for FakeDav {
                     }
                 }
                 match dav.files.get(path) {
-                    Some((body, etag)) => ResponseTemplate::new(200)
-                        .set_body_bytes(body.clone())
-                        .insert_header("ETag", etag.as_str()),
+                    Some((body, etag)) => {
+                        let found = ResponseTemplate::new(200).set_body_bytes(body.clone());
+                        with_etag(found, etag, &dav)
+                    }
                     None => ResponseTemplate::new(404),
                 }
             }
@@ -147,7 +175,7 @@ impl Respond for FakeDav {
                 }
                 let code = if current.is_some() { 204 } else { 201 };
                 let etag = dav.put(path, req.body.clone());
-                ResponseTemplate::new(code).insert_header("ETag", etag.as_str())
+                with_etag(ResponseTemplate::new(code), &etag, &dav)
             }
             "DELETE" => {
                 let was_file = dav.files.remove(path).is_some();
@@ -195,20 +223,30 @@ impl Server {
         dav.0.lock().unwrap().dirs.insert("/".to_string());
         let http = MockServer::start().await;
         let (is_lost, effect) = (dav.clone(), dav.clone());
+        // Sieht jede Anfrage genau einmal und als Erstes, deshalb zählt sie auch.
         Mock::given(move |req: &Request| {
-            is_lost
-                .0
-                .lock()
-                .unwrap()
-                .lost
-                .contains_key(&request_key(req))
+            let mut dav = is_lost.0.lock().unwrap();
+            match dav.at.take() {
+                Some((0, hook)) => hook(&mut dav),
+                Some((n, hook)) => dav.at = Some((n - 1, hook)),
+                None => {}
+            }
+            dav.cut.is_some() || dav.lost.contains_key(&request_key(req))
         })
         .respond_with_err(move |req: &Request| {
-            effect.respond(req);
-            let mut dav = effect.0.lock().unwrap();
-            let arrived = dav.lost[&request_key(req)];
-            if let (Some(n), Some((body, _))) = (arrived, dav.files.get_mut(req.url.path())) {
-                body.truncate(n);
+            let cut = effect.0.lock().unwrap().cut;
+            if cut != Some(Cut::Before) {
+                effect.respond(req);
+                let mut dav = effect.0.lock().unwrap();
+                let arrived = match cut {
+                    Some(Cut::Half) if req.method.as_str() == "PUT" => Some(req.body.len() / 2),
+                    Some(_) => None,
+                    None => dav.lost[&request_key(req)],
+                };
+                if let (Some(n), Some((body, _))) = (arrived, dav.files.get_mut(req.url.path())) {
+                    body.truncate(n);
+                }
+                dav.cut = cut.map(|_| Cut::Before);
             }
             std::io::Error::other("connection lost")
         })
@@ -255,6 +293,13 @@ impl Server {
         let mut dav = self.dav();
         dav.forced.clear();
         dav.lost.clear();
+        dav.at = None;
+        dav.cut = None;
+    }
+
+    /// Nach `n` weiteren Anfragen, bevor die nächste wirkt.
+    fn after_requests(&self, n: usize, hook: impl FnOnce(&mut Dav) + Send + 'static) {
+        self.dav().at = Some((n, Box::new(hook)));
     }
 
     /// Alle Anfragen seit dem letzten Aufruf, die etwas ändern, auch MKCOL.
@@ -307,7 +352,24 @@ impl Device {
 
     /// Frisch installiert, noch ohne einen Request an den Server.
     fn offline(server: &Server) -> Self {
-        let dir = std::env::temp_dir().join(format!("simple-notes-test-{}", uuid::Uuid::new_v4()));
+        Self::at(new_data_dir(), server)
+    }
+
+    /// Dasselbe Gerät nach einem Absturz und Neustart: Es zählt nur, was auf der Platte steht.
+    fn restarted(&self, server: &Server) -> Self {
+        Self::copy_of(&self.dir, server)
+    }
+
+    /// Gerät mit einer Kopie dieses Datenordners, verbunden mit `server`.
+    fn copy_of(data: &Path, server: &Server) -> Self {
+        let dir = new_data_dir();
+        copy_dir(data, &dir);
+        let device = Self::at(dir, server);
+        device.save_target(server);
+        device
+    }
+
+    fn at(dir: PathBuf, server: &Server) -> Self {
         let mut ctx = mock_context(noop_assets());
         // Tauri hängt den Identifier an den Datenordner des Nutzers. `Path::join` mit einem
         // absoluten Pfad ersetzt den Anfang: so landet alles im Temp-Ordner.
@@ -451,6 +513,24 @@ impl Device {
         crate::delete_folder(name.to_string(), keep_notes, self.handle())
             .await
             .unwrap();
+    }
+}
+
+fn new_data_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("simple-notes-test-{}", uuid::Uuid::new_v4()))
+}
+
+/// Ein Ordner namens `….tmp` steht für den vollen Datenträger und geht nicht mit.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_file() {
+            std::fs::copy(&path, target).unwrap();
+        } else if path.extension().is_none_or(|e| e != "tmp") {
+            copy_dir(&path, &target);
+        }
     }
 }
 
@@ -1154,7 +1234,9 @@ fn conflicts(device: &Device) -> Vec<String> {
     let open = notes
         .into_iter()
         .filter(|n| n.sync_status == SyncStatus::Conflict);
-    open.map(|n| n.title).collect()
+    let mut titles: Vec<String> = open.map(|n| n.title).collect();
+    titles.sort_unstable();
+    titles
 }
 
 #[tokio::test]
@@ -1843,7 +1925,6 @@ fn start_job(device: &Device) -> Migration {
         phase: Phase::Copy,
         marker: String::from_utf8(marker).unwrap(),
         key: key.try_into().unwrap(),
-        sources: Vec::new(),
         copied: HashMap::from([("id".to_string(), "hash".to_string())]),
         deletions: None,
     };
@@ -3252,7 +3333,6 @@ fn new_job(device: &Device) -> Migration {
         phase: Phase::Prepared,
         marker: String::from_utf8(marker).unwrap(),
         key: key.try_into().unwrap(),
-        sources: Vec::new(),
         copied: HashMap::new(),
         deletions: None,
     }
@@ -3290,8 +3370,15 @@ fn no_job_left(device: &Device) -> bool {
     !names.any(|n| n.starts_with("e2ee_"))
 }
 
+/// Nur der Anspruch. Was danach kommt, prüft der nächste Abschnitt ([`go_on`]).
 async fn resume(device: &Device, replace_leftover: bool) -> Outcome {
-    e2ee_migration::resume(device.app.handle(), replace_leftover).await
+    let app = device.app.handle();
+    match e2ee_migration::load(app)? {
+        Some(job) => e2ee_migration::claim(app, job, replace_leftover)
+            .await
+            .map(drop),
+        None => Ok(()),
+    }
 }
 
 async fn cancel(device: &Device, delete_unproven: bool) -> Outcome {
@@ -4104,4 +4191,1416 @@ async fn a_full_disk_never_leaves_a_claim_without_a_job() {
     std::fs::remove_dir(job_file(&a).with_extension("tmp")).unwrap();
     let result = resume(&a, false).await;
     assert!(matches!(result, Err(AppError::E2eeLeftover)), "{result:?}");
+}
+
+// ── Verschlüsselung einschalten: Kopieren, Prüfen, Abschluss ────────────────
+
+/// Bilder: nur auf dem Desktop, nur auf dem Server, in einem nur lokalen Ordner.
+const IMAGE_HERE: &str = "aaaaaaaaaaaaaaaa.png";
+const IMAGE_THERE: &str = "bbbbbbbbbbbbbbbb.png";
+const IMAGE_PRIVATE: &str = "cccccccccccccccc.png";
+
+/// Desktop vor dem Einschalten und ein Handy, das alles schon kennt. Darin liegt jeder Sonderfall einmal,
+/// `ids` findet ihn über den Titel.
+struct World {
+    server: Server,
+    desktop: Device,
+    phone: Device,
+    ids: HashMap<&'static str, String>,
+}
+
+impl World {
+    async fn new() -> Self {
+        Self::on(Server::start().await).await
+    }
+
+    async fn on(server: Server) -> Self {
+        let desktop = Device::connected_to(&server).await;
+        let phone = Device::connected_to(&server).await;
+        desktop.create_folder("Work", false).await;
+        desktop.create_folder("Private", false).await;
+        let mut ids = HashMap::new();
+        let notes = [
+            ("Plain", None),
+            ("Other", None),
+            ("Work", Some("Work")),
+            ("Trashed", None),
+            ("Archived", None),
+            ("Purged", None),
+            ("Typed", None),
+            ("Phone types", None),
+            ("Image there", None),
+            ("Kept", Some("Private")),
+        ];
+        for (title, folder) in notes {
+            ids.insert(title, desktop.write(title, folder).await);
+        }
+        let app = desktop.app.handle();
+        assets::save_asset(app, IMAGE_THERE, b"pixels there").unwrap();
+        let image = format!("![](.assets/{IMAGE_THERE})");
+        desktop.edit(&ids["Image there"], &image).await;
+        let mut list = Note::new_checklist("List".to_string(), "dev".to_string());
+        list.checklist_items = Some(vec![ChecklistItem::new("Milk".to_string(), 0)]);
+        ids.insert("List", list.id.clone());
+        crate::save_note(list, desktop.handle()).await.unwrap();
+        desktop.trash(&ids["Trashed"]).await;
+        let mut archived = desktop.get(&ids["Archived"]);
+        archived.archived_at = Some(1_770_000_000_000);
+        local_store::mark_dirty(app, &mut archived);
+        local_store::put_note(app, &archived);
+        desktop.sync().await;
+        phone.sync().await;
+        desktop.purge(&ids["Purged"]).await;
+        desktop.sync().await;
+        phone.sync().await;
+        assets::delete_local(app, IMAGE_THERE);
+
+        // Ab hier weiß nur der Desktop davon. Die Kopie von „Kept“ bleibt auf dem Server.
+        desktop.set_folder_local_only("Private", true).await;
+        assets::save_asset(app, IMAGE_PRIVATE, b"secret pixels").unwrap();
+        let secret = format!("secret ![](.assets/{IMAGE_PRIVATE})");
+        desktop.edit(&ids["Kept"], &secret).await;
+        ids.insert("Secret", desktop.write("Secret", Some("Private")).await);
+        assets::save_asset(app, IMAGE_HERE, b"pixels here").unwrap();
+        let image = format!("typed ![](.assets/{IMAGE_HERE})");
+        desktop.edit(&ids["Typed"], &image).await;
+        ids.insert("New", desktop.write("New", Some("Work")).await);
+        let mut gone = Note::new("Gone elsewhere".to_string(), "dev".to_string());
+        gone.sync_status = SyncStatus::DeletedOnServer;
+        ids.insert("Gone elsewhere", gone.id.clone());
+        local_store::put_note(app, &gone);
+        // Eine Änderung, die das Handy nicht mehr loswird, bevor es angehalten wird.
+        phone.edit(&ids["Phone types"], "typed on the phone").await;
+
+        desktop.save_target(&server);
+        phone.save_target(&server);
+        server.dav().requests.clear();
+        let world = Self {
+            server,
+            desktop,
+            phone,
+            ids,
+        };
+        everything_kept(&world, "before");
+        world
+    }
+
+    fn base(&self) -> Base {
+        let dav = self.server.dav();
+        Base {
+            files: dav.files.clone(),
+            dirs: dav.dirs.clone(),
+            etag_counter: dav.etag_counter,
+            no_etags: dav.no_etags,
+            desktop: self.desktop.dir.clone(),
+            phone: self.phone.dir.clone(),
+            ids: self.ids.clone(),
+        }
+    }
+
+    fn id(&self, title: &str) -> &str {
+        &self.ids[title]
+    }
+}
+
+/// Vorlage für beliebig viele gleiche [`World`], auch auf anderen Threads. Die Datenordner gehören der
+/// ersten, sie muss so lange leben.
+struct Base {
+    files: BTreeMap<String, (Vec<u8>, String)>,
+    dirs: BTreeSet<String>,
+    etag_counter: u32,
+    no_etags: bool,
+    desktop: PathBuf,
+    phone: PathBuf,
+    ids: HashMap<&'static str, String>,
+}
+
+impl Base {
+    async fn world(&self) -> World {
+        let server = Server::start().await;
+        {
+            let mut dav = server.dav();
+            dav.files = self.files.clone();
+            dav.dirs = self.dirs.clone();
+            dav.etag_counter = self.etag_counter;
+            dav.no_etags = self.no_etags;
+        }
+        World {
+            desktop: Device::copy_of(&self.desktop, &server),
+            phone: Device::copy_of(&self.phone, &server),
+            server,
+            ids: self.ids.clone(),
+        }
+    }
+
+    /// Führt `case` für jeden Fall aus, verteilt auf mehrere Threads.
+    fn for_each<T: Sync>(&self, cases: &[T], case: impl AsyncFn(World, &T) + Sync) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let mut runtime = tokio::runtime::Builder::new_current_thread();
+                    let runtime = runtime.enable_all().build().unwrap();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(this) = cases.get(i) else { break };
+                        runtime.block_on(async { case(self.world().await, this).await });
+                    }
+                });
+            }
+        });
+    }
+
+    /// Anfragen vom Anspruch bis zum Abschluss, wenn nichts dazwischenkommt.
+    async fn requests(&self) -> Vec<String> {
+        let world = self.world().await;
+        turn_on(&world.desktop).await.unwrap();
+        let requests = world.server.dav().requests.clone();
+        requests
+    }
+}
+
+impl Device {
+    async fn trash(&self, id: &str) {
+        tick();
+        let done = crate::delete_note(id.to_string(), self.handle()).await;
+        done.unwrap();
+    }
+
+    async fn purge(&self, id: &str) {
+        let done = crate::delete_note_permanent(id.to_string(), self.handle()).await;
+        done.unwrap();
+    }
+}
+
+/// Der ganze Auftrag am Stück, ohne die langsame Schlüsselableitung.
+async fn turn_on(device: &Device) -> Outcome {
+    e2ee_migration::begin(device.app.handle(), new_job(device), false).await?;
+    go_on(device).await
+}
+
+async fn go_on(device: &Device) -> Outcome {
+    e2ee_migration::resume(device.app.handle(), false).await
+}
+
+/// Nach einem Fehler: Neustart, und die Verbindung ist wieder da. Eine Rückfrage zum alten Ordner bejaht
+/// der Nutzer.
+async fn restart_and_go_on(world: &mut World) {
+    world.server.recover();
+    world.desktop = world.desktop.restarted(&world.server);
+    let mut result = go_on(&world.desktop).await;
+    if matches!(result, Err(AppError::E2eeLeftover)) {
+        result = e2ee_migration::resume(world.desktop.app.handle(), true).await;
+    }
+    result.unwrap();
+}
+
+/// Beitritt des Handys wie mit Passphrase, ohne die langsame Schlüsselableitung.
+async fn phone_joins(phone: &Device) -> Outcome {
+    let key = vector_marker().1;
+    let ledger = phone.client.with_key(key.clone());
+    let ledger = ledger.read_deletions_strict().await?;
+    let ledger = ledger.ok_or(AppError::E2eeNotReady)?;
+    e2ee::enter_own(
+        &phone.client,
+        phone.app.handle(),
+        &key,
+        ledger,
+        HashMap::new(),
+    )
+    .await
+}
+
+/// Der verschlüsselte Ordner im Klartext, je Pfad. `None`: nicht zu entschlüsseln.
+fn decrypted(server: &Server) -> BTreeMap<String, Option<Vec<u8>>> {
+    let key = vector_marker().1;
+    let dav = server.dav();
+    let files = dav.files.iter().filter_map(|(path, (body, _))| {
+        let (dir, name) = path.rsplit_once('/').unwrap();
+        let context = match (dir, name) {
+            ("/notes-e2ee-assets", name) => crypto::asset_context(name),
+            ("/notes-e2ee", "folders.json") => crypto::FOLDERS.to_string(),
+            ("/notes-e2ee", "deletions.json") => crypto::DELETIONS.to_string(),
+            ("/notes-e2ee", "e2ee.json") => return None,
+            ("/notes-e2ee", name) => crypto::note_context(name.trim_end_matches(".json")),
+            _ => return None,
+        };
+        Some((path.clone(), crypto::open(&key, &context, body).ok()))
+    });
+    files.collect()
+}
+
+/// Notiz im verschlüsselten Ordner.
+fn encrypted_note(server: &Server, id: &str) -> Option<Note> {
+    let body = decrypted(server).remove(&format!("/notes-e2ee/{id}.json"))?;
+    Some(serde_json::from_slice(&body.expect("not decryptable")).unwrap())
+}
+
+/// Titel und Text je Datei im verschlüsselten Ordner.
+fn texts(server: &Server) -> BTreeMap<String, (String, String)> {
+    let mut files = decrypted(server);
+    files.retain(|path, _| is_note_path(path));
+    let text = |body: Option<Vec<u8>>| {
+        let note: Note = serde_json::from_slice(&body.expect("not decryptable")).unwrap();
+        (note.title, note.content)
+    };
+    files
+        .into_iter()
+        .map(|(path, body)| (path, text(body)))
+        .collect()
+}
+
+/// Alles im Klartext-Layout, samt Bildern.
+fn plain_files(server: &Server) -> BTreeMap<String, Vec<u8>> {
+    let mut files = server.contents().1;
+    files.retain(|path, _| !path.starts_with("/notes-e2ee"));
+    files
+}
+
+/// Notizen, die alle Geräte teilen, so wie sie auf dem Server stünden.
+fn shared_state(device: &Device) -> BTreeMap<String, serde_json::Value> {
+    let app = device.app.handle();
+    let mut notes = local_store::list_notes(app);
+    notes.retain(|n| n.sync_status != SyncStatus::DeletedOnServer);
+    let shared = notes.into_iter().map(|n| {
+        assert_eq!(n.sync_status, SyncStatus::Synced, "{}", n.title);
+        (n.id.clone(), serde_json::to_value(n).unwrap())
+    });
+    shared.collect()
+}
+
+/// Notizen in nur lokalen Ordnern und auf dem Server gelöschte.
+fn own_state(device: &Device) -> Vec<Note> {
+    let app = device.app.handle();
+    let mut notes = local_store::list_notes(app);
+    notes.retain(|n| {
+        n.sync_status == SyncStatus::DeletedOnServer
+            || local_store::is_local_only(app, n.folder_name.as_deref())
+    });
+    notes.sort_by(|a, b| a.id.cmp(&b.id));
+    notes
+}
+
+/// Der neue Ordner ist fertig, wenn die Löschliste da ist: alles lesbar, nichts Privates darin.
+fn check_target(world: &World, context: &str) {
+    let files = decrypted(&world.server);
+    if !files.contains_key(LEDGER) {
+        return;
+    }
+    // Sie selbst darf halb angekommen sein, dann lässt sie auch niemanden hinein.
+    for (path, content) in files.iter().filter(|(path, _)| *path != LEDGER) {
+        assert!(content.is_some(), "{context}: {path} is not readable");
+    }
+    let notes = [
+        "Plain", "Other", "Work", "Trashed", "Archived", "Typed", "New",
+    ];
+    let more = ["Phone types", "Image there", "List", "Kept"];
+    for title in notes.into_iter().chain(more) {
+        let path = format!("/notes-e2ee/{}.json", world.id(title));
+        assert!(files.contains_key(&path), "{context}: {title} is missing");
+    }
+    for (path, content) in files.iter().filter(|(path, _)| is_note_path(path)) {
+        let note: Note = serde_json::from_slice(content.as_ref().unwrap()).unwrap();
+        assert_eq!(note.sync_status, SyncStatus::Synced, "{context}: {path}");
+    }
+    for title in ["Purged", "Gone elsewhere", "Secret"] {
+        let path = format!("/notes-e2ee/{}.json", world.id(title));
+        assert!(!files.contains_key(&path), "{context}: {title} was copied");
+    }
+    for name in [IMAGE_HERE, IMAGE_THERE] {
+        let path = format!("/notes-e2ee-assets/{name}");
+        assert!(files.contains_key(&path), "{context}: {name} is missing");
+    }
+    assert!(files.contains_key("/notes-e2ee/folders.json"), "{context}");
+    nothing_private(world, context);
+}
+
+/// Aus dem nur lokalen Ordner steht nichts auf dem Server, auch nicht verschlüsselt.
+fn nothing_private(world: &World, context: &str) {
+    for (path, content) in decrypted(&world.server) {
+        let text = String::from_utf8_lossy(&content.unwrap_or_default()).into_owned();
+        assert!(!text.to_lowercase().contains("secret"), "{context}: {path}");
+        assert!(!path.contains(IMAGE_PRIVATE), "{context}: {path}");
+        assert!(!text.contains(IMAGE_PRIVATE), "{context}: {path}");
+    }
+}
+
+/// Das Handy darf erst mit der Löschliste hinein und schreibt vorher nichts.
+async fn phone_waits(world: &World, context: &str) {
+    let ready = matches!(decrypted(&world.server).get(LEDGER), Some(Some(_)));
+    let marker = world.server.dav().files.contains_key(MARKER);
+    world.server.take_changes();
+    if marker {
+        let locked = world.phone.sync().await.gate_error;
+        assert!(matches!(locked, Some(AppError::E2eeBlocked)), "{context}");
+    }
+    if !ready {
+        let early = phone_joins(&world.phone).await;
+        let refused = matches!(early, Err(AppError::E2eeNotReady | AppError::Crypto(_)));
+        assert!(refused, "{context}: {early:?}");
+    }
+    assert_eq!(world.server.take_changes(), [""; 0], "{context}");
+}
+
+/// Nach dem Abschluss: Beide Geräte syncen, dann haben sie denselben Stand.
+async fn both_agree(world: &World, context: &str) {
+    let (desktop, phone) = (&world.desktop, &world.phone);
+    assert!(phase(desktop).is_none(), "{context}");
+    assert!(!job_file(desktop).with_extension("tmp").exists());
+    assert!(desktop.sync().await.gate_error.is_none(), "{context}");
+    phone_joins(phone).await.unwrap();
+    for device in [phone, desktop, phone] {
+        let summary = device.sync().await;
+        assert!(summary.gate_error.is_none(), "{context}");
+        assert_eq!(conflicts(device), [""; 0], "{context}");
+    }
+    // Was nur hier bleibt, kennt das Handy nicht, bis auf die alte Kopie von „Kept“.
+    let private: Vec<String> = own_state(desktop).into_iter().map(|n| n.id).collect();
+    let mut here = local_store::list_notes(desktop.app.handle());
+    here.retain(|n| !private.contains(&n.id));
+    let mut here: Vec<_> = here
+        .iter()
+        .map(|n| serde_json::to_value(n).unwrap())
+        .collect();
+    let mut there = shared_state(phone);
+    there.retain(|id, _| !private.contains(id));
+    here.sort_by_key(|n| n["id"].as_str().unwrap().to_string());
+    let there: Vec<_> = there.into_values().collect();
+    assert_eq!(here, there, "{context}");
+    nothing_private(world, context);
+}
+
+/// Was [`World::new`] hinterlassen hat, ist nach dem Wechsel noch genauso da.
+fn everything_kept(world: &World, context: &str) {
+    let get = |title: &str| world.desktop.get(world.id(title));
+    for title in [
+        "Plain", "Other", "Work", "Archived", "List", "New", "Kept", "Secret",
+    ] {
+        assert_eq!(get(title).title, title, "{context}");
+        assert!(get(title).trashed_at.is_none(), "{context}: {title}");
+    }
+    assert!(get("Trashed").trashed_at.is_some(), "{context}");
+    assert!(get("Archived").archived_at.is_some(), "{context}");
+    assert_eq!(
+        get("Work").folder_name.as_deref(),
+        Some("Work"),
+        "{context}"
+    );
+    assert_eq!(get("New").folder_name.as_deref(), Some("Work"), "{context}");
+    assert!(get("Typed").content.starts_with("typed"), "{context}");
+    assert!(get("Kept").content.starts_with("secret"), "{context}");
+    let list = get("List").checklist_items.unwrap();
+    assert_eq!(list[0].text, "Milk", "{context}");
+    let gone = get("Gone elsewhere").sync_status;
+    assert_eq!(gone, SyncStatus::DeletedOnServer, "{context}");
+    assert!(
+        world.desktop.find(world.id("Purged")).is_none(),
+        "{context}"
+    );
+}
+
+#[tokio::test]
+async fn turning_on_copies_everything_and_changes_nothing_before_the_end() {
+    let world = World::new().await;
+    let (server, desktop) = (&world.server, &world.desktop);
+    let (own, plain) = (own_state(desktop), plain_files(server));
+
+    // Bis zur Löschliste bleibt hier alles, wie es ist, und sie ist das Letzte, was geschrieben wird.
+    let dir = desktop.dir.clone();
+    let local = std::fs::read(dir.join("local.json")).unwrap();
+    let publish: Hook = Box::new(move |_| {
+        assert_eq!(std::fs::read(dir.join("local.json")).unwrap(), local);
+        assert!(!dir.join("e2ee_key.json").exists());
+        let job = std::fs::read_to_string(dir.join("e2ee_migration.json")).unwrap();
+        assert!(job.contains("PUBLISH"), "cancelling could not tell");
+    });
+    let put_ledger = format!("PUT {LEDGER}");
+    server.dav().during.insert(put_ledger.clone(), publish);
+    turn_on(desktop).await.unwrap();
+
+    let changes = server.take_changes();
+    let copied = [CLAIM, PUT_MARKER, "MKCOL /notes-e2ee-assets/"];
+    assert_eq!(changes[..3], copied);
+    let part = |r: &String| match r {
+        r if r.contains("-assets/") => 0,
+        r if r.contains("folders.json") => 2,
+        r if *r == put_ledger => 3,
+        _ => 1,
+    };
+    assert!(changes[3..].iter().map(part).is_sorted(), "{changes:?}");
+    assert_eq!(changes.last(), Some(&put_ledger));
+    check_target(&world, "finished");
+    assert_eq!(own_state(desktop), own);
+
+    // Alles, was der Desktop schon hatte, steht mit im neuen Ordner. Der erste Sync lädt nichts nach.
+    desktop.sync().await;
+    assert_eq!(server.take_writes(), [""; 0]);
+    world.phone.join(PASSPHRASE).await.unwrap();
+    for device in [&world.phone, desktop, &world.phone] {
+        assert!(device.sync().await.gate_error.is_none());
+        assert_eq!(conflicts(device), [""; 0]);
+    }
+    everything_kept(&world, "finished");
+    let phone_typed = desktop.get(world.id("Phone types")).content;
+    assert_eq!(phone_typed, "typed on the phone");
+    assert_eq!(plain_files(server), plain);
+}
+
+#[tokio::test]
+async fn turning_on_with_a_passphrase_lets_the_next_device_in_with_the_code() {
+    let (server, a, id) = plain_desktop().await;
+    start_with(&a, Confirmed::default()).await.unwrap();
+    go_on(&a).await.unwrap();
+    assert!(!job_file(&a).exists());
+    let b = Device::offline(&server);
+    b.join(RECOVERY_CODE).await.unwrap();
+    b.sync().await;
+    assert_eq!(b.get(&id).title, "Note");
+    // Ohne Auftrag gibt es nichts fortzusetzen.
+    server.dav().requests.clear();
+    go_on(&a).await.unwrap();
+    assert_eq!(server.dav().requests, [""; 0]);
+}
+
+/// Was an einer Stelle schiefgeht.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    Cut(Cut),
+    /// Ab hier ist der Datenträger voll: Diese Datei lässt sich nicht mehr speichern.
+    Full(&'static str),
+}
+
+impl Fault {
+    /// Nach `n` Anfragen, bevor die nächste wirkt.
+    fn arm(self, world: &World, n: usize) {
+        let dir = world.desktop.dir.clone();
+        world.server.after_requests(n, move |dav| match self {
+            Fault::Cut(cut) => dav.cut = Some(cut),
+            Fault::Full(file) => std::fs::create_dir(dir.join(file)).unwrap(),
+        });
+    }
+}
+
+const CUTS: [Fault; 3] = [
+    Fault::Cut(Cut::Before),
+    Fault::Cut(Cut::After),
+    Fault::Cut(Cut::Half),
+];
+
+#[tokio::test]
+async fn an_abort_at_any_request_loses_nothing() {
+    let first = World::new().await;
+    let base = first.base();
+    let requests = base.requests().await;
+    let total = requests.len();
+    // Der Auftrag wird unterwegs oft gespeichert, die übrigen Dateien erst beim Abschluss.
+    let faults = CUTS.into_iter().chain([Fault::Full("e2ee_migration.tmp")]);
+    // Halb ankommen kann nur ein PUT.
+    let is_put = |n: usize| requests.get(n).is_some_and(|r| r.starts_with("PUT"));
+    let every_n = |fault| {
+        let sensible = move |n: &usize| !matches!(fault, Fault::Cut(Cut::Half)) || is_put(*n);
+        (0..=total).filter(sensible).map(move |n| (n, fault))
+    };
+    let mut cases: Vec<(usize, Fault)> = faults.flat_map(every_n).collect();
+    let at_the_end = ["local.tmp", "sync_state.tmp", "e2ee_key.tmp"];
+    cases.extend(at_the_end.map(|file| (0, Fault::Full(file))));
+    base.for_each(&cases, async |mut world, &(n, fault)| {
+        let context = format!("{fault:?} at {n} of {total}");
+        let own = own_state(&world.desktop);
+        let plain = plain_files(&world.server);
+        fault.arm(&world, n);
+        let result = turn_on(&world.desktop).await;
+        match fault {
+            Fault::Cut(_) => assert_eq!(result.is_ok(), n == total, "{context}: {result:?}"),
+            // Auch danach gespeichert wird nur, was noch kommt.
+            Fault::Full(_) => {
+                let expected = matches!(result, Ok(()) | Err(AppError::StorageError(_)));
+                assert!(expected, "{context}: {result:?}");
+            }
+        }
+        assert_eq!(plain_files(&world.server), plain, "{context}");
+        check_target(&world, &context);
+        world.server.recover();
+        phone_waits(&world, &context).await;
+        // Kam gar kein Auftrag zustande, ist auch nichts passiert, und der Nutzer beginnt von vorn.
+        restart_and_go_on(&mut world).await;
+        if no_job_left(&world.desktop) {
+            turn_on(&world.desktop).await.unwrap();
+        }
+
+        assert_eq!(plain_files(&world.server), plain, "{context}");
+        assert!(world.server.dav().files.contains_key(LEDGER), "{context}");
+        check_target(&world, &context);
+        assert_eq!(own_state(&world.desktop), own, "{context}");
+        both_agree(&world, &context).await;
+        everything_kept(&world, &context);
+        assert_eq!(plain_files(&world.server), plain, "{context}");
+    });
+}
+
+/// Führt einen Befehl, der nur lokal arbeitet, mitten in einer Anfrage aus.
+fn at_once<T>(command: impl std::future::Future<Output = crate::error::Result<T>>) -> T {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(command).poll(&mut context) {
+        std::task::Poll::Ready(result) => result.unwrap(),
+        std::task::Poll::Pending => panic!("the command waits for something"),
+    }
+}
+
+/// Der Nutzer arbeitet weiter: tippen, löschen, wiederherstellen, verschieben, umbenennen, neu anlegen.
+fn keep_working(app: &AppHandle<MockRuntime>, ids: &HashMap<&'static str, String>) {
+    let edit = |title: &str, content: &str| {
+        let mut note = local_store::get_note(app, &ids[title]).unwrap();
+        note.content = content.to_string();
+        at_once(crate::save_note(note, app.clone()));
+    };
+    let move_to = |title: &str, folder: Option<&str>| {
+        let folder = folder.map(str::to_string);
+        at_once(crate::move_notes(
+            vec![ids[title].clone()],
+            folder,
+            app.clone(),
+        ));
+    };
+    let create = |name: &str| {
+        let name = name.to_string();
+        at_once(crate::create_folder(name, None, false, app.clone()));
+    };
+    tick();
+    edit("Plain", "typed during");
+    // Schon vor dem Auftrag geändert und nie hochgeladen (Gefahr 11).
+    edit("Typed", "typed again");
+    at_once(crate::delete_note(ids["Other"].clone(), app.clone()));
+    at_once(crate::restore_note(ids["Trashed"].clone(), app.clone()));
+    for title in ["Archived", "New"] {
+        at_once(crate::delete_note_permanent(
+            ids[title].clone(),
+            app.clone(),
+        ));
+    }
+    move_to("Work", None);
+    create("Later");
+    move_to("List", Some("Later"));
+    move_to("Image there", Some("Private"));
+    edit("Image there", "now secret");
+    let mut late = Note::new("Late".to_string(), "dev".to_string());
+    late.folder_name = Some("Work".to_string());
+    at_once(crate::save_note(late, app.clone()));
+    let (old, new) = ("Work".to_string(), "Job".to_string());
+    at_once(crate::rename_folder(old, new, app.clone()));
+}
+
+#[tokio::test]
+async fn working_on_during_any_request_is_kept() {
+    let first = World::new().await;
+    let base = first.base();
+    let total = base.requests().await.len();
+    // Danach läuft es weiter oder bricht an derselben Stelle ab.
+    let cases = |stop| (0..total).map(move |n| (n, stop));
+    let cases: Vec<(usize, bool)> = [false, true].into_iter().flat_map(cases).collect();
+    base.for_each(&cases, async |mut world, &(n, stop)| {
+        let context = format!("at {n} of {total}, stop: {stop}");
+        let plain = plain_files(&world.server);
+        let (app, ids) = (world.desktop.handle(), world.ids.clone());
+        world.server.after_requests(n, move |dav| {
+            keep_working(&app, &ids);
+            dav.cut = stop.then_some(Cut::Before);
+        });
+        let result = turn_on(&world.desktop).await;
+        assert_eq!(result.is_ok(), !stop, "{context}: {result:?}");
+        if stop {
+            restart_and_go_on(&mut world).await;
+        }
+        assert_eq!(plain_files(&world.server), plain, "{context}");
+        both_agree(&world, &context).await;
+
+        let get = |title: &str| world.desktop.get(world.id(title));
+        assert_eq!(get("Plain").content, "typed during", "{context}");
+        assert_eq!(get("Typed").content, "typed again", "{context}");
+        assert!(get("Other").trashed_at.is_some(), "{context}");
+        assert!(get("Trashed").trashed_at.is_none(), "{context}");
+        for title in ["Archived", "New"] {
+            assert!(world.desktop.find(world.id(title)).is_none(), "{context}");
+            let copy = encrypted_note(&world.server, world.id(title));
+            assert!(copy.is_none(), "{context}: {title} is back");
+        }
+        assert_eq!(get("Work").folder_name, None, "{context}");
+        assert_eq!(
+            get("List").folder_name.as_deref(),
+            Some("Later"),
+            "{context}"
+        );
+        let private = get("Image there");
+        assert_eq!(private.folder_name.as_deref(), Some("Private"), "{context}");
+        assert_eq!(private.content, "now secret", "{context}");
+        let notes = local_store::list_notes(world.phone.app.handle());
+        let late = notes.iter().find(|n| n.title == "Late").unwrap();
+        assert_eq!(late.folder_name.as_deref(), Some("Job"), "{context}");
+    });
+}
+
+/// Ein Handy war beim Marker mitten im Sync und schreibt noch Klartext.
+#[tokio::test]
+async fn plaintext_written_after_the_marker_comes_along_or_joins_later() {
+    for etags in [true, false] {
+        let server = Server::start().await;
+        server.dav().no_etags = !etags;
+        let first = World::on(server).await;
+        let base = first.base();
+        let requests = base.requests().await;
+        let total = requests.len();
+        let marker = requests.iter().position(|r| r == PUT_MARKER).unwrap();
+        // Später liest der Auftrag `/notes/` nicht mehr.
+        let last_look = requests.iter().rposition(|r| r == "PROPFIND /notes/");
+        let last_look = last_look.unwrap();
+
+        // Derselbe Sync ohne Marker, davon nur das Ergebnis.
+        let late = base.world().await;
+        let phone = &late.phone;
+        phone.edit(late.id("Plain"), "phone").await;
+        phone.edit(late.id("Typed"), "phone too").await;
+        phone.move_to(late.id("Other"), Some("Work")).await;
+        phone.purge(late.id("List")).await;
+        assets::save_asset(phone.app.handle(), IMAGE, b"phone pixels").unwrap();
+        let new = phone.write("Phone new", None).await;
+        phone.edit(&new, &format!("![](.assets/{IMAGE})")).await;
+        phone.sync().await;
+        let written = late.base();
+
+        let cases: Vec<usize> = (marker + 1..total).collect();
+        base.for_each(&cases, async |mut world, &n| {
+            let context = format!("etags: {etags}, at {n} of {total}");
+            world.phone = Device::copy_of(&written.phone, &world.server);
+            let (files, dirs) = (written.files.clone(), written.dirs.clone());
+            world.server.after_requests(n, move |dav| {
+                dav.files.retain(|p, _| p.starts_with("/notes-e2ee"));
+                dav.files.extend(files);
+                dav.dirs.extend(dirs);
+            });
+            // Verschwindet eine Datei zwischen Auflisten und Lesen, geht es beim nächsten Versuch weiter.
+            if turn_on(&world.desktop).await.is_err() {
+                go_on(&world.desktop).await.unwrap();
+            }
+            let plain = plain_files(&late.server);
+            assert_eq!(plain_files(&world.server), plain, "{context}");
+            if n <= last_look {
+                let note = encrypted_note(&world.server, &new);
+                assert!(note.is_some(), "{context}: the new note is missing");
+                let typed = encrypted_note(&world.server, world.id("Typed")).unwrap();
+                assert_eq!(typed.content, "phone too", "{context}");
+                let image = format!("/notes-e2ee-assets/{IMAGE}");
+                assert!(decrypted(&world.server).contains_key(&image), "{context}");
+            }
+
+            let (desktop, phone) = (&world.desktop, &world.phone);
+            desktop.sync().await;
+            phone_joins(phone).await.unwrap();
+            for device in [phone, desktop, phone, desktop] {
+                assert!(device.sync().await.gate_error.is_none(), "{context}");
+            }
+            // Kam es noch mit, ist nur das ein Konflikt, woran beide getippt haben. Sonst fragt das Handy
+            // bei allem nach, was dort jünger ist. Verloren geht nichts, und hier ist nichts zu entscheiden.
+            let open = [conflicts(desktop), conflicts(phone)].concat();
+            if n <= last_look {
+                assert_eq!(open, ["Typed"], "{context}");
+                assert_eq!(desktop.get(world.id("Plain")).content, "phone");
+            } else {
+                // Traf es mitten in den letzten Blick, kam ein Teil mit.
+                let here = conflicts(desktop);
+                assert!(here.is_empty() || here == ["Typed"], "{context}: {here:?}");
+            }
+            assert!(desktop.get(world.id("Typed")).content.starts_with("typed"));
+            assert_eq!(phone.get(world.id("Typed")).content, "phone too");
+            assert_eq!(phone.get(world.id("Plain")).content, "phone", "{context}");
+            for device in [desktop, phone] {
+                let folder = device.get(world.id("Other")).folder_name;
+                assert_eq!(folder.as_deref(), Some("Work"), "{context}");
+                assert_eq!(device.get(&new).title, "Phone new", "{context}");
+                assert!(assets::is_cached(device.app.handle(), IMAGE), "{context}");
+            }
+        });
+    }
+}
+
+#[tokio::test]
+async fn a_server_without_etags_works_the_same() {
+    let server = Server::start().await;
+    server.dav().no_etags = true;
+    let world = World::on(server).await;
+    let plain = plain_files(&world.server);
+    turn_on(&world.desktop).await.unwrap();
+    check_target(&world, "no etags");
+    both_agree(&world, "no etags").await;
+    everything_kept(&world, "no etags");
+    assert_eq!(plain_files(&world.server), plain);
+
+    // Nach dem Marker schreibt ein Handy noch an derselben Notiz.
+    let server = Server::start().await;
+    server.dav().no_etags = true;
+    let world = World::on(server).await;
+    let id = world.id("Typed");
+    let path = format!("/notes/{id}.json");
+    let mut theirs = world.server.note_at(&path);
+    theirs.content = "phone too".to_string();
+    let body = serde_json::to_vec(&theirs).unwrap();
+    world.server.dav().put(&path, body);
+    turn_on(&world.desktop).await.unwrap();
+    let copy = encrypted_note(&world.server, id).unwrap();
+    assert_eq!(copy.content, "phone too");
+    assert_eq!(conflicts(&world.desktop), ["Typed"]);
+}
+
+/// Der Server bestätigt, hat aber nur die Hälfte. Merkt es erst das Zurücklesen.
+fn cut_in_half(dav: &mut Dav, path: &str) {
+    let (body, _) = dav.files.get_mut(path).unwrap();
+    body.truncate(body.len() / 2);
+}
+
+#[tokio::test]
+async fn a_file_that_arrived_only_in_part_is_written_again() {
+    let first = World::new().await;
+    let base = first.base();
+    let note = format!("/notes-e2ee/{}.json", first.id("Plain"));
+    let image = format!("/notes-e2ee-assets/{IMAGE_THERE}");
+    for path in [&note, &image, "/notes-e2ee/folders.json"] {
+        let mut world = base.world().await;
+        let half = path.to_string();
+        let hook: Hook = Box::new(move |dav| cut_in_half(dav, &half));
+        world
+            .server
+            .dav()
+            .during
+            .insert(format!("GET {path}"), hook);
+        turn_on(&world.desktop).await.unwrap();
+        let puts = world.server.take_writes();
+        let put = format!("PUT {path}");
+        assert_eq!(puts.iter().filter(|r| **r == put).count(), 2, "{path}");
+        check_target(&world, path);
+
+        // Bleibt es dabei, hört er nach drei Runden auf, und niemand darf hinein.
+        world = base.world().await;
+        for _ in 0..3 {
+            let half = path.to_string();
+            let get = format!("GET {path}");
+            let again = world.server.dav().during.remove(&get);
+            let hook: Hook = Box::new(move |dav| {
+                cut_in_half(dav, &half);
+                if let Some(again) = again {
+                    dav.during.insert(get, again);
+                }
+            });
+            world
+                .server
+                .dav()
+                .during
+                .insert(format!("GET {path}"), hook);
+        }
+        let result = turn_on(&world.desktop).await;
+        assert!(matches!(result, Err(AppError::WebDav(_))), "{result:?}");
+        assert!(phase(&world.desktop) == Some(Phase::Verify));
+        assert!(!world.server.dav().files.contains_key(LEDGER));
+        restart_and_go_on(&mut world).await;
+        check_target(&world, path);
+        both_agree(&world, path).await;
+    }
+
+    // Die Löschliste schreibt erst der nächste Versuch neu.
+    let mut world = base.world().await;
+    let hook: Hook = Box::new(move |dav| {
+        let half: Hook = Box::new(|dav| cut_in_half(dav, LEDGER));
+        dav.during.insert(format!("GET {LEDGER}"), half);
+    });
+    let put = format!("PUT {LEDGER}");
+    world.server.dav().during.insert(put.clone(), hook);
+    let result = turn_on(&world.desktop).await;
+    assert!(matches!(result, Err(AppError::Crypto(_))), "{result:?}");
+    assert!(!world.desktop.dir.join("e2ee_key.json").exists());
+    phone_waits(&world, "half ledger").await;
+    restart_and_go_on(&mut world).await;
+    assert_eq!(world.server.take_writes(), [put]);
+    check_target(&world, "half ledger");
+    both_agree(&world, "half ledger").await;
+}
+
+/// Vor PUBLISH kann die Löschliste nur von einem anderen Gerät sein, das den Ordner schon benutzt.
+#[tokio::test]
+async fn a_broken_deletion_list_from_someone_else_is_not_overwritten() {
+    let world = World::new().await;
+    let begun = e2ee_migration::begin(world.desktop.app.handle(), new_job(&world.desktop), false);
+    begun.await.unwrap();
+    world.server.dav().put(LEDGER, b"SNC1 half".to_vec());
+    world.server.take_changes();
+    let result = go_on(&world.desktop).await;
+    assert!(matches!(result, Err(AppError::Crypto(_))), "{result:?}");
+    assert_eq!(world.server.take_changes(), [""; 0]);
+    assert!(phase(&world.desktop) == Some(Phase::Source));
+}
+
+#[tokio::test]
+async fn a_restored_backup_of_an_old_job_overwrites_nothing() {
+    let world = World::new().await;
+    let (server, desktop, phone) = (&world.server, &world.desktop, &world.phone);
+    // Der ganze Datenordner, wie ihn jemand in jeder Phase gesichert hätte.
+    let get_folders = "GET /notes-e2ee/folders.json";
+    let moments = [
+        (CLAIM.to_string(), "PREPARED"),
+        (PUT_MARKER.to_string(), "CLAIMED"),
+        (format!("GET {LEDGER}"), "SOURCE"),
+        ("PUT /notes-e2ee/folders.json".to_string(), "COPY"),
+        (get_folders.to_string(), "VERIFY"),
+        (format!("PUT {LEDGER}"), "PUBLISH"),
+    ];
+    let mut backups = Vec::new();
+    for (request, phase) in moments {
+        let (from, to) = (desktop.dir.clone(), new_data_dir());
+        backups.push((to.clone(), phase));
+        let hook: Hook = Box::new(move |_| copy_dir(&from, &to));
+        server.dav().during.insert(request, hook);
+    }
+    turn_on(desktop).await.unwrap();
+    both_agree(&world, "before the backup came back").await;
+
+    // Seitdem haben alle weitergearbeitet, auch dieser Rechner.
+    phone.edit(world.id("Plain"), "phone, much later").await;
+    phone.edit(world.id("Typed"), "phone, much later").await;
+    phone.purge(world.id("Other")).await;
+    let new = phone.write("Later", None).await;
+    phone.sync().await;
+    desktop.sync().await;
+    desktop.edit(world.id("Work"), "desktop, much later").await;
+    desktop.sync().await;
+    phone.sync().await;
+    server.take_changes();
+
+    for (backup, phase) in backups {
+        let job = std::fs::read_to_string(backup.join("e2ee_migration.json")).unwrap();
+        assert!(job.contains(phase), "{phase}");
+        let restored = Device::copy_of(&backup, server);
+        std::fs::remove_dir_all(&backup).unwrap();
+        let before = texts(server);
+        server.take_changes();
+        go_on(&restored).await.unwrap();
+        assert_eq!(server.take_changes(), [""; 0], "{phase}");
+        assert!(!job_file(&restored).exists(), "{phase}");
+        restored.sync().await;
+        let mut titles = vec!["Plain", "Work"];
+        if ["COPY", "VERIFY", "PUBLISH"].contains(&phase) {
+            titles.push("Typed");
+            assert_eq!(conflicts(&restored), [""; 0], "{phase}");
+        } else {
+            // Die Sicherung weiß nicht, dass ihre offene Änderung noch kopiert wurde.
+            assert_eq!(conflicts(&restored), ["Typed"], "{phase}");
+        }
+        assert_eq!(texts(server), before, "{phase}");
+        for title in titles {
+            let (mine, theirs) = (restored.get(world.id(title)), phone.get(world.id(title)));
+            assert_eq!(mine.content, theirs.content, "{phase}: {title}");
+        }
+        assert_eq!(restored.get(&new).title, "Later", "{phase}");
+        let purged = restored.find(world.id("Other"));
+        assert!(purged.is_none_or(|n| n.trashed_at.is_some()), "{phase}");
+    }
+}
+
+/// Nur lokale Ordner gehen nicht mit. Was davon noch auf dem Server liegt, geht direkt mit.
+#[tokio::test]
+async fn a_local_only_folder_leaves_only_its_server_copies_behind() {
+    let world = World::new().await;
+    let (server, desktop) = (&world.server, &world.desktop);
+    let app = desktop.app.handle();
+    // Nie auf dem Server, auch nicht in anderer Schreibweise.
+    desktop.create_folder("Ämter geheim", true).await;
+    let id = desktop.write("Never seen", Some("Ämter geheim")).await;
+    let mut other_case = desktop.get(&id);
+    other_case.folder_name = Some("ämter geheim".to_string());
+    local_store::put_note(app, &other_case);
+    // Die Kopie auf dem Server zeigt ein Bild, das es nur noch hier gibt.
+    let path = format!("/notes/Private/{}.json", world.id("Kept"));
+    let mut copy = server.note_at(&path);
+    copy.content = format!("old copy ![](.assets/{IMAGE})");
+    server.dav().put(&path, serde_json::to_vec(&copy).unwrap());
+    assets::save_asset(app, IMAGE, b"kept here only").unwrap();
+    // Gerade erst hineingeschoben: Die alte Datei räumt die Warteschlange weg.
+    desktop.move_to(world.id("Work"), Some("Private")).await;
+
+    let own = own_state(desktop);
+    turn_on(desktop).await.unwrap();
+    assert_eq!(own_state(desktop), own);
+    let kept = encrypted_note(server, world.id("Kept")).unwrap();
+    assert_eq!(kept.content, copy.content);
+    assert_eq!(kept.folder_name.as_deref(), Some("Private"));
+    for id in [&id, world.id("Secret"), world.id("Work")] {
+        assert!(encrypted_note(server, id).is_none());
+    }
+    let files = decrypted(server);
+    assert!(!files.contains_key(&format!("/notes-e2ee-assets/{IMAGE}")));
+    let folders = files["/notes-e2ee/folders.json"].clone().unwrap();
+    assert!(!String::from_utf8(folders).unwrap().contains("geheim"));
+    nothing_private(&world, "copied");
+    desktop.sync().await;
+    assert_eq!(own_state(desktop), own);
+    assert!(encrypted_note(server, world.id("Kept")).is_some());
+}
+
+/// Androids strenge Leser lehnen sonst die ganze Datei ab.
+#[tokio::test]
+async fn both_shared_files_pass_the_strict_readers_of_android() {
+    let world = World::new().await;
+    let (server, desktop) = (&world.server, &world.desktop);
+    let umlauts = "ä".repeat(40);
+    let folders = serde_json::json!([
+        {"name": "work", "color": "#112233", "updatedAt": 4_000_000_000_000_i64},
+        {"name": "WORK", "updatedAt": 5},
+        {"name": umlauts},
+        {"name": "not/valid", "updatedAt": 1},
+        {"name": "x".repeat(65), "updatedAt": 1},
+        {"name": "Old", "updatedAt": -5, "deleted": true},
+        "From an old version",
+    ]);
+    let plain = world.id("Plain");
+    let ledger = serde_json::json!({"deletedNotes": [
+        {"id": "", "deletedAt": 1, "deviceId": "x"},
+        {"id": "gone", "deletedAt": -1, "deviceId": " "},
+        {"id": "gone too", "deletedAt": 7, "deviceId": "phone"},
+        {"id": plain, "deletedAt": 4_000_000_000_000_i64, "deviceId": "phone"},
+    ]});
+    server
+        .dav()
+        .put("/notes/folders.json", folders.to_string().into_bytes());
+    server
+        .dav()
+        .put(LEDGER_PLAIN, ledger.to_string().into_bytes());
+    turn_on(desktop).await.unwrap();
+
+    let files = decrypted(server);
+    let json = |path: &str| -> serde_json::Value {
+        serde_json::from_slice(files[path].as_ref().unwrap()).unwrap()
+    };
+    let ledger = json(LEDGER);
+    assert_eq!(ledger["version"], 1);
+    let records = ledger["deletedNotes"].as_array().unwrap();
+    let ids: Vec<&str> = records.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["gone", "gone too"], "what is there is not deleted");
+    for record in records {
+        assert!(!record["deviceId"].as_str().unwrap().trim().is_empty());
+        assert!(record["deletedAt"].as_i64().unwrap() >= 0);
+    }
+    let folders = json("/notes-e2ee/folders.json");
+    let mut names = BTreeSet::new();
+    for folder in folders.as_array().unwrap() {
+        let name = folder["name"].as_str().unwrap();
+        assert!(folders::validate_folder_name(name), "{name}");
+        assert!(names.insert(name.to_lowercase()), "{name} is there twice");
+        assert!(folder["updatedAt"].as_i64().unwrap() >= 0);
+        assert!(folder["deleted"].is_boolean());
+        assert!(folder.get("localOnly").is_none());
+    }
+    let expected = ["from an old version", "old", "work", &umlauts];
+    assert_eq!(names.iter().collect::<Vec<_>>(), expected);
+    let work = folders.as_array().unwrap().iter();
+    let work = work.filter(|f| f["name"] == "work").count();
+    assert_eq!(work, 1, "the newer entry wins");
+}
+
+#[tokio::test]
+async fn a_missing_image_stops_nothing_and_a_late_one_comes_along() {
+    let first = World::new().await;
+    let base = first.base();
+    let there = format!("/notes-assets/{IMAGE_THERE}");
+    let copied = format!("/notes-e2ee-assets/{IMAGE_THERE}");
+
+    // Weder hier noch auf dem Server.
+    let world = base.world().await;
+    world.server.dav().files.remove(&there);
+    turn_on(&world.desktop).await.unwrap();
+    let files = decrypted(&world.server);
+    assert!(!files.contains_key(&copied) && files.contains_key(LEDGER));
+    // Das Handy hat es noch und trägt es nach.
+    assets::save_asset(world.phone.app.handle(), IMAGE_THERE, b"pixels there").unwrap();
+    phone_joins(&world.phone).await.unwrap();
+    world.phone.sync().await;
+    world.desktop.sync().await;
+    assert!(assets::is_cached(world.desktop.app.handle(), IMAGE_THERE));
+
+    // Es kommt erst an, während schon kopiert wird.
+    let world = base.world().await;
+    let (body, _) = world.server.dav().files.remove(&there).unwrap();
+    let path = there.clone();
+    let late: Hook = Box::new(move |dav| drop(dav.put(&path, body)));
+    let put_folders = "PUT /notes-e2ee/folders.json".to_string();
+    world.server.dav().during.insert(put_folders, late);
+    turn_on(&world.desktop).await.unwrap();
+    assert!(decrypted(&world.server)[&copied].is_some());
+
+    // Es verschwindet zwischen Liste und Lesen: anhalten, beim nächsten Anlauf ohne es weiter.
+    let mut world = base.world().await;
+    let path = there.clone();
+    let gone: Hook = Box::new(move |dav| drop(dav.files.remove(&path)));
+    let get = format!("GET {there}");
+    world.server.dav().during.insert(get, gone);
+    turn_on(&world.desktop).await.unwrap_err();
+    assert!(!world.server.dav().files.contains_key(&copied));
+    restart_and_go_on(&mut world).await;
+    assert!(!world.server.dav().files.contains_key(&copied));
+
+    // Ein Fehler des Servers heißt nicht „fehlt“.
+    for request in [
+        "PROPFIND /notes-assets/".to_string(),
+        format!("GET {there}"),
+    ] {
+        let mut world = base.world().await;
+        world.server.fail(&request, 503);
+        let result = turn_on(&world.desktop).await;
+        assert!(matches!(result, Err(AppError::WebDav(_))), "{result:?}");
+        assert!(!world.server.dav().files.contains_key(LEDGER));
+        restart_and_go_on(&mut world).await;
+        check_target(&world, &request);
+    }
+}
+
+/// Die halbe Datei einer Notiz, die es danach nicht mehr gibt, hielte sonst den Abschluss für immer auf.
+#[tokio::test]
+async fn leftovers_of_an_earlier_attempt_are_removed() {
+    let first = World::new().await;
+    let base = first.base();
+    let path = format!("/notes-e2ee/{}.json", first.id("Plain"));
+    for moved in [false, true] {
+        let mut world = base.world().await;
+        let put = format!("PUT {path}");
+        world.server.dav().lost.insert(put.clone(), Some(20));
+        assert!(turn_on(&world.desktop).await.is_err());
+        assert_eq!(world.server.dav().files[&path].0.len(), 20);
+        if moved {
+            world
+                .desktop
+                .move_to(world.id("Plain"), Some("Private"))
+                .await;
+        } else {
+            world.desktop.purge(world.id("Plain")).await;
+        }
+        restart_and_go_on(&mut world).await;
+        assert!(!world.server.dav().files.contains_key(&path));
+        assert_eq!(world.desktop.find(world.id("Plain")).is_some(), moved);
+        // Beim Beitritt des Handys ist die Löschung schon eingetragen.
+        world.desktop.sync().await;
+        phone_joins(&world.phone).await.unwrap();
+        world.phone.sync().await;
+        let back = world.server.dav().files.contains_key(&path);
+        assert_eq!(back, moved, "only the phone still shares it");
+    }
+}
+
+/// Der Marker wird vor dem Kopieren, nach dem Prüfen und nach dem Veröffentlichen verglichen.
+#[tokio::test]
+async fn a_folder_removed_or_replaced_at_any_request_ends_the_job_harmlessly() {
+    let first = World::new().await;
+    let base = first.base();
+    let requests = base.requests().await;
+    let total = requests.len();
+    let marker = requests.iter().position(|r| r == PUT_MARKER).unwrap();
+    let put_ledger = format!("PUT {LEDGER}");
+    let publish = requests.iter().position(|r| *r == put_ledger).unwrap();
+    let is_marker = |r: &String| *r == format!("GET {MARKER}");
+    let last_check = requests.iter().rposition(is_marker).unwrap();
+    let mkcol = "MKCOL /notes-e2ee-assets/";
+    let first_write = requests.iter().position(|r| r == mkcol).unwrap();
+    assert_eq!(requests[first_write - 1], format!("GET {MARKER}"));
+    assert_eq!(requests[publish - 1], format!("GET {MARKER}"));
+    assert_eq!(requests[publish + 1], format!("GET {MARKER}"));
+
+    let cases = |foreign| (marker + 1..total).map(move |n| (n, foreign));
+    let cases: Vec<(usize, bool)> = [false, true].into_iter().flat_map(cases).collect();
+    base.for_each(&cases, async |world, &(n, foreign)| {
+        let context = format!("at {n} of {total}, foreign: {foreign}");
+        let (server, desktop) = (&world.server, &world.desktop);
+        let (before, plain) = (local_state(desktop), plain_files(server));
+        let (their_marker, their_key) = foreign_marker();
+        let their_note = crypto::seal(&their_key, &crypto::note_context("x"), b"{}").unwrap();
+        let theirs = their_note.clone();
+        let text = their_marker.clone().into_bytes();
+        server.after_requests(n, move |dav| {
+            dav.files.retain(|p, _| !p.starts_with("/notes-e2ee"));
+            dav.dirs.retain(|p| !p.starts_with("/notes-e2ee"));
+            if foreign {
+                dav.dirs.insert("/notes-e2ee/".to_string());
+                dav.dirs.insert("/notes-e2ee-assets/".to_string());
+                dav.put(MARKER, text);
+                dav.put("/notes-e2ee/x.json", theirs);
+            }
+        });
+        let result = turn_on(desktop).await;
+        assert_eq!(plain_files(server), plain, "{context}");
+        if foreign && n > last_check {
+            // Beim Abschluss ausgetauscht. Der nächste Sync sieht es und hält an.
+            server.take_changes();
+            let gate = desktop.sync().await.gate_error;
+            let locked = matches!(gate, Some(AppError::E2eeBlocked | AppError::E2eeMigrating));
+            assert!(locked, "{context}: {gate:?}");
+            assert_eq!(server.take_changes(), [""; 0], "{context}");
+            everything_kept(&world, &context);
+            assert!(conflicts(desktop).is_empty(), "{context}");
+            return;
+        }
+        assert!(result.is_err(), "{context}");
+        assert_eq!(local_state(desktop), before, "{context}");
+        if n < publish {
+            assert!(!server.dav().files.contains_key(LEDGER), "{context}");
+        }
+        if n < first_write {
+            let ours = |path: &&String| path.starts_with("/notes-e2ee");
+            let there = server.dav().files.keys().filter(ours).count();
+            assert_eq!(there, if foreign { 2 } else { 0 }, "{context}");
+        }
+        if n <= last_check && phase(desktop).is_some() {
+            // Noch vor der nächsten Prüfung an etwas anderem gescheitert.
+            server.take_changes();
+            let again = go_on(desktop).await;
+            let gone = matches!(again, Err(AppError::E2eeTargetGone));
+            let blocked = matches!(again, Err(AppError::E2eeBlocked));
+            assert!(if foreign { blocked } else { gone }, "{context}: {again:?}");
+            assert_eq!(server.take_changes(), [""; 0], "{context}");
+        }
+        if foreign {
+            assert!(server.dav().files[MARKER].0 == their_marker.into_bytes());
+            assert!(server.dav().files["/notes-e2ee/x.json"].0 == their_note);
+            assert!(no_job_left(desktop), "{context}");
+            return;
+        }
+        // Weg: abbrechen und neu beginnen ist gefahrlos.
+        cancel(desktop, false).await.unwrap();
+        assert!(no_job_left(desktop), "{context}");
+        turn_on(desktop).await.unwrap();
+        check_target(&world, &context);
+        both_agree(&world, &context).await;
+        everything_kept(&world, &context);
+    });
+}
+
+/// Nach dem Umstellen, aber vor dem Speichern des Schlüssels abgebrochen: Inzwischen kennt der
+/// gemeinsame Stand jüngere Texte als der Auftrag.
+#[tokio::test]
+async fn a_second_attempt_to_finish_invents_no_conflict() {
+    let mut world = World::new().await;
+    let lost = format!("PUT {LEDGER}");
+    world.server.dav().lost.insert(lost, None);
+    assert!(turn_on(&world.desktop).await.is_err());
+    world.server.recover();
+    phone_joins(&world.phone).await.unwrap();
+    world.phone.sync().await;
+    world.phone.edit(world.id("Typed"), "phone").await;
+    world.phone.sync().await;
+
+    let full = world.desktop.dir.join("e2ee_key.tmp");
+    std::fs::create_dir(&full).unwrap();
+    let result = go_on(&world.desktop).await;
+    assert!(
+        matches!(result, Err(AppError::StorageError(_))),
+        "{result:?}"
+    );
+    std::fs::remove_dir(&full).unwrap();
+    assert_eq!(world.desktop.get(world.id("Typed")).content, "phone");
+    world.desktop.edit(world.id("Typed"), "desktop again").await;
+    restart_and_go_on(&mut world).await;
+    world.desktop.sync().await;
+    world.phone.sync().await;
+    assert_eq!(conflicts(&world.desktop), [""; 0]);
+    assert_eq!(world.phone.get(world.id("Typed")).content, "desktop again");
+}
+
+#[tokio::test]
+async fn a_redirected_or_refused_copy_is_no_success() {
+    let first = World::new().await;
+    let base = first.base();
+    let name = format!("{}.json", first.id("Plain"));
+    let put = format!("PUT /notes-e2ee/{name}");
+    for code in [202, 301, 303, 403, 507] {
+        let mut world = base.world().await;
+        let plain = plain_files(&world.server);
+        if matches!(code, 301 | 303) {
+            let to = (code, format!("/notes/{name}"));
+            world.server.dav().moved.insert(put.clone(), to);
+        } else {
+            world.server.fail(&put, code);
+        }
+        let result = turn_on(&world.desktop).await;
+        assert!(
+            matches!(result, Err(AppError::WebDav(_))),
+            "{code}: {result:?}"
+        );
+        assert!(!world.server.dav().files.contains_key(LEDGER), "{code}");
+        assert_eq!(plain_files(&world.server), plain, "{code}");
+        world.server.dav().moved.clear();
+        restart_and_go_on(&mut world).await;
+        check_target(&world, "after a refusal");
+    }
+}
+
+/// Der Auftrag kann Tage dauern. Was bis dahin offen oder gelöscht ist, entscheidet sich wie sonst.
+#[tokio::test]
+async fn open_conflicts_and_queued_deletions_are_settled_after_turning_on() {
+    let world = World::new().await;
+    let (server, desktop, phone) = (&world.server, &world.desktop, &world.phone);
+    // Beide haben „Plain“ geändert, hier ist der Konflikt noch offen.
+    let path = format!("/notes/{}.json", world.id("Plain"));
+    let mut theirs = server.note_at(&path);
+    theirs.content = "from the server".to_string();
+    server
+        .dav()
+        .put(&path, serde_json::to_vec(&theirs).unwrap());
+    let mut mine = desktop.get(world.id("Plain"));
+    mine.content = "mine".to_string();
+    mine.sync_status = SyncStatus::Conflict;
+    local_store::put_note(desktop.app.handle(), &mine);
+    // Hier fehlt die andere Seite inzwischen ganz.
+    let alone = world.id("Phone types");
+    let mut mine = desktop.get(alone);
+    mine.sync_status = SyncStatus::Conflict;
+    local_store::put_note(desktop.app.handle(), &mine);
+    let path = format!("/notes/{alone}.json");
+    server.dav().files.remove(&path).unwrap();
+    // Gelöscht, aber noch in der Warteschlange.
+    desktop.purge(world.id("Other")).await;
+    // Vom Server genommen und danach wieder herausgeholt: Der Eintrag löscht erst nach dem Abschluss.
+    let folder = "Work".to_string();
+    let hide = crate::set_folder_local_only(folder, true, true, desktop.handle());
+    hide.await.unwrap();
+    desktop.move_to(world.id("Work"), None).await;
+    // Auf dem Server fehlt eine Notiz, ohne dass sie jemand gelöscht hat.
+    let lost = format!("/notes/{}.json", world.id("Archived"));
+    server.dav().files.remove(&lost);
+
+    turn_on(desktop).await.unwrap();
+    let changes = server.take_changes();
+    let other = world.id("Other");
+    assert!(!changes.iter().any(|r| r.contains(other)), "{changes:?}");
+    let copy = encrypted_note(server, world.id("Plain")).unwrap();
+    assert_eq!(copy.content, "from the server");
+    assert_eq!(conflicts(desktop), ["Phone types", "Plain"]);
+    assert_eq!(desktop.get(world.id("Plain")).content, "mine");
+    assert!(encrypted_note(server, alone).is_none());
+    assert!(encrypted_note(server, world.id("Archived")).is_some());
+
+    desktop.sync().await;
+    phone_joins(phone).await.unwrap();
+    for device in [phone, desktop, phone, desktop] {
+        device.sync().await;
+    }
+    assert_eq!(conflicts(desktop), ["Phone types", "Plain"]);
+    assert!(desktop.get(world.id("Work")).trashed_at.is_none());
+    for id in [world.id("Work"), world.id("Archived")] {
+        assert!(encrypted_note(server, id).is_some());
+        assert_eq!(desktop.get(id).sync_status, SyncStatus::Synced);
+    }
+    assert!(encrypted_note(server, other).is_none());
+    assert!(phone.find(other).is_none_or(|n| n.trashed_at.is_some()));
+    for id in [world.id("Plain"), alone] {
+        desktop.resolve(id, "keep_mine").await.unwrap();
+    }
+    desktop.sync().await;
+    phone.sync().await;
+    assert_eq!(phone.get(alone).content, desktop.get(alone).content);
+    assert_eq!(phone.get(world.id("Plain")).content, "mine");
+}
+
+/// Ein anderes Gerät hat gerade noch endgültig gelöscht. Das gilt, solange hier niemand daran getippt hat.
+#[tokio::test]
+async fn a_note_purged_elsewhere_just_before_the_copy_does_not_come_back() {
+    let world = World::new().await;
+    let (server, desktop) = (&world.server, &world.desktop);
+    for title in ["Other", "Typed"] {
+        world.phone.purge(world.id(title)).await;
+    }
+    world.phone.sync().await;
+    turn_on(desktop).await.unwrap();
+    assert!(encrypted_note(server, world.id("Other")).is_none());
+    assert!(encrypted_note(server, world.id("Typed")).is_some());
+    desktop.sync().await;
+    assert!(encrypted_note(server, world.id("Other")).is_none());
+    assert!(desktop.get(world.id("Typed")).content.starts_with("typed"));
+}
+
+/// Dasselbe, während schon kopiert wird: Die Kopie muss wieder weg.
+#[tokio::test]
+async fn a_note_purged_elsewhere_during_the_copy_is_taken_out_again() {
+    let world = World::new().await;
+    let (server, desktop) = (&world.server, &world.desktop);
+    let other = world.id("Other");
+    let before = server.dav().files.clone();
+    world.phone.purge(other).await;
+    world.phone.sync().await;
+    let after = std::mem::replace(&mut server.dav().files, before);
+    let purge: Hook = Box::new(move |dav| {
+        dav.files.retain(|path, _| !path.starts_with("/notes/"));
+        let plain = after.into_iter().filter(|(p, _)| p.starts_with("/notes/"));
+        dav.files.extend(plain);
+    });
+    let put_folders = "PUT /notes-e2ee/folders.json".to_string();
+    server.dav().during.insert(put_folders, purge);
+    server.take_changes();
+    turn_on(desktop).await.unwrap();
+    let writes = server.take_changes();
+    let copy = format!("/notes-e2ee/{other}.json");
+    assert!(writes.contains(&format!("PUT {copy}")), "{writes:?}");
+    assert!(!server.dav().files.contains_key(&copy));
+    desktop.sync().await;
+    assert!(desktop.find(other).is_none_or(|n| n.trashed_at.is_some()));
+    assert!(!server.dav().files.contains_key(&copy));
+}
+
+/// Halb verschoben liegt eine Notiz an zwei Plätzen. Die ältere Datei darf die neuere nicht verdrängen.
+#[tokio::test]
+async fn the_newer_of_two_files_of_a_note_is_copied() {
+    let world = World::new().await;
+    let (server, id) = (&world.server, world.id("Plain"));
+    let mut old = server.note_at(&format!("/notes/{id}.json"));
+    old.content = "from before the move".to_string();
+    old.updated_at -= 1000;
+    let path = format!("/notes/Work/{id}.json");
+    server.dav().put(&path, serde_json::to_vec(&old).unwrap());
+    turn_on(&world.desktop).await.unwrap();
+    let copy = encrypted_note(server, id).unwrap();
+    assert_eq!(copy.content, "Plain text");
+    assert_eq!(copy.folder_name, None);
+    both_agree(&world, "two files").await;
+    assert_eq!(world.desktop.get(id).content, "Plain text");
+}
+
+/// Eine ältere Version hat sich den gemeinsamen Text noch nicht gemerkt.
+#[tokio::test]
+async fn typing_after_the_copy_is_no_conflict_without_a_remembered_text() {
+    let world = World::new().await;
+    let mut bases = load_bases(world.desktop.app.handle());
+    bases.texts.clear();
+    save_bases(world.desktop.app.handle(), &bases);
+    let (app, id) = (world.desktop.handle(), world.id("Plain").to_string());
+    let typing: Hook = Box::new(move |_| {
+        let mut note = local_store::get_note(&app, &id).unwrap();
+        note.content = "typed late".to_string();
+        at_once(crate::save_note(note, app.clone()));
+    });
+    let put_folders = "PUT /notes-e2ee/folders.json".to_string();
+    world.server.dav().during.insert(put_folders, typing);
+    turn_on(&world.desktop).await.unwrap();
+    assert_eq!(world.desktop.get(world.id("Plain")).content, "typed late");
+    both_agree(&world, "no remembered text").await;
+    assert_eq!(world.phone.get(world.id("Plain")).content, "typed late");
+}
+
+/// Der Auftrag kann den Klartextordner nicht ändern, auch nicht aus Versehen.
+#[tokio::test]
+async fn the_strict_client_refuses_plaintext_and_doubtful_answers() {
+    let (server, a, id) = plain_desktop().await;
+    let plain = a.client.strict().unwrap();
+    for file in [File::Note(id), File::Folders, File::Deletions] {
+        assert!(plain.write(&file, b"x".to_vec()).await.is_err());
+        assert!(plain.remove(&file).await.is_err());
+    }
+    assert_eq!(server.take_changes(), [""; 0]);
+
+    // 202 heißt „vielleicht später“.
+    let encrypted = a.client.with_key(vec![7; 32]).strict().unwrap();
+    server.fail(&format!("PUT {LEDGER}"), 202);
+    let accepted = encrypted.write(&File::Deletions, b"{}".to_vec()).await;
+    assert!(matches!(accepted, Err(AppError::WebDav(_))), "{accepted:?}");
 }

@@ -30,7 +30,7 @@ pub enum NoteType {
 }
 
 /// Ein Item in einer Checkliste
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChecklistItem {
     /// UUID v4 für das Item
@@ -55,7 +55,7 @@ pub struct ChecklistItem {
 }
 
 /// Eine Notiz
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Note {
     /// UUID v4, auch Dateiname
@@ -345,7 +345,7 @@ impl From<&Note> for NoteMetadata {
 
 /// Ein Eintrag im gemeinsamen Lösch-Ledger (`deletions.json`).
 /// camelCase entspricht exakt dem Android-`DeletionTracker`-Format (cross-app contract).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeletionRecord {
     pub id: String,
@@ -356,7 +356,7 @@ pub struct DeletionRecord {
 /// Gemeinsames Lösch-Ledger für permanente Notiz-Löschungen (`deletions.json`).
 /// Gelesen und geschrieben von Desktop und Android, damit ein Permanent-Delete
 /// auf einem Gerät nicht auf dem anderen als "versehentlich" gewertet wird.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct DeletionLedger {
     #[serde(default)]

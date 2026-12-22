@@ -8,17 +8,22 @@
 
 use crate::crypto::{generate_master_key, CryptoError, Marker, KEY_BYTES};
 use crate::error::{AppError, Result};
-use crate::models::{Note, SyncStatus};
+use crate::folders::FolderMeta;
+use crate::models::{DeletionLedger, Note, SyncStatus};
 use crate::store::{remove_if_present, replace_file};
-use crate::webdav::{Dir, NoteFile, StrictClient, WebDavClient};
+use crate::sync_queue::{self, PendingDeletion};
+use crate::webdav::{etags_match, Dir, File, NoteFile, StrictClient, WebDavClient};
 use crate::{assets, e2ee, local_store, sync_engine};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager, Runtime};
 
 const JOB_FILE: &str = "e2ee_migration.json";
+
+/// So oft wird nachgebessert, bevor der Auftrag auf den nächsten Versuch wartet.
+const ROUNDS: usize = 3;
 
 /// Namen wie Android (`MigrationPhase`). `SWITCHING` fehlt: Lokal stellt hier erst der Abschluss um.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -42,8 +47,6 @@ pub struct Migration {
     /// Text der eigenen `e2ee.json`. Liegt dort ein anderer, gehört der Ordner einem anderen Gerät.
     pub marker: String,
     pub key: [u8; KEY_BYTES],
-    /// Lesbare Notizdateien in `{sync_folder}/`, aus denen kopiert wird.
-    pub sources: Vec<NoteFile>,
     /// Je Notiz der `text_hash` des Textes, der aus dem lokalen Stand kopiert wurde. Beim Abschluss der
     /// gemeinsame Stand, sonst wäre eine Änderung danach ein Konflikt mit sich selbst.
     pub copied: HashMap<String, String>,
@@ -109,8 +112,8 @@ pub struct Confirmed {
 }
 
 /// Verschlüsselung einschalten: prüfen, normal synchronisieren, Auftrag speichern, Ordner und Marker
-/// anlegen. Bis zum Auftrag ist bei einem Fehler nichts passiert, danach geht es mit [`resume`] weiter
-/// oder mit [`cancel`] zurück.
+/// anlegen. Kopiert wird erst mit [`resume`]. Bis zum Auftrag ist bei einem Fehler nichts passiert,
+/// danach geht es mit [`resume`] weiter oder mit [`cancel`] zurück.
 #[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 6
 pub async fn start(
     app: &AppHandle<impl Runtime>,
@@ -141,7 +144,6 @@ pub async fn start(
         phase: Phase::Prepared,
         marker: marker.map_err(storage)??,
         key,
-        sources: Vec::new(),
         copied: HashMap::new(),
         deletions: None,
     };
@@ -167,44 +169,19 @@ pub async fn check(
     }
     ensure_no_conflicts(app)?;
 
-    let source = client.strict()?;
-    let files = source.list_notes().await?;
-    let files = files.ok_or_else(|| AppError::FolderNotFound("sync folder".to_string()))?;
+    let source = Source::read(app, &client.strict()?, &[]).await?;
+    if confirmed.skip_missing_images {
+        return Ok(());
+    }
     let mut notes = local_store::list_notes(app);
     notes.retain(|n| {
         n.sync_status != SyncStatus::DeletedOnServer
             && !local_store::is_local_only(app, n.folder_name.as_deref())
     });
-    let mut unreadable = Vec::new();
-    for file in &files {
-        match source.note(file).await {
-            Ok(note) => notes.push(note),
-            Err(AppError::ParseError(_)) => unreadable.push(file_name(app, file)),
-            Err(e) => return Err(e),
-        }
-    }
-    let shared = [
-        ("folders.json", source.folders().await.map(drop)),
-        ("deletions.json", source.deletions().await.map(drop)),
-    ];
-    for (name, result) in shared {
-        match result {
-            Err(AppError::ParseError(_)) => unreadable.push(name.to_string()),
-            result => result?,
-        }
-    }
-    if !unreadable.is_empty() {
-        return Err(AppError::E2eeSourceUnreadable(quoted(unreadable)));
-    }
-
-    if confirmed.skip_missing_images {
-        return Ok(());
-    }
-    let images = source.list(Dir::Assets).await?.unwrap_or_default();
-    let on_server: HashSet<String> = images.into_iter().map(|e| e.name).collect();
+    notes.extend(source.notes.into_iter().map(|(_, note)| note));
     notes.retain(|n| {
         let mut names = assets::extract_asset_names(&n.content).into_iter();
-        names.any(|name| !on_server.contains(&name) && !assets::is_cached(app, &name))
+        names.any(|name| !source.images.contains(&name) && !assets::is_cached(app, &name))
     });
     if notes.is_empty() {
         return Ok(());
@@ -229,24 +206,15 @@ pub async fn begin(
         }
         return Err(e);
     }
-    proceed(app, job, replace_leftover).await
+    claim(app, job, replace_leftover).await.map(drop)
 }
 
-/// Den offenen Auftrag fortsetzen, nach jedem Fehler und jedem Neustart. `replace_leftover` wie in
-/// [`Confirmed`].
-#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 6
-pub async fn resume(app: &AppHandle<impl Runtime>, replace_leftover: bool) -> Result<()> {
-    match load(app)? {
-        Some(job) => proceed(app, job, replace_leftover).await,
-        None => Ok(()),
-    }
-}
-
-async fn proceed(
+/// Ordner und Marker anlegen, oder nachsehen, ob es noch die eigenen sind. Danach darf kopiert werden.
+pub async fn claim(
     app: &AppHandle<impl Runtime>,
     mut job: Migration,
     replace_leftover: bool,
-) -> Result<()> {
+) -> Result<Migration> {
     let target = target_of(app, &job)?.with_key(job.key.to_vec()).strict()?;
     let found = target.marker().await?;
     if job.phase == Phase::Prepared && found.is_none() {
@@ -283,7 +251,7 @@ async fn proceed(
     if job.phase < Phase::Source {
         advance(app, &mut job, Phase::Source)?;
     }
-    Ok(())
+    Ok(job)
 }
 
 fn advance(app: &AppHandle<impl Runtime>, job: &mut Migration, phase: Phase) -> Result<()> {
@@ -302,6 +270,334 @@ fn replaced_by(app: &AppHandle<impl Runtime>, marker: &str) -> AppError {
         Ok(()) => AppError::E2eeBlocked,
         Err(e) => e,
     }
+}
+
+/// Der eigene Marker steht noch da, seit [`claim`] hat ihn niemand entfernt oder ersetzt.
+async fn ensure_ours(
+    app: &AppHandle<impl Runtime>,
+    target: &StrictClient,
+    job: &Migration,
+) -> Result<()> {
+    match target.marker().await? {
+        Some(text) if text == job.marker => Ok(()),
+        Some(text) => Err(replaced_by(app, &text)),
+        None => Err(AppError::E2eeTargetGone),
+    }
+}
+
+// ── Kopieren ────────────────────────────────────────────────────────────────
+
+/// Den offenen Auftrag bis zum Ende ausführen, auch nach jedem Fehler und jedem Neustart. Der lokale
+/// Bestand und `{sync_folder}/` bleiben bis zum Abschluss, wie sie sind. `replace_leftover` wie in
+/// [`Confirmed`].
+#[cfg_attr(not(test), expect(dead_code))] // Slice 7, Schritt 6
+pub async fn resume(app: &AppHandle<impl Runtime>, replace_leftover: bool) -> Result<()> {
+    let Some(job) = load(app)? else {
+        return Ok(());
+    };
+    let mut job = claim(app, job, replace_leftover).await?;
+    let client = target_of(app, &job)?;
+    let target = client.with_key(job.key.to_vec()).strict()?;
+
+    let ledger = match target.deletions().await {
+        // Schon veröffentlicht, vielleicht vor Monaten: Der Auftrag kann aus einer zurückgespielten
+        // Sicherung stammen. Andere Geräte schreiben dort längst, also nur noch beitreten.
+        Ok(Some(ledger)) => ledger,
+        Ok(None) => publish(app, &mut job, &client.strict()?, &target).await?,
+        // Der eigene Versuch kam nur halb an. Vor PUBLISH ist sie nie von hier.
+        Err(AppError::Crypto(_) | AppError::ParseError(_)) if job.phase == Phase::Publish => {
+            publish(app, &mut job, &client.strict()?, &target).await?
+        }
+        Err(e) => return Err(e),
+    };
+    e2ee::enter_own(&client, app, &job.key, ledger, job.copied).await?;
+    discard(app)
+}
+
+/// Alles kopieren und prüfen, dann die Löschliste: Ab ihr dürfen andere Geräte beitreten.
+async fn publish(
+    app: &AppHandle<impl Runtime>,
+    job: &mut Migration,
+    from: &StrictClient,
+    target: &StrictClient,
+) -> Result<DeletionLedger> {
+    if job.phase != Phase::Publish {
+        let ledger = copy(app, job, from, target).await?;
+        ensure_ours(app, target, job).await?;
+        job.deletions = Some(serde_json::to_string_pretty(&ledger).map_err(storage)?);
+        // Vor dem PUT: Daran erkennt `cancel`, dass es zu spät ist.
+        advance(app, job, Phase::Publish)?;
+    }
+    let text = job.deletions.clone();
+    let text = text.ok_or_else(|| storage("the deletion list is missing"))?;
+    target.write(&File::Deletions, text.into_bytes()).await?;
+    ensure_ours(app, target, job).await?;
+    let ledger = target.deletions().await?;
+    ledger.ok_or_else(|| AppError::FolderNotFound("deletions.json".to_string()))
+}
+
+/// Kopieren, bis alles lesbar im neuen Ordner steht und sich der alte nicht mehr ändert. Gibt die
+/// Löschliste für den neuen zurück.
+async fn copy(
+    app: &AppHandle<impl Runtime>,
+    job: &mut Migration,
+    from: &StrictClient,
+    target: &StrictClient,
+) -> Result<DeletionLedger> {
+    let mut source = Source::read(app, from, &[]).await?;
+    let mut plan = make_plan(app, job, &source)?;
+    // Von einem früheren Versuch. Ob es noch stimmt, sagt die Prüfung.
+    let notes = target.list_notes().await?.ok_or(AppError::E2eeTargetGone)?;
+    let mut present: BTreeSet<File> = notes.into_iter().map(|f| File::Note(f.id)).collect();
+    // Inzwischen gelöscht oder verschoben. Halb angekommen hielte so eine Datei den Abschluss an.
+    let mut stale: Vec<File> = present.iter().cloned().collect();
+    stale.retain(|file| !plan.contains_key(file));
+    let images = target.list(Dir::Assets).await?;
+    let mut images_dir = images.is_some();
+    present.extend(images.into_iter().flatten().map(|e| File::Asset(e.name)));
+
+    let mut open: BTreeSet<File> = plan.keys().cloned().collect();
+    for _ in 0..ROUNDS {
+        ensure_ours(app, target, job).await?;
+        // Vor dem ersten Schreiben gespeichert, damit `copied` nie weniger weiß als der Server.
+        advance(app, job, Phase::Copy)?;
+        if !images_dir {
+            target.create_dir(Dir::Assets).await?;
+            images_dir = true;
+        }
+        for file in &stale {
+            target.remove(file).await?;
+        }
+        for file in open.iter().filter(|f| !present.contains(f)) {
+            let content = match file {
+                File::Asset(name) => image(app, from, name).await?,
+                _ => plan[file].clone(),
+            };
+            target.write(file, content).await?;
+        }
+        present.clear();
+        advance(app, job, Phase::Verify)?;
+
+        let mut wrong = BTreeSet::new();
+        for file in open {
+            let complete = match target.read(&file).await {
+                // Ein Bild, das sich entschlüsseln lässt, ist vollständig.
+                Ok(Some(found)) => matches!(file, File::Asset(_)) || found == plan[&file],
+                Ok(None) | Err(AppError::Crypto(_)) => false,
+                Err(e) => return Err(e),
+            };
+            if !complete {
+                wrong.insert(file);
+            }
+        }
+        // Ein Handy, das beim Marker mitten im Sync war, kann noch geschrieben haben. Was hier inzwischen
+        // getippt wurde, zählt dagegen nicht, das lädt der erste Sync danach hoch.
+        stale.clear();
+        let now = Source::read(app, from, &source.notes).await?;
+        if now != source {
+            let next = make_plan(app, job, &now)?;
+            let changed = next
+                .iter()
+                .filter(|(file, text)| plan.get(file) != Some(text));
+            wrong.extend(changed.map(|(file, _)| file.clone()));
+            wrong.retain(|file| next.contains_key(file));
+            stale.extend(plan.into_keys().filter(|file| !next.contains_key(file)));
+            (source, plan) = (now, next);
+        }
+        if wrong.is_empty() && stale.is_empty() {
+            return deletions(app, source.deletions, &plan);
+        }
+        open = wrong;
+    }
+    let error = format!("The encrypted copy is still incomplete after {ROUNDS} attempts");
+    Err(AppError::WebDav(error))
+}
+
+/// `{sync_folder}/`, streng gelesen.
+#[derive(PartialEq)]
+struct Source {
+    notes: Vec<(NoteFile, Note)>,
+    folders: Vec<FolderMeta>,
+    deletions: DeletionLedger,
+    /// Namen in `{sync_folder}-assets/`.
+    images: BTreeSet<String>,
+}
+
+impl Source {
+    /// Nennt alle Dateien, die da, aber nicht lesbar sind. `known`: vom letzten Lesen, was denselben ETag
+    /// hat, wird nicht noch einmal geholt.
+    async fn read(
+        app: &AppHandle<impl Runtime>,
+        client: &StrictClient,
+        known: &[(NoteFile, Note)],
+    ) -> Result<Self> {
+        let files = client.list_notes().await?;
+        let files = files.ok_or_else(|| AppError::FolderNotFound("sync folder".to_string()))?;
+        let mut unreadable = Vec::new();
+        let mut notes = Vec::new();
+        for file in files {
+            // ponytail: O(n²), aber ohne Request je Notiz. Ab einigen tausend Notizen eine HashMap.
+            let same = known.iter().find(|(f, _)| f.etag.is_some() && *f == file);
+            if let Some(same) = same {
+                notes.push(same.clone());
+                continue;
+            }
+            let note = client.note(&file).await.map(Some);
+            let name = || file_name(app, &file);
+            if let Some(note) = readable(note, name, &mut unreadable)? {
+                notes.push((file, note));
+            }
+        }
+        let folders = client.folders().await;
+        let folders = readable(folders, || "folders.json".to_string(), &mut unreadable)?;
+        let deletions = client.deletions().await;
+        let deletions = readable(deletions, || "deletions.json".to_string(), &mut unreadable)?;
+        if !unreadable.is_empty() {
+            return Err(AppError::E2eeSourceUnreadable(quoted(unreadable)));
+        }
+        let images = client.list(Dir::Assets).await?.unwrap_or_default();
+        Ok(Self {
+            notes,
+            folders: folders.unwrap_or_default(),
+            deletions: deletions.unwrap_or_default(),
+            images: images.into_iter().map(|e| e.name).collect(),
+        })
+    }
+}
+
+/// Eine Datei, die da, aber nicht zu verstehen ist, kommt mit Namen in `unreadable`.
+fn readable<T>(
+    result: Result<Option<T>>,
+    name: impl FnOnce() -> String,
+    unreadable: &mut Vec<String>,
+) -> Result<Option<T>> {
+    match result {
+        Err(AppError::ParseError(_)) => {
+            unreadable.push(name());
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
+/// Was im neuen Ordner stehen soll. Bilder ohne Inhalt, den holt erst [`image`]. Merkt in `copied`, welche
+/// Texte aus dem lokalen Stand kommen.
+fn make_plan(
+    app: &AppHandle<impl Runtime>,
+    job: &mut Migration,
+    source: &Source,
+) -> Result<BTreeMap<File, Vec<u8>>> {
+    let bases = sync_engine::load_bases(app);
+    let queue = sync_queue::all_deletions(app);
+    let purged = |id: &str| queue.iter().any(|d| d.id == id && !d.is_move);
+    let private = |n: &Note| local_store::is_local_only(app, n.folder_name.as_deref());
+    let local: HashMap<String, Note> = local_store::list_notes(app)
+        .into_iter()
+        .filter(|n| !purged(&n.id))
+        .map(|n| (n.id.clone(), n))
+        .collect();
+
+    let mut notes: BTreeMap<&str, &Note> = BTreeMap::new();
+    let mut etags = HashMap::new();
+    for (file, note) in &source.notes {
+        let same_folder =
+            |d: &PendingDeletion| e2ee::same_folder(d.folder.as_deref(), file.folder.as_deref());
+        // Gerade erst in einen nur lokalen Ordner geschoben: Diese Datei räumt die Warteschlange weg.
+        let leaving = local.get(&note.id).is_some_and(&private)
+            && queue.iter().any(|d| d.id == note.id && same_folder(d));
+        // Halb verschoben liegt sie an zwei Plätzen, dann gilt die neuere.
+        let older = notes.get(note.id.as_str());
+        let older = older.is_some_and(|n| n.updated_at > note.updated_at);
+        if !purged(&note.id) && !leaving && !older {
+            notes.insert(&note.id, note);
+            etags.insert(&note.id, file.etag.as_deref());
+        }
+    }
+    job.copied.retain(|id, _| !notes.contains_key(id.as_str()));
+    for (id, mine) in &local {
+        // Im Konflikt entscheidet der Nutzer, bis dahin gilt die Fassung vom Server.
+        let stays = matches!(
+            mine.sync_status,
+            SyncStatus::Conflict | SyncStatus::DeletedOnServer
+        );
+        if stays || private(mine) {
+            continue;
+        }
+        let from_here = match notes.get(id.as_str()) {
+            // Sonst hat sie dort seit dem letzten Sync jemand geändert. Den Abgleich macht der Abschluss.
+            Some(theirs) => {
+                let unchanged = match etags[id] {
+                    Some(etag) => etags_match(Some(etag), bases.etags.get(id).map(String::as_str)),
+                    // Server ohne ETags: Dann zählen Text und Zeit.
+                    None => {
+                        bases.texts.get(id) == Some(&theirs.text_hash())
+                            && theirs.updated_at <= mine.updated_at
+                    }
+                };
+                unchanged || e2ee::same_note(mine, theirs)
+            }
+            // Dort gerade endgültig gelöscht, das entfernt sie wie sonst auch hier.
+            None => {
+                let mut records = source.deletions.deleted_notes.iter();
+                let deleted = records.any(|r| r.id == *id && r.deleted_at >= mine.updated_at);
+                mine.sync_status != SyncStatus::Synced || !deleted
+            }
+        };
+        if from_here {
+            job.copied.insert(id.clone(), mine.text_hash());
+            notes.insert(id, mine);
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    for (id, note) in notes {
+        for name in assets::extract_asset_names(&note.content) {
+            let here = !private(note) && assets::is_cached(app, &name);
+            if here || source.images.contains(&name) {
+                files.insert(File::Asset(name), Vec::new());
+            } else {
+                // Schon vorher verloren. Hat es ein anderes Gerät noch, lädt es das nach dem Beitritt hoch.
+                eprintln!("[e2ee] image {name} is missing, continuing without it");
+            }
+        }
+        let text = serde_json::to_vec_pretty(&e2ee::with_status(note, SyncStatus::Synced));
+        files.insert(File::Note(id.to_string()), text.map_err(storage)?);
+    }
+    let folders = local_store::folders_for_new_target(app, source.folders.clone());
+    let folders = serde_json::to_vec_pretty(&folders).map_err(storage)?;
+    files.insert(File::Folders, folders);
+    Ok(files)
+}
+
+/// Inhalt eines Bildes, von hier oder aus `{sync_folder}-assets/`.
+async fn image(app: &AppHandle<impl Runtime>, from: &StrictClient, name: &str) -> Result<Vec<u8>> {
+    if assets::is_cached(app, name) {
+        let bytes = std::fs::read(assets::asset_path(app, name)?);
+        return bytes.map_err(|e| AppError::Io(e.to_string()));
+    }
+    let bytes = from.read(&File::Asset(name.to_string())).await?;
+    bytes.ok_or_else(|| AppError::WebDav(format!("{name} was removed while copying")))
+}
+
+/// Löschliste für den neuen Ordner. Androids strenger Leser lehnt sie ohne Version und mit leeren Feldern
+/// ab. Was dort liegt, ist nicht gelöscht.
+fn deletions(
+    app: &AppHandle<impl Runtime>,
+    mut ledger: DeletionLedger,
+    plan: &BTreeMap<File, Vec<u8>>,
+) -> Result<DeletionLedger> {
+    let device_id = crate::get_or_create_device_id(app, &app.state())?;
+    ledger.version = 1;
+    ledger
+        .deleted_notes
+        .retain(|r| !r.id.trim().is_empty() && !plan.contains_key(&File::Note(r.id.clone())));
+    for record in &mut ledger.deleted_notes {
+        record.deleted_at = record.deleted_at.max(0);
+        if record.device_id.trim().is_empty() {
+            record.device_id = device_id.clone();
+        }
+    }
+    Ok(ledger)
 }
 
 // ── Abbrechen ───────────────────────────────────────────────────────────────

@@ -93,7 +93,7 @@ const E2EE_MARKER: &str = "\"simple-notes-e2ee\"";
 const E2EE_MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Eine Notizdatei auf dem Server, `folder` `None` = Root.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NoteFile {
     pub id: String,
     pub folder: Option<String>,
@@ -1089,6 +1089,19 @@ impl WebDavClient {
         self.timeout + Duration::from_secs(bytes as u64 / MIN_BYTES_PER_SEC)
     }
 
+    /// Inhalt einer Antwort ohne eigene Zeitgrenze. Die Frist zählt ab `started`.
+    async fn read_body(&self, mut response: Response, started: Instant) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let left = self.time_for(body.len()).saturating_sub(started.elapsed());
+            let chunk = tokio::time::timeout(left, response.chunk()).await;
+            match chunk.map_err(network)?.map_err(network)? {
+                Some(chunk) => body.extend_from_slice(&chunk),
+                None => return Ok(body),
+            }
+        }
+    }
+
     /// Lädt ein Asset vom Server (`{sync_folder}-assets/{name}`).
     pub async fn get_asset(&self, name: &str) -> Result<Vec<u8>> {
         let url = self.asset_url(name);
@@ -1100,22 +1113,14 @@ impl WebDavClient {
             // Die Größe steht erst in der Antwort. Die Frist wächst deshalb mit dem, was schon da ist.
             .timeout(Duration::MAX)
             .send();
-        let mut response = tokio::time::timeout(self.timeout, request)
+        let response = tokio::time::timeout(self.timeout, request)
             .await
             .map_err(network)?
             .map_err(network)?;
 
         match response.status() {
             StatusCode::OK => {
-                let mut body = Vec::new();
-                loop {
-                    let left = self.time_for(body.len()).saturating_sub(started.elapsed());
-                    let chunk = tokio::time::timeout(left, response.chunk()).await;
-                    match chunk.map_err(network)?.map_err(network)? {
-                        Some(chunk) => body.extend_from_slice(&chunk),
-                        None => break,
-                    }
-                }
+                let body = self.read_body(response, started).await?;
                 // Vor dem Speichern: Ciphertext im lokalen Bilderordner bliebe dort für immer.
                 self.open(&crypto::asset_context(name), body)
             }
@@ -1248,6 +1253,16 @@ pub struct Entry {
     pub etag: Option<String>,
 }
 
+/// Eine Datei des Sync-Ordners. Die Reihenfolge ist die beim Kopieren: Bilder vor den Notizen, die sie
+/// zeigen, die Löschliste zuletzt.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum File {
+    Asset(String),
+    Note(String),
+    Folders,
+    Deletions,
+}
+
 /// Zugriff für das Einschalten der Verschlüsselung (Android: `WebDavClient.forMigration`). Dort ist
 /// die Antwort ein Beweis, „frei" oder „leer" kostet sonst Notizen. Der normale Sync darf raten, die
 /// Leser in [`WebDavClient`] bleiben deshalb nachsichtig.
@@ -1370,6 +1385,10 @@ impl StrictClient {
             .delete(&url)
             .header("Authorization", &self.0.auth_header);
         // 207 heißt: Ein Teil ist noch da.
+        self.gone(&url, request).await
+    }
+
+    async fn gone(&self, url: &str, request: RequestBuilder) -> Result<()> {
         match self
             .send(&format!("DELETE {url}"), request, &[200, 204])
             .await
@@ -1436,6 +1455,74 @@ impl StrictClient {
 
     pub async fn deletions(&self) -> Result<Option<DeletionLedger>> {
         self.0.read_deletions_strict().await
+    }
+
+    /// Adresse und Kontext der Verschlüsselung. Eine Notiz liegt hier immer in der Wurzel.
+    fn place(&self, file: &File) -> (String, String) {
+        match file {
+            File::Asset(name) => (self.0.asset_url(name), crypto::asset_context(name)),
+            File::Note(id) => (self.0.note_json_url(None, id), crypto::note_context(id)),
+            File::Folders => (self.0.folders_file_url(), crypto::FOLDERS.to_string()),
+            File::Deletions => (self.0.deletions_file_url(), crypto::DELETIONS.to_string()),
+        }
+    }
+
+    /// Entschlüsselter Inhalt. `Crypto` heißt: Die Datei ist da, aber unlesbar, etwa halb angekommen.
+    pub async fn read(&self, file: &File) -> Result<Option<Vec<u8>>> {
+        let (url, context) = self.place(file);
+        let started = Instant::now();
+        let request = self
+            .0
+            .client
+            .get(&url)
+            .header("Authorization", &self.0.auth_header)
+            .timeout(Duration::MAX);
+        let what = format!("GET {url}");
+        let response = self.send(&what, request, &[200]);
+        let response = tokio::time::timeout(self.0.timeout, response).await;
+        let response = match response.map_err(network)? {
+            Err(AppError::FolderNotFound(_)) => return Ok(None),
+            response => response?,
+        };
+        let body = self.0.read_body(response, started).await?;
+        self.0.open(&context, body).map(Some)
+    }
+
+    /// Löscht eine Datei im verschlüsselten Ordner. Schon weg ist auch recht.
+    pub async fn remove(&self, file: &File) -> Result<()> {
+        let (url, _) = self.place(file);
+        if !self.0.encrypted() {
+            return Err(AppError::WebDav(format!("Refused to delete {url}")));
+        }
+        let request = self
+            .0
+            .client
+            .delete(&url)
+            .header("Authorization", &self.0.auth_header);
+        self.gone(&url, request).await
+    }
+
+    /// Schreibt oder ersetzt eine Datei im verschlüsselten Ordner. Ob alles ankam, sagt erst
+    /// [`Self::read`].
+    pub async fn write(&self, file: &File, content: Vec<u8>) -> Result<()> {
+        let (url, context) = self.place(file);
+        // Der Klartext bleibt beim Einschalten, wie er ist.
+        if !self.0.encrypted() {
+            return Err(AppError::WebDav(format!("Refused to write {url}")));
+        }
+        let content = self.0.seal(&context, content)?;
+        let request = self
+            .0
+            .client
+            .put(&url)
+            .header("Authorization", &self.0.auth_header)
+            .header("Content-Type", "application/octet-stream")
+            .timeout(self.0.time_for(content.len()))
+            .body(content);
+        // 202 und 207 bestätigen den Schreibvorgang nicht (Android-Parität).
+        self.send(&format!("PUT {url}"), request, &[200, 201, 204])
+            .await?;
+        Ok(())
     }
 }
 
@@ -3006,6 +3093,12 @@ mod tests {
         assert!(matches!(small, Err(AppError::NetworkError(_))));
         let note = Note::new("Note".to_string(), "dev".to_string());
         assert!(client.save_note(&note, false, None).await.is_err());
+        // Beim Kopieren in den verschlüsselten Ordner gilt dasselbe.
+        let strict = client.with_key(vec![7; 32]).strict().unwrap();
+        let file = File::Asset("a.png".to_string());
+        strict.write(&file, large).await.unwrap();
+        let small = strict.write(&file, b"small".to_vec()).await;
+        assert!(matches!(small, Err(AppError::NetworkError(_))));
     }
 
     /// Schickt sofort `first` Bytes eines Bildes mit `total` Bytes, den Rest nach `pause`.
@@ -3031,6 +3124,10 @@ mod tests {
         let url = slow_image(2 * second, 3 * second, 1500).await;
         let image = impatient(&url).get_asset("a.png").await.unwrap();
         assert_eq!(image, vec![7; 3 * second]);
+        let url = slow_image(2 * second, 3 * second, 1500).await;
+        let strict = impatient(&url).strict().unwrap();
+        let image = strict.read(&File::Asset("a.png".to_string())).await;
+        assert_eq!(image.unwrap(), Some(vec![7; 3 * second]));
 
         // Kommt nichts mehr, endet es nach der gewöhnlichen Frist, egal wie groß das Bild ist.
         let url = slow_image(10, 100 * second, 60_000).await;

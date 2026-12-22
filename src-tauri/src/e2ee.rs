@@ -1,7 +1,7 @@
 //! E2EE-Zustand des Sync-Ziels: gespeicherter Masterkey plus Marker auf dem Server. Dazu der Wechsel:
 //! einem verschlüsselten Ordner beitreten und zurück auf Klartext, wenn anderswo ausgeschaltet wurde.
 //! Gegenstück zu Androids `E2eeKeyStore`, `E2eeState`, `E2eeGate.state` und `E2eeSwitch`. Das Format
-//! selbst steht in `crypto.rs`. Einrichten und Ausschalten bleiben bei Android.
+//! selbst steht in `crypto.rs`, das Einschalten in `e2ee_migration.rs`. Ausschalten kann nur Android.
 
 use crate::crypto::{CryptoError, Marker};
 use crate::error::{AppError, Result};
@@ -198,15 +198,46 @@ pub async fn join(
     let Some(unlocked) = unlock(client, secret).await? else {
         return Ok(()); // Der nächste Sync sieht es selbst.
     };
+    enter(client, app, unlocked, HashMap::new()).await
+}
+
+/// Abschluss des Einschaltens: dem eigenen Ordner beitreten, mit dem Schlüssel aus dem Auftrag.
+/// `copied`: je Notiz der Hash des Textes, den dieses Gerät dorthin kopiert hat.
+pub async fn enter_own(
+    client: &WebDavClient,
+    app: &AppHandle<impl Runtime>,
+    key: &[u8],
+    ledger: DeletionLedger,
+    copied: HashMap<String, String>,
+) -> Result<()> {
+    let unlocked = Unlocked {
+        target: client.with_key(key.to_vec()),
+        key: key.to_vec(),
+        ledger,
+    };
+    enter(client, app, unlocked, copied).await
+}
+
+async fn enter(
+    client: &WebDavClient,
+    app: &AppHandle<impl Runtime>,
+    unlocked: Unlocked,
+    copied: HashMap<String, String>,
+) -> Result<()> {
     let copies = read_all(&unlocked.target).await?;
     if !copies.unreadable.is_empty() {
         let mut ids: Vec<String> = copies.unreadable.into_iter().collect();
         ids.sort_unstable();
         return Err(AppError::E2eeUnreadable(ids.join(", ")));
     }
-    let texts = shared_texts(app, Some(client), &copies).await?;
+    let mut bases = shared_bases(app, Some(client), &copies).await?;
+    // Jünger als der letzte Sync, sonst wäre eine Änderung nach dem Kopieren ein Konflikt mit sich selbst.
+    // Beim zweiten Versuch nach `switch_target` ist es umgekehrt.
+    if !sync_engine::encrypts(app, &client.e2ee_marker_url()) {
+        bases.texts.extend(copied);
+    }
 
-    let (bases, _) = reconcile(app, &copies, &unlocked.ledger, &texts, false)?;
+    let (bases, _) = reconcile(app, bases, &copies, &unlocked.ledger, false)?;
     unlocked.adopt(app, &bases)
 }
 
@@ -228,7 +259,7 @@ pub async fn leave(
     client.ensure_directories(write_markdown).await?;
     let mut ledger = client.read_deletions_strict().await?.unwrap_or_default();
     let mut copies = read_all(client).await?;
-    let texts = shared_texts(app, None, &copies).await?;
+    let bases = shared_bases(app, None, &copies).await?;
     // Verschlüsselt endgültig Gelöschtes zählt nicht als Fassung im Ziel.
     let mut purged = Vec::new();
     if outdated {
@@ -242,7 +273,7 @@ pub async fn leave(
         }
     }
 
-    let (bases, moved) = reconcile(app, &copies, &ledger, &texts, outdated)?;
+    let (bases, moved) = reconcile(app, bases, &copies, &ledger, outdated)?;
     // Anders als verschlüsselt ist ein anderer Ordner hier eine andere Datei.
     sync_queue::enqueue_move_deletions(app, &moved);
     // Der nächste Sync löscht den alten Klartext und trägt die Notizen in die Löschliste ein.
@@ -329,33 +360,32 @@ async fn list_all(target: &WebDavClient) -> Result<Vec<NoteFile>> {
     Ok(listing.files)
 }
 
-/// Gemeinsame Texte, die [`sync_engine::Bases`] noch nicht kennt, weil der Desktop beim Update auf
-/// diese Version schon gesperrt war. Eine Notiz ohne offene Änderung ist selbst der gemeinsame Stand.
+/// Gemeinsamer Stand, ergänzt um Texte, die er noch nicht kennt, weil der Desktop beim Update auf diese
+/// Version schon gesperrt war. Eine Notiz ohne offene Änderung ist selbst der gemeinsame Stand.
 /// Für eine geänderte zählt beim Beitritt die alte Klartextdatei aus `plain`, wenn sie noch die ist,
 /// auf der die Änderung aufsetzt: Die Migration auf Android lässt sie liegen.
-async fn shared_texts(
+async fn shared_bases(
     app: &AppHandle<impl Runtime>,
     plain: Option<&WebDavClient>,
     copies: &Copies,
-) -> Result<HashMap<String, String>> {
-    let known = sync_engine::load_bases(app);
-    let mut texts = HashMap::new();
+) -> Result<sync_engine::Bases> {
+    let mut bases = sync_engine::load_bases(app);
     let mut wanted = HashMap::new();
     for note in local_store::list_notes(app) {
-        if known.texts.contains_key(&note.id) || !copies.notes.contains_key(&note.id) {
+        if bases.texts.contains_key(&note.id) || !copies.notes.contains_key(&note.id) {
             continue;
         }
         if note.sync_status == SyncStatus::Synced {
-            texts.insert(note.id.clone(), note.text_hash());
-        } else if let Some(etag) = known.etags.get(&note.id) {
-            wanted.insert(note.id, etag);
+            bases.texts.insert(note.id.clone(), note.text_hash());
+        } else if let Some(etag) = bases.etags.get(&note.id) {
+            wanted.insert(note.id, etag.clone());
         }
     }
     let Some(plain) = plain.filter(|_| !wanted.is_empty()) else {
-        return Ok(texts);
+        return Ok(bases);
     };
     let places = match list_all(plain).await {
-        Err(AppError::FolderNotFound(_)) => return Ok(texts),
+        Err(AppError::FolderNotFound(_)) => return Ok(bases),
         places => places?,
     };
     for NoteFile { id, folder, .. } in places {
@@ -364,27 +394,26 @@ async fn shared_texts(
         };
         match plain.get_note_with_etag(&id, folder.as_deref()).await {
             Ok((note, found)) if etags_match(found.as_deref(), Some(etag)) => {
-                texts.insert(id, note.text_hash());
+                bases.texts.insert(id, note.text_hash());
             }
             Ok(_) | Err(AppError::NoteNotFound(_) | AppError::ParseError(_)) => {}
             Err(e) => return Err(e),
         }
     }
-    Ok(texts)
+    Ok(bases)
 }
 
 /// Je lokaler Notiz den Stand gegen ihre Fassung im Ziel bestimmen und in einem Schreibvorgang
-/// ablegen. Gibt den neuen gemeinsamen Stand zurück, dazu Fassungen, die im Ziel in einem anderen
-/// Ordner liegen als hier. `outdated`: Das Ziel ist älter als der letzte gemeinsame Stand.
+/// ablegen. `bases` ist der bisherige gemeinsame Stand. Gibt den neuen zurück, dazu Fassungen, die im
+/// Ziel in einem anderen Ordner liegen als hier. `outdated`: Das Ziel ist älter als der bisherige Stand.
 #[allow(clippy::type_complexity)]
 fn reconcile(
     app: &AppHandle<impl Runtime>,
+    mut bases: sync_engine::Bases,
     copies: &Copies,
     ledger: &DeletionLedger,
-    texts: &HashMap<String, String>,
     outdated: bool,
 ) -> Result<(sync_engine::Bases, Vec<(String, Option<String>)>)> {
-    let mut bases = sync_engine::load_bases(app);
     let mut elsewhere = Vec::new();
     let queue = sync_queue::all_deletions(app);
     let folders = local_store::active_folders(app);
@@ -427,7 +456,7 @@ fn reconcile(
             .iter()
             .any(|d| d.is_move && d.id == *id && !same_folder(d.folder.as_deref(), folder));
         let follow = !moved_here && copy.trashed_at.is_none() && !local_only(copy_folder);
-        let base = bases.texts.get(id).or_else(|| texts.get(id)).cloned();
+        let base = bases.texts.get(id).cloned();
         // Was dort seitdem doch jemand geändert hat, wird wie sonst abgeglichen.
         let keep_mine = outdated
             && copy.updated_at < local.updated_at
@@ -493,7 +522,7 @@ fn reconciled(local: &Note, copy: &Note, base: Option<&str>, follow_folder: bool
     }
 }
 
-fn with_status(note: &Note, sync_status: SyncStatus) -> Note {
+pub(crate) fn with_status(note: &Note, sync_status: SyncStatus) -> Note {
     Note {
         sync_status,
         ..note.clone()
@@ -501,12 +530,12 @@ fn with_status(note: &Note, sync_status: SyncStatus) -> Note {
 }
 
 /// Alles gleich außer dem Status, der nur auf dem Gerät etwas bedeutet.
-fn same_note(a: &Note, b: &Note) -> bool {
+pub(crate) fn same_note(a: &Note, b: &Note) -> bool {
     let json = |n| serde_json::to_value(with_status(n, SyncStatus::Synced)).ok();
     json(a) == json(b)
 }
 
-fn same_folder(a: Option<&str>, b: Option<&str>) -> bool {
+pub(crate) fn same_folder(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => same_name(a, b),
         (a, b) => a == b,
