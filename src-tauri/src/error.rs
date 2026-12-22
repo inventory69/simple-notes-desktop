@@ -58,6 +58,10 @@ pub enum AppError {
     #[error("Sync paused: this sync folder uses a newer encryption format. Update Simple Notes Desktop to sync. Until then, nothing on the server is changed and your notes stay on this computer.")]
     E2eeNewerVersion,
 
+    /// Dieses Gerät schaltet die Verschlüsselung gerade ein ([`crate::e2ee_migration`]).
+    #[error("Sync paused: this computer is still encrypting this sync folder. To change the server, the username or the sync folder, cancel that first. Your notes stay on this computer.")]
+    E2eeMigrating,
+
     #[error("Wrong passphrase or recovery code.")]
     E2eeWrongSecret,
 
@@ -99,6 +103,7 @@ impl AppError {
             Self::E2eeBlocked => Some("e2ee_active"),
             Self::E2eeMarkerGone => Some("e2ee_marker_gone"),
             Self::E2eeNewerVersion => Some("e2ee_newer_version"),
+            Self::E2eeMigrating => Some("e2ee_migrating"),
             _ => None,
         }
     }

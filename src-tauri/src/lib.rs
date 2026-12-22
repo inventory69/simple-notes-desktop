@@ -3,6 +3,7 @@ mod assets;
 mod calendar;
 mod crypto;
 mod e2ee;
+mod e2ee_migration;
 mod error;
 mod folders;
 mod images;
@@ -94,16 +95,17 @@ pub(crate) fn get_or_create_device_id(
 // ============ TAURI COMMANDS ============
 
 #[tauri::command]
-async fn connect(
+async fn connect<R: Runtime>(
     url: String,
     username: String,
     password: String,
     sync_folder: Option<String>,
-    app: AppHandle,
+    app: AppHandle<R>,
     device_id_state: State<'_, DeviceIdState>,
     state: State<'_, WebDavState>,
 ) -> Result<bool> {
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
+    keep_target_while_migrating(&app, &url, &username, &folder)?;
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
     e2ee::check_connection(&client, &app, markdown_export_enabled(&app)).await?;
 
@@ -525,7 +527,9 @@ async fn get_credentials(app: AppHandle) -> Result<Option<Credentials>> {
 }
 
 #[tauri::command]
-async fn save_credentials(credentials: Credentials, app: AppHandle) -> Result<()> {
+async fn save_credentials<R: Runtime>(credentials: Credentials, app: AppHandle<R>) -> Result<()> {
+    let folder = saved_string(&app, "sync_folder")?.unwrap_or_else(|| "notes".to_string());
+    keep_target_while_migrating(&app, &credentials.url, &credentials.username, &folder)?;
     let store = app.store("settings.json")?;
 
     store.set("server_url", serde_json::json!(credentials.url));
@@ -538,7 +542,8 @@ async fn save_credentials(credentials: Credentials, app: AppHandle) -> Result<()
 }
 
 #[tauri::command]
-async fn clear_credentials(app: AppHandle) -> Result<()> {
+async fn clear_credentials<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    e2ee_migration::ensure_none(&app)?;
     let store = app.store("settings.json")?;
 
     store.delete("server_url");
@@ -583,7 +588,12 @@ async fn get_settings(app: AppHandle) -> Result<Settings> {
 }
 
 #[tauri::command]
-async fn save_settings(settings: Settings, app: AppHandle) -> Result<()> {
+async fn save_settings<R: Runtime>(settings: Settings, app: AppHandle<R>) -> Result<()> {
+    // Ohne Server ist der Ordner noch kein Ziel, dann prüft `save_credentials` beides.
+    if let Some(url) = saved_string(&app, "server_url")? {
+        let username = saved_string(&app, "username")?.unwrap_or_default();
+        keep_target_while_migrating(&app, &url, &username, &settings.sync_folder)?;
+    }
     let store = app.store("settings.json")?;
 
     let value = serde_json::to_value(&settings).map_err(|e| AppError::ParseError(e.to_string()))?;
@@ -1087,8 +1097,8 @@ async fn set_folder_local_only<R: Runtime>(
 }
 
 #[tauri::command]
-async fn sync(
-    app: AppHandle,
+async fn sync<R: Runtime>(
+    app: AppHandle<R>,
     device_id_state: State<'_, DeviceIdState>,
     state: State<'_, WebDavState>,
     sync_lock: State<'_, SyncLockState>,
@@ -1233,6 +1243,7 @@ async fn count_unsynced(app: AppHandle) -> Result<UnsyncedCounts> {
 /// anstößt — nichts wird hier gelöscht oder heruntergeladen.
 #[tauri::command]
 async fn migrate_to_new_target<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    e2ee_migration::ensure_none(&app)?;
     local_store::queue_upload(&app, |_| true)?;
     sync_engine::clear_bases(&app);
     Ok(())
@@ -1245,6 +1256,8 @@ async fn migrate_to_new_target<R: Runtime>(app: AppHandle<R>) -> Result<()> {
 // LAN-Server ein einmaliger, vernachlässigbarer Zusatz-Traffic; reuse statt Sonderlogik.
 #[tauri::command]
 async fn backfill_markdown<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    // Danach gibt es keinen Spiegel mehr, und „offen" gälte beim Abschluss als hier geändert.
+    e2ee_migration::ensure_none(&app)?;
     // Verschlüsselt gibt es keinen Spiegel, es lüde nur jede Notiz neu hoch.
     if configured_target(&app)?.is_some_and(|c| e2ee::status(&app, &c).encrypted) {
         return Ok(());
@@ -1272,6 +1285,7 @@ async fn replace_with_new_target<R: Runtime>(
     state: State<'_, WebDavState>,
     sync_lock: State<'_, SyncLockState>,
 ) -> Result<()> {
+    e2ee_migration::ensure_none(&app)?;
     let folder = sync_folder.unwrap_or_else(|| "notes".to_string());
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
     e2ee::check_connection(&client, &app, markdown_export_enabled(&app)).await?;
@@ -1287,6 +1301,8 @@ async fn replace_with_new_target<R: Runtime>(
     }
 
     let _guard = sync_lock.0.lock().await;
+    // Noch einmal: Während des Wartens kann das Einschalten begonnen haben, und ab hier ist alles weg.
+    e2ee_migration::ensure_none(&app)?;
 
     local_store::clear_all_notes(&app);
     local_store::clear_all_folders(&app);
@@ -1306,6 +1322,31 @@ async fn replace_with_new_target<R: Runtime>(
     Ok(())
 }
 
+/// Solange die Verschlüsselung eingeschaltet wird, bleiben Server, Ordner und Nutzer. Das gespeicherte
+/// Ziel geht immer, auch mit unlesbarem Auftrag: So lassen sich Passwort und übrige Einstellungen
+/// ändern. Sonst nur das Ziel des Auftrags, falls `settings.json` verloren ging.
+fn keep_target_while_migrating(
+    app: &AppHandle<impl Runtime>,
+    url: &str,
+    username: &str,
+    folder: &str,
+) -> Result<()> {
+    let Err(migrating) = e2ee_migration::ensure_none(app) else {
+        return Ok(());
+    };
+    let client = WebDavClient::new(url, "", "", folder)?;
+    let saved_user = saved_string(app, "username")?;
+    if is_saved_target(app, &client)? && saved_user.as_deref() == Some(username) {
+        return Ok(());
+    }
+    match e2ee_migration::load(app) {
+        Ok(Some(job)) if job.target == client.e2ee_marker_url() && job.username == username => {
+            Ok(())
+        }
+        _ => Err(migrating),
+    }
+}
+
 /// Gleicher Server und gleicher Ordner wie gespeichert?
 fn is_saved_target(app: &AppHandle<impl Runtime>, client: &WebDavClient) -> Result<bool> {
     let saved = configured_target(app)?;
@@ -1314,13 +1355,16 @@ fn is_saved_target(app: &AppHandle<impl Runtime>, client: &WebDavClient) -> Resu
 
 /// Client für das gespeicherte Ziel, nur für seine URLs. Geht auch ohne Verbindung.
 fn configured_target(app: &AppHandle<impl Runtime>) -> Result<Option<WebDavClient>> {
-    let store = app.store("settings.json")?;
-    let get = |key: &str| store.get(key).and_then(|v| v.as_str().map(String::from));
-    let Some(url) = get("server_url") else {
+    let Some(url) = saved_string(app, "server_url")? else {
         return Ok(None);
     };
-    let folder = get("sync_folder").unwrap_or_else(|| "notes".to_string());
+    let folder = saved_string(app, "sync_folder")?.unwrap_or_else(|| "notes".to_string());
     WebDavClient::new(&url, "", "", &folder).map(Some)
+}
+
+fn saved_string(app: &AppHandle<impl Runtime>, key: &str) -> Result<Option<String>> {
+    let value = app.store("settings.json")?.get(key);
+    Ok(value.and_then(|v| v.as_str().map(String::from)))
 }
 
 /// Verschlüsselung des gespeicherten Ziels, Stand des letzten Syncs. Ohne Request.
@@ -1331,9 +1375,9 @@ async fn e2ee_status(app: AppHandle) -> Result<e2ee::Status> {
 
 /// Mit Passphrase oder Recovery-Code entsperren. Danach lädt das Frontend neu und synchronisiert.
 #[tauri::command]
-async fn join_encryption(
+async fn join_encryption<R: Runtime>(
     secret: String,
-    app: AppHandle,
+    app: AppHandle<R>,
     state: State<'_, WebDavState>,
     sync_lock: State<'_, SyncLockState>,
 ) -> Result<()> {
@@ -1353,8 +1397,8 @@ async fn encrypted_notes_left(state: State<'_, WebDavState>) -> Result<bool> {
 
 /// Unverschlüsselt weiter, nachdem anderswo ausgeschaltet wurde. Nur nach Rückfrage.
 #[tauri::command]
-async fn leave_encryption(
-    app: AppHandle,
+async fn leave_encryption<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, WebDavState>,
     sync_lock: State<'_, SyncLockState>,
 ) -> Result<()> {

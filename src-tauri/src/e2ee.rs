@@ -9,7 +9,7 @@ use crate::folders::same_name;
 use crate::models::{DeletionLedger, DeletionRecord, Note, SyncStatus};
 use crate::store::replace_file;
 use crate::webdav::{etags_match, NoteFile, WebDavClient};
-use crate::{local_store, sync_engine, sync_queue};
+use crate::{e2ee_migration, local_store, sync_engine, sync_queue};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -92,11 +92,12 @@ fn parse_marker(json: &str) -> Result<Marker> {
 ///
 /// Kein Marker und hier nie verschlüsselt: Klartext wie bisher. Marker mit passendem Schlüssel:
 /// Client für das verschlüsselte Layout. Sonst ein Fehler mit [`AppError::e2ee_why`], Prüffehler
-/// kommen unverändert.
+/// kommen unverändert. Mit offenem Auftrag nie, auch nicht für ein anderes Ziel, und ohne Request.
 pub async fn open_target(
     client: &WebDavClient,
     app: &AppHandle<impl Runtime>,
 ) -> Result<WebDavClient> {
+    e2ee_migration::ensure_none(app)?;
     let url = client.e2ee_marker_url();
     // Eine unlesbare Schlüsseldatei heißt: hier wurde verschlüsselt. Mit Marker hilft die Passphrase.
     let (key, had_key) = match load_key(app, &url) {
@@ -196,6 +197,7 @@ pub async fn join(
     app: &AppHandle<impl Runtime>,
     secret: String,
 ) -> Result<()> {
+    e2ee_migration::ensure_none(app)?;
     let Some(unlocked) = unlock(client, secret).await? else {
         return Ok(()); // Der nächste Sync sieht es selbst.
     };
@@ -219,6 +221,7 @@ pub async fn leave(
     app: &AppHandle<impl Runtime>,
     write_markdown: bool,
 ) -> Result<()> {
+    e2ee_migration::ensure_none(app)?;
     if client.fetch_e2ee_marker().await?.is_some() {
         return Err(AppError::E2eeStillOn);
     }

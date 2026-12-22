@@ -2,6 +2,7 @@
 //! Speicher. Gegenstück zu Androids `SyncHarness.kt`/`FakeWebDav`, die Szenarien sind von dort.
 
 use crate::activity_log::{self, Op};
+use crate::e2ee_migration::{self, Migration, Phase};
 use crate::error::AppError;
 use crate::models::{Note, SyncStatus};
 use crate::store::StoreExt;
@@ -1774,6 +1775,344 @@ async fn losing_key_file_and_marker_is_not_plaintext() {
     assert_eq!(server.take_writes(), [""; 0]);
 }
 
+// ── Einschalten: Auftrag und Sperre ──────────────────────────────────────────
+
+/// Der Auftrag, wie er mitten im Kopieren auf der Platte liegt.
+fn start_job(device: &Device) -> Migration {
+    let (marker, key) = vector_marker();
+    let job = Migration {
+        target: device.client.e2ee_marker_url(),
+        username: "u".to_string(),
+        phase: Phase::Copy,
+        marker: String::from_utf8(marker).unwrap(),
+        key: key.try_into().unwrap(),
+        sources: Vec::new(),
+        copied: HashMap::from([("id".to_string(), "hash".to_string())]),
+        deletions: None,
+    };
+    e2ee_migration::save(device.app.handle(), &job).unwrap();
+    job
+}
+
+fn job_file(device: &Device) -> PathBuf {
+    device.dir.join("e2ee_migration.json")
+}
+
+/// Verbundener Desktop mit gespeichertem Ziel und offenem Auftrag. Es gäbe etwas hochzuladen, zu
+/// löschen und zu verschieben, und noch hält kein Marker den Sync auf.
+async fn migrating_desktop() -> (Server, Device, String) {
+    let (server, desktop, _b, id) = shared_note(Some("Work")).await;
+    let gone = desktop.write("Gone", None).await;
+    let moved = desktop.write("Moved", None).await;
+    desktop.sync().await;
+    desktop.set_setting("server_url", server.http.uri());
+    desktop.set_setting("username", "u");
+    desktop.set_setting("password", "p");
+    desktop.set_setting("sync_folder", "notes");
+
+    start_job(&desktop);
+    desktop.edit(&id, "typed meanwhile").await;
+    desktop.move_to(&moved, Some("Work")).await;
+    desktop.create_folder("New", false).await;
+    crate::delete_note_permanent(gone, desktop.handle())
+        .await
+        .unwrap();
+    server.dav().requests.clear();
+    (server, desktop, id)
+}
+
+/// Sammelt Befehle, die nicht mit `E2eeMigrating` ablehnen oder doch etwas an den Server schicken.
+#[derive(Default)]
+struct Refusals(Vec<String>);
+
+impl Refusals {
+    fn check<T: std::fmt::Debug>(
+        &mut self,
+        servers: &[&Server],
+        command: &str,
+        result: crate::error::Result<T>,
+    ) {
+        if !matches!(result, Err(AppError::E2eeMigrating)) {
+            self.0.push(format!("{command}: {result:?}"));
+        }
+        for server in servers {
+            let sent = std::mem::take(&mut server.dav().requests);
+            if !sent.is_empty() {
+                self.0.push(format!("{command} sent {sent:?}"));
+            }
+        }
+    }
+}
+
+fn credentials(url: String, username: &str, password: &str) -> crate::Credentials {
+    crate::Credentials {
+        url,
+        username: username.to_string(),
+        password: password.to_string(),
+    }
+}
+
+async fn connect(
+    device: &Device,
+    to: crate::Credentials,
+    folder: &str,
+) -> crate::error::Result<bool> {
+    let state = device.app.state();
+    let client = device.app.state();
+    let folder = Some(folder.to_string());
+    crate::connect(
+        to.url,
+        to.username,
+        to.password,
+        folder,
+        device.handle(),
+        state,
+        client,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn no_command_gets_past_an_open_job() {
+    let (server, a, id) = migrating_desktop().await;
+    let (elsewhere, _c, _d, _) = shared_note(None).await;
+    elsewhere.dav().requests.clear();
+    let before = local_state(&a);
+    let job = std::fs::read(job_file(&a)).unwrap();
+    let servers = [&server, &elsewhere];
+    let mut open = Refusals::default();
+
+    let result = crate::sync(a.handle(), a.app.state(), a.app.state(), a.app.state()).await;
+    open.check(&servers, "sync", result);
+    let result = crate::get_server_version(id.clone(), a.handle(), a.app.state()).await;
+    open.check(&servers, "get_server_version", result);
+    let result = a.resolve(&id, "use_server").await;
+    open.check(&servers, "resolve_conflict", result);
+    let secret = PASSPHRASE.to_string();
+    let result = crate::join_encryption(secret, a.handle(), a.app.state(), a.app.state()).await;
+    open.check(&servers, "join_encryption", result);
+    let result = crate::leave_encryption(a.handle(), a.app.state(), a.app.state()).await;
+    open.check(&servers, "leave_encryption", result);
+
+    let result = crate::migrate_to_new_target(a.handle()).await;
+    open.check(&servers, "migrate_to_new_target", result);
+    let result = crate::backfill_markdown(a.handle()).await;
+    open.check(&servers, "backfill_markdown", result);
+    for (to, secret) in [
+        (&elsewhere, None),
+        (&elsewhere, Some(PASSPHRASE)),
+        (&server, None),
+    ] {
+        let result = a.replace_with(to, secret).await;
+        open.check(&servers, "replace_with_new_target", result);
+    }
+
+    let result = crate::clear_credentials(a.handle()).await;
+    open.check(&servers, "clear_credentials", result);
+    let same = || server.http.uri();
+    for (url, user, folder) in [
+        (elsewhere.http.uri(), "u", "notes"),
+        (same(), "other", "notes"),
+        (same(), "u", "other"),
+    ] {
+        let to = credentials(url, user, "p");
+        let what = format!("{user} {folder}");
+        if folder == "notes" {
+            let result = crate::save_credentials(to.clone(), a.handle()).await;
+            open.check(&servers, &format!("save_credentials {what}"), result);
+        }
+        let result = connect(&a, to, folder).await;
+        open.check(&servers, &format!("connect {what}"), result);
+    }
+    assert_eq!(open.0, [""; 0]);
+
+    assert_eq!(local_state(&a), before);
+    assert_eq!(std::fs::read(job_file(&a)).unwrap(), job);
+    let settings = a.app.handle().store("settings.json").unwrap();
+    assert_eq!(settings.get("server_url").unwrap(), same().as_str());
+    assert_eq!(settings.get("username").unwrap(), "u");
+}
+
+#[tokio::test]
+async fn the_sync_folder_stays_while_a_job_is_open() {
+    let (server, a, _id) = migrating_desktop().await;
+    let folder = |name: &str| crate::Settings {
+        sync_folder: name.to_string(),
+        theme: "dark".to_string(),
+        ..Default::default()
+    };
+    let result = crate::save_settings(folder("other"), a.handle()).await;
+    let mut open = Refusals::default();
+    open.check(&[&server], "save_settings", result);
+    assert_eq!(open.0, [""; 0]);
+    let settings = a.app.handle().store("settings.json").unwrap();
+    assert_eq!(settings.get("sync_folder").unwrap(), "notes");
+    // Auch der Rest nicht: Das Formular gilt ganz oder gar nicht.
+    assert_eq!(settings.get("theme"), None);
+    // Alle anderen Einstellungen bleiben änderbar. `save_settings` selbst griffe hier in den Autostart
+    // des Rechners ein.
+    let url = server.http.uri();
+    crate::keep_target_while_migrating(a.app.handle(), &url, "u", "notes").unwrap();
+}
+
+#[tokio::test]
+async fn the_background_sync_waits_for_an_open_job_and_catches_up_afterwards() {
+    let (server, a, id) = migrating_desktop().await;
+    a.set_setting("offline_mode", false);
+    for _ in 0..2 {
+        crate::scheduler::run_once(a.app.handle()).await;
+    }
+    assert_eq!(server.dav().requests, [""; 0]);
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Pending);
+    // „Meine behalten" entscheidet nur lokal.
+    a.resolve(&id, "keep_mine").await.unwrap();
+    assert_eq!(server.dav().requests, [""; 0]);
+    assert_eq!(a.e2ee_status().blocked.as_deref(), Some("e2ee_migrating"));
+    let (url, user, password) = (server.http.uri(), "u".to_string(), "p".to_string());
+    let status = crate::e2ee_check(url, user, password, None, a.handle()).await;
+    assert_eq!(status.unwrap().blocked.as_deref(), Some("e2ee_migrating"));
+    assert_eq!(server.dav().requests, [""; 0]);
+
+    std::fs::remove_file(job_file(&a)).unwrap();
+    crate::scheduler::run_once(a.app.handle()).await;
+    assert_eq!(a.e2ee_status().blocked, None);
+    let path = format!("/notes/Work/{id}.json");
+    assert_eq!(server.note_at(&path).content, "typed meanwhile");
+    // Auch Gelöschtes und Verschobenes holt er nach.
+    let titles: Vec<String> = server
+        .notes()
+        .iter()
+        .map(|p| server.note_at(p).title)
+        .collect();
+    assert_eq!(titles.len(), 2, "{titles:?}");
+    assert!(server.notes().iter().all(|p| p.starts_with("/notes/Work/")));
+
+    let log = activity_log::read_tail(a.app.handle(), 50);
+    let gate = log
+        .iter()
+        .filter(|e| matches!(e.op, Op::SyncBlocked | Op::SyncUnblocked));
+    let gate: Vec<_> = gate.map(|e| (e.op, e.why.as_deref().unwrap())).collect();
+    let why = "e2ee_migrating";
+    assert_eq!(gate, [(Op::SyncBlocked, why), (Op::SyncUnblocked, why)]);
+}
+
+/// Der Auftrag kann beginnen, während „nicht mitnehmen" noch auf den laufenden Sync wartet.
+#[tokio::test]
+async fn a_job_started_while_replacing_waits_keeps_the_local_notes() {
+    let (_server, a, _b, _id) = shared_note(None).await;
+    let (elsewhere, _c, _d, _) = shared_note(None).await;
+    elsewhere.dav().requests.clear();
+    let before = local_state(&a);
+    let lock = a.app.state::<SyncLockState>();
+    let running_sync = lock.0.lock().await;
+
+    let start = async {
+        // Der Marker ist das Letzte, was er vor dem Warten liest.
+        let marker = format!("GET {MARKER}");
+        while !elsewhere.dav().requests.contains(&marker) {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        start_job(&a);
+        drop(running_sync);
+    };
+    let (result, ()) = tokio::join!(a.replace_with(&elsewhere, None), start);
+    assert!(matches!(result, Err(AppError::E2eeMigrating)), "{result:?}");
+    assert_eq!(local_state(&a), before);
+    assert_eq!(elsewhere.take_writes(), [""; 0]);
+}
+
+#[tokio::test]
+async fn an_unreadable_job_locks_like_an_open_one() {
+    let (server, a, _id) = migrating_desktop().await;
+    let good = std::fs::read_to_string(job_file(&a)).unwrap();
+    let same = |password: &str| credentials(server.http.uri(), "u", password);
+    let broken = [
+        Some(String::new()),
+        Some("null".to_string()),
+        Some("{}".to_string()),
+        Some(good[..good.len() / 2].to_string()),
+        // Eine Phase, die erst eine spätere Version kennt.
+        Some(good.replace("COPY", "LATER")),
+        // Kein ganzer Schlüssel.
+        Some(good.replace("\"key\":[", "\"key\":[1,")),
+        // Da, aber nicht zu lesen.
+        None,
+    ];
+    let mut open = Refusals::default();
+    for content in broken {
+        std::fs::remove_file(job_file(&a)).unwrap();
+        match &content {
+            Some(content) => std::fs::write(job_file(&a), content).unwrap(),
+            None => std::fs::create_dir(job_file(&a)).unwrap(),
+        }
+        let name = content.unwrap_or_else(|| "directory".to_string());
+        assert!(e2ee_migration::load(a.app.handle()).is_err(), "{name}");
+        let result = crate::sync(a.handle(), a.app.state(), a.app.state(), a.app.state()).await;
+        open.check(&[&server], &format!("sync {name}"), result);
+        let result = a.replace_with(&server, None).await;
+        open.check(&[&server], &format!("replace {name}"), result);
+        let other = credentials(server.http.uri(), "other", "p");
+        let result = crate::save_credentials(other, a.handle()).await;
+        open.check(&[&server], &format!("save_credentials {name}"), result);
+        // Das gespeicherte Ziel noch einmal, mit neuem Passwort.
+        crate::save_credentials(same("new"), a.handle())
+            .await
+            .unwrap();
+        assert!(connect(&a, same("new"), "notes").await.unwrap(), "{name}");
+        server.dav().requests.clear();
+    }
+    assert_eq!(open.0, [""; 0]);
+}
+
+#[tokio::test]
+async fn the_password_can_change_while_a_job_is_open() {
+    let (server, a, _id) = migrating_desktop().await;
+    crate::disconnect(a.app.state()).await.unwrap();
+    // Derselbe Server, anders geschrieben.
+    let to = || credentials(format!("{}/", server.http.uri()), "u", "new");
+    crate::save_credentials(to(), a.handle()).await.unwrap();
+    let settings = a.app.handle().store("settings.json").unwrap();
+    assert_eq!(settings.get("password").unwrap(), "new");
+    assert!(connect(&a, to(), "notes").await.unwrap());
+    assert!(crate::is_connected(a.app.state()).await.unwrap());
+    assert_eq!(server.take_writes(), [""; 0]);
+
+    // `settings.json` verloren: Nur das Ziel des Auftrags lässt sich wieder eintragen.
+    for key in ["server_url", "username", "password"] {
+        settings.delete(key);
+    }
+    let other = credentials(server.http.uri(), "other", "new");
+    let result = crate::save_credentials(other, a.handle()).await;
+    assert!(matches!(result, Err(AppError::E2eeMigrating)));
+    crate::save_credentials(to(), a.handle()).await.unwrap();
+    assert!(connect(&a, to(), "notes").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_full_disk_keeps_the_old_job() {
+    let server = Server::start().await;
+    let a = Device::offline(&server);
+    let mut job = start_job(&a);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(job_file(&a)).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+    }
+    // Steht der neuen Datei im Weg.
+    let tmp = job_file(&a).with_extension("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    job.phase = Phase::Verify;
+    let result = e2ee_migration::save(a.app.handle(), &job);
+    assert!(matches!(result, Err(AppError::StorageError(_))));
+    let stored = || e2ee_migration::load(a.app.handle()).unwrap().unwrap();
+    assert!(stored().phase == Phase::Copy);
+
+    std::fs::remove_dir(&tmp).unwrap();
+    e2ee_migration::save(a.app.handle(), &job).unwrap();
+    assert!(stored() == job);
+}
+
 // ── Anzeige und Protokoll ────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -2544,6 +2883,15 @@ async fn connecting_creates_folders_only_where_this_device_may_sync() {
         .await
         .unwrap();
     assert_eq!(created(), [""; 0]);
+
+    // Dieses Gerät schaltet die Verschlüsselung gerade ein.
+    mkcols(false);
+    start_job(&a);
+    e2ee::check_connection(&a.client, &a.handle(), false)
+        .await
+        .unwrap();
+    assert_eq!(created(), [""; 0]);
+    std::fs::remove_file(job_file(&a)).unwrap();
 
     // Schlüssel da, anderswo ausgeschaltet.
     e2ee::save_key(&a.handle(), &a.client.e2ee_marker_url(), &[1; 32]).unwrap();

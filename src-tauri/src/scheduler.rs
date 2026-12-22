@@ -32,7 +32,7 @@ pub fn spawn(app: AppHandle, notify: Arc<Notify>) {
     });
 }
 
-pub async fn run_once(app: &AppHandle) {
+pub async fn run_once(app: &AppHandle<impl Runtime>) {
     if settings_offline(app) {
         return;
     }
@@ -64,7 +64,7 @@ pub async fn run_once(app: &AppHandle) {
     summary.emit(app);
 }
 
-fn settings_offline(app: &AppHandle) -> bool {
+fn settings_offline(app: &AppHandle<impl Runtime>) -> bool {
     app.store("settings.json")
         .ok()
         .and_then(|s| s.get("offline_mode"))

@@ -93,7 +93,7 @@ const E2EE_MARKER: &str = "\"simple-notes-e2ee\"";
 const E2EE_MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Eine Notizdatei auf dem Server, `folder` `None` = Root.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NoteFile {
     pub id: String,
     pub folder: Option<String>,
