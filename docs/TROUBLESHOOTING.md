@@ -22,7 +22,19 @@ The **cloud** at the bottom of the note list is a good first stop: click it to s
 
 The sync folder is end-to-end encrypted and this computer has not joined yet. Your notes stay here and nothing on the server is changed. Click **Unlock** in the notice and enter the passphrase or the recovery code.
 
-If the notice says that `e2ee.json` is missing, look at your phone first: was encryption turned off there? Only then choose **Sync without encryption**.
+If the notice says that `e2ee.json` is missing, check your other devices first: was encryption turned off there, or was turning it off interrupted here? Only then choose **Sync without encryption**.
+
+If the app says that **the other device hasn't finished encrypting yet**, open the app there and let it finish. If that device is lost, and only while this message appears, delete the folders `notes-e2ee` and `notes-e2ee-assets` on the server (with your own folder name). The readable notes in `notes` are still complete. In any other case, deleting them can destroy notes.
+
+## Turning encryption on or off stops
+
+The reason is shown under **Settings → Connection**. No notes are lost, on this computer or on the server.
+
+1. **"Encryption has stopped":** Fix the reason and choose **Continue**, or **Cancel** to go back.
+2. **"Encryption is still on":** Turning it off did not finish, notes are still synced encrypted. Fix the reason and choose **Try again**.
+3. **"The server redirects to …":** Enter that address under Connection, often it is the one with `https://`. While encryption is being turned on, cancel first.
+4. **"The server has no space left":** Both ways need as much space again as your notes and pictures.
+5. **"There is already an encrypted folder on the server":** Make sure no other device is turning on encryption right now, then let the app replace it.
 
 ## "1 note to check"
 

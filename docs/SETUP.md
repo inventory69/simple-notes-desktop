@@ -82,9 +82,17 @@ Self-signed certificates work without any setup. The app accepts every certifica
 
 ## Encrypted sync folder
 
-End-to-end encryption is a beta and is turned on or off in the Android app, see [SYNC.md](https://github.com/inventory69/simple-notes-sync/blob/main/docs/SYNC.md#end-to-end-encryption).
+End-to-end encryption is a beta. You can turn it on and off here or in the Android app.
 
-When this app finds an encrypted folder, it pauses the sync and shows a notice in the note list. Click **Unlock** and enter the passphrase or the recovery code, once per computer. Changes you made in the meantime are merged. If the text of a note was changed on both sides, you decide.
+**Turn it on:** Update Simple Notes on all your devices first, older versions keep uploading readable notes. Then choose **Settings → Connection → Turn on**, pick a passphrase with at least 10 characters and write down the recovery code. If you lose both, nobody can read the notes on the server any more.
+
+The app makes an encrypted copy next to the readable one, so the server needs as much free space again. You can keep writing meanwhile. If the app is closed or the connection drops, it continues later. Until the end you can cancel. The readable files already on the server stay there.
+
+**On your other devices:** The sync pauses until you enter the passphrase or the recovery code, once per device. Here, click **Unlock** in the notice. Changes made in the meantime are merged. If the text of a note was changed on both sides, you decide.
+
+**Turn it off:** The same place, **Turn off**. The notes are written readable again and checked, then the encrypted copy is deleted. If this is interrupted, encryption stays on. Your other devices ask before they sync without encryption.
+
+How the encrypted files look is described in [SYNC.md](https://github.com/inventory69/simple-notes-sync/blob/main/docs/SYNC.md#end-to-end-encryption) of the Android app.
 
 ## Where your notes are
 
@@ -93,7 +101,7 @@ When this app finds an encrypted folder, it pauses the sync and shows a notice i
 | Linux | `~/.local/share/com.inventory69.simple-notes-desktop/` |
 | Windows | `%APPDATA%\com.inventory69.simple-notes-desktop\` |
 
-`local.json` holds the notes and folders, `assets/` the pictures. For a backup, close the app and copy the whole folder. It also contains the server password and, for an encrypted sync folder, the key, so keep the copy private.
+`local.json` holds the notes and folders, `assets/` the pictures. For a backup, close the app and copy the whole folder. It also contains the server password and, for an encrypted sync folder, the key, so keep the copy private. Don't make this copy while encryption is being turned on, wait until it is done.
 
 ## Something not working?
 

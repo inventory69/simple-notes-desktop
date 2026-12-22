@@ -46,7 +46,7 @@ Commands and requirements are in the [setup guide](docs/SETUP.md#install).
 - **No silent overwrites.** If a note changed on two devices, you compare both versions side by side and pick the one that stays.
 - **Markdown.** Highlighting while you write, buttons for formatting, tables and pictures, and a preview you can print.
 - **Checklists with sub-items.** Drag to sort, drag across the divider to check, sort by open, done or A to Z.
-- **End-to-end encryption.** If the Android app encrypted the sync folder, unlock it here with the passphrase or the recovery code. The server only sees encrypted files.
+- **End-to-end encryption.** Turn it on here or in the Android app, and unlock it on your other devices with the passphrase or the recovery code. The server only sees encrypted files.
 - **Folders that stay here.** Mark a folder as local only and it never leaves this computer.
 - **At home on your desktop.** 14 themes, among them Breeze, Catppuccin, Nord and Gruvbox, system tray, autostart, keyboard shortcuts and a layout for narrow windows.
 

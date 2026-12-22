@@ -37,7 +37,7 @@ Everything Simple Notes Desktop does. What changed in which version is in the [c
 - Folders become subfolders on the server, pictures are synced too.
 - A note changed on two devices is not overwritten. You choose which version stays, with a side by side comparison.
 - A note moved to the trash on one device is in the trash on the others. If a note is gone from the server but still here, you choose whether to keep it.
-- Optional end-to-end encryption, a beta. It is turned on in the Android app, this app joins with the passphrase or the recovery code.
+- Optional end-to-end encryption, a beta. Turn it on or off here or in the Android app, other devices join with the passphrase or the recovery code.
 - Optional Markdown copies of every note on the server, for reading in other programs. This app only writes them, changes made there come back through the Android app. Not available with encryption.
 - Offline mode, if you do not want any sync.
 

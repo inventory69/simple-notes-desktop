@@ -13,8 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Enter the passphrase or the recovery code once, from the notice in the note list or in the settings; notes, folders and images are then encrypted before they are uploaded
   - Changes made on this computer in the meantime are merged with those of the other devices; if the text of a note was changed on both sides, you decide
   - If the encryption file is missing on the server, sync pauses and asks instead of uploading readable notes
-  - Turning encryption on or off stays in the Android app, and Markdown export is off in encrypted folders
   - Requested by [@SilentCoderHere](https://github.com/SilentCoderHere) in [simple-notes-sync#9](https://github.com/inventory69/simple-notes-sync/issues/9)
+- End-to-end encryption, a beta, can be turned on and off on this computer ([ba6e933](https://github.com/inventory69/simple-notes-desktop/commit/ba6e9337ae7f9514a3d1c4a51c47afe92a0e9a44), [b0e8665](https://github.com/inventory69/simple-notes-desktop/commit/b0e8665b3bf36c506eff8f82e060d04fb20e1977))
+  - Notes, folders and images are copied encrypted and checked while you keep writing; after an interruption it continues by itself
+  - Turning it off writes everything readable again before the encrypted copy is deleted
+  - Markdown export is off in encrypted folders
 - Conflicts: both versions of a note can be compared side by side before you choose one ([959f399](https://github.com/inventory69/simple-notes-desktop/commit/959f399fe3e5f55d08f6818b059be1307626ec46))
   - Lines that differ are highlighted, and the choice can be made right there
 - Narrow windows show either the list or the note, with a back button ([0dd6576](https://github.com/inventory69/simple-notes-desktop/commit/0dd6576858ac3185697a42254783ae37a70a11a3))
@@ -61,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Notes in folders with an "&" in the name are synced on every server ([aadfc39](https://github.com/inventory69/simple-notes-desktop/commit/aadfc39eed3551fd81cf0751013a874d552528f2))
 - Folder names with umlauts are treated like in the Android app ([ff18e17](https://github.com/inventory69/simple-notes-desktop/commit/ff18e17aa9f6a0f385a973a0fe04cdbb2b1a79b2))
   - Long names were refused here, and a folder kept only on this computer was synced if its name differed in the case of an umlaut
+- If the server redirects to another address, "Connect" names that address instead of reporting a wrong password ([7fe2e3a](https://github.com/inventory69/simple-notes-desktop/commit/7fe2e3a27f8242af330f95ee34fa3cc6e410ce24))
 - The app connects by itself once the server is reachable again after a start without it ([53ad216](https://github.com/inventory69/simple-notes-desktop/commit/53ad2165047d289b5550c92fb2dfdf710a66bade))
 - A sync that could not read the list of notes from the server is shown as failed instead of successful ([726b593](https://github.com/inventory69/simple-notes-desktop/commit/726b5935995aaf8d57afe134bc72e8eeb35fa9ad))
 - Search from the start view finds notes in all folders ([9210fd0](https://github.com/inventory69/simple-notes-desktop/commit/9210fd0fa602cb79fa1546e4ba335a1a63fdf91a))
