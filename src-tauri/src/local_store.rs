@@ -407,8 +407,8 @@ pub fn clear_all_folders(app: &AppHandle<impl Runtime>) {
     save_folders(app, &Vec::new());
 }
 
-/// Reconcile-Marker zurücksetzen, damit das local_only-Flag nach einem Zielwechsel neu anhand
-/// der Server-Präsenz des neuen Ziels bestimmt wird (nächster run_sync).
+/// Reconcile-Marker zurücksetzen, damit das local_only-Flag nach einem Zielwechsel ohne Mitnehmen
+/// neu anhand der Server-Präsenz des neuen Ziels bestimmt wird (nächster run_sync).
 pub fn reset_local_only_reconciled(app: &AppHandle<impl Runtime>) {
     if let Ok(store) = app.store(STORE_FILE) {
         store.delete(KEY_LOCAL_ONLY_RECONCILED);

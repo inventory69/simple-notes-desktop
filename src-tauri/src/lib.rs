@@ -1184,13 +1184,14 @@ async fn count_unsynced(app: AppHandle) -> Result<UnsyncedCounts> {
     })
 }
 
-/// "Notizen mitnehmen": alle Notizen außer offenen Konflikten auf PENDING zurücksetzen und den
-/// local_only-Reconcile-Marker löschen. Der Frontend-Aufrufer verbindet danach mit dem neuen Ziel
-/// (`connect`), was einen normalen Merge-Sync anstößt — nichts wird hier gelöscht oder heruntergeladen.
+/// "Notizen mitnehmen": alle Notizen außer offenen Konflikten auf PENDING zurücksetzen. Der
+/// Frontend-Aufrufer verbindet danach mit dem neuen Ziel (`connect`), was einen normalen Merge-Sync
+/// anstößt — nichts wird hier gelöscht oder heruntergeladen.
+/// Den local_only-Reconcile-Marker nicht löschen: Der neue Server kennt die Ordner noch nicht, sie
+/// gälten alle als nur-lokal und kämen nie dort an.
 #[tauri::command]
 async fn migrate_to_new_target<R: Runtime>(app: AppHandle<R>) -> Result<()> {
     local_store::queue_upload(&app, |_| true)?;
-    local_store::reset_local_only_reconciled(&app);
     sync_engine::clear_bases(&app);
     Ok(())
 }

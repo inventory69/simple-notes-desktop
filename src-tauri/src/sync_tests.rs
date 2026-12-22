@@ -1835,6 +1835,29 @@ async fn uploading_everything_again_decides_no_conflict() {
 }
 
 #[tokio::test]
+async fn notes_taken_along_to_an_empty_target_keep_their_folders() {
+    let (server, a, _b, id) = shared_note(Some("Work")).await;
+    a.create_folder("Private", true).await;
+    let private = a.write("Private", Some("Private")).await;
+
+    // Neuer Server: dort gibt es noch keinen der Ordner.
+    server.dav().files.clear();
+    server.dav().dirs.retain(|d| !d.contains("Work"));
+    crate::migrate_to_new_target(a.handle()).await.unwrap();
+    a.sync().await;
+
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Synced);
+    assert!(!local_store::is_local_only(a.app.handle(), Some("Work")));
+    assert!(server
+        .dav()
+        .files
+        .contains_key(&format!("/notes/Work/{id}.json")));
+    // Was nur auf diesem Gerät bleiben soll, bleibt es auch beim Umzug.
+    assert!(local_store::is_local_only(a.app.handle(), Some("Private")));
+    assert!(!server.dav().files.keys().any(|k| k.contains(&private)));
+}
+
+#[tokio::test]
 async fn an_incomplete_listing_never_makes_a_folder_local_only() {
     let (server, a, _b, id) = shared_note(Some("Work")).await;
     local_store::reset_local_only_reconciled(a.app.handle());
