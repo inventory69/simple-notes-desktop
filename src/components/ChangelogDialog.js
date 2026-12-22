@@ -16,6 +16,7 @@ const LAST_SEEN_KEY = 'changelogLastSeenVersion';
 export class ChangelogDialog {
   constructor() {
     this.teaserEl = document.getElementById('changelog-teaser');
+    this.teaserTitleEl = document.getElementById('changelog-teaser-title');
     this.teaserTextEl = document.getElementById('changelog-teaser-text');
     this.teaserViewBtn = document.getElementById('changelog-teaser-view-btn');
     this.teaserDismissBtn = document.getElementById('changelog-teaser-dismiss');
@@ -45,9 +46,19 @@ export class ChangelogDialog {
     const lastSeen = localStorage.getItem(LAST_SEEN_KEY);
     if (!shouldShowChangelogTeaser(current, lastSeen)) return;
 
-    // The full changelog always has more detail than this short list (sub-bullets, other
-    // categories, full history) — hardcode the hint rather than counting bullets to compare.
-    this.teaserTextEl.textContent = `${shortBlurb.trim()}\n…and more`;
+    this.teaserTitleEl.textContent = `New in version ${current}`;
+    // Drei Punkte reichen als Hinweis, der Rest steht hinter dem Knopf
+    this.teaserTextEl.replaceChildren(
+      ...shortBlurb
+        .trim()
+        .split('\n')
+        .slice(0, 3)
+        .map((line) => {
+          const li = document.createElement('li');
+          li.textContent = line.replace(/^-\s*/, '');
+          return li;
+        }),
+    );
     this.teaserEl.classList.remove('hidden');
     // Marked as seen at show-time (not dismiss-time): simplest option, and avoids the
     // teaser re-appearing on every relaunch if the user closes the app without dismissing it.

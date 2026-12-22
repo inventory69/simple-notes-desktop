@@ -1,7 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
-vi.mock('../services/tauri.js', () => ({ getNote: vi.fn(async (id) => ({ id })) }));
+const { restoreNote } = vi.hoisted(() => ({ restoreNote: vi.fn(async () => {}) }));
+vi.mock('../services/tauri.js', () => ({
+  getNote: vi.fn(async (id) => ({ id })),
+  restoreNote,
+  listTrash: vi.fn(async () => []),
+  listNotes: vi.fn(async () => []),
+}));
 
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { NotesList } from '../components/NotesList.js';
@@ -22,16 +28,22 @@ const ids = () => [...document.querySelectorAll('.note-item')].map((el) => el.da
 
 describe('NotesList', () => {
   let list;
+  let keydown = [];
 
   beforeEach(() => {
     vi.useRealTimers();
     vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} });
     document.body.innerHTML =
-      '<input id="search-input"><button id="list-sort-btn"></button><div id="notes-list"></div>';
+      '<button id="folder-back-btn" hidden></button><input id="search-input"><button id="list-sort-btn"></button><div id="notes-list"></div>';
     noteService.listeners.clear();
     Object.assign(noteService, { currentFolder: null, trashMode: false, archiveMode: false, folders: [] });
     noteService.notes = [note('a', 3000), note('b', 2000), note('c', 1000)];
+    // Jede Liste hört am document mit, die der vorigen Tests sollen nicht mitreden
+    for (const handler of keydown) document.removeEventListener('keydown', handler);
+    const listen = vi.spyOn(document, 'addEventListener');
     list = new NotesList();
+    keydown = listen.mock.calls.filter(([type]) => type === 'keydown').map(([, handler]) => handler);
+    listen.mockRestore();
     noteService.notify();
   });
 
@@ -66,10 +78,10 @@ describe('NotesList', () => {
 
   it('shows the placeholder for an empty search and recovers', () => {
     list.render('nothing like this');
-    expect(list.container.textContent).toContain('No notes found');
+    expect(list.container.textContent).toContain('No notes match “nothing like this”');
     list.render('');
     expect(ids()).toEqual(['a', 'b', 'c']);
-    expect(list.container.textContent).not.toContain('No notes found');
+    expect(list.container.textContent).not.toContain('No notes match');
   });
 
   it('selects a note on click, also after it was re-rendered', () => {
@@ -84,10 +96,72 @@ describe('NotesList', () => {
     noteService.notes = [note('a', 3000), note('w', 2000, { folderName: 'Work' })];
     noteService.notify();
 
+    const back = document.querySelector('#folder-back-btn');
+    list.searchInput.value = 'Title';
     document.querySelector('.folder-card').click();
     expect(ids()).toEqual(['w']);
-    document.querySelector('#folder-back-btn').click();
+    expect(back.hidden).toBe(false);
+    expect(list.searchInput.placeholder).toBe('Work');
+    expect(list.searchInput.value).toBe('');
+    back.click();
     expect(ids()).toEqual(['a']);
+    expect(back.hidden).toBe(true);
+  });
+
+  it('searches all folders from the root and names the folder on the card', () => {
+    noteService.folders = [{ name: 'Work' }];
+    noteService.notes = [note('a', 3000), note('w', 2000, { folderName: 'Work' })];
+    list.searchInput.value = 'title';
+    noteService.notify();
+    expect(ids()).toEqual(['a', 'w']);
+    expect(item('w').textContent).toContain('Work');
+
+    noteService.setCurrentFolder('Work');
+    list.render('title');
+    expect(ids()).toEqual(['w']);
+  });
+
+  it('uses the first line of a note without a title and never repeats it', () => {
+    noteService.notes = [note('a', 1, { title: '', content: '# Milk\n\nand **bread**' })];
+    noteService.notify();
+    expect(item('a').querySelector('.note-item-title').textContent).toBe('Milk');
+    expect(item('a').querySelector('.note-item-preview').textContent).toBe('and bread');
+  });
+
+  it('shows up to four checklist items, longer lists end with the number of the rest', () => {
+    const items = (n) =>
+      Array.from({ length: n }, (_, order) => ({ id: `${order}`, text: `i${order}`, isChecked: false, order }));
+    const lines = () => [...item('a').querySelectorAll('.preview-line')].map((el) => el.textContent);
+    noteService.notes = [note('a', 1, { noteType: 'CHECKLIST', checklistItems: items(4) })];
+    noteService.notify();
+    expect(lines()).toEqual(['i0', 'i1', 'i2', 'i3']);
+    noteService.notes = [note('a', 1, { noteType: 'CHECKLIST', checklistItems: items(6) })];
+    noteService.notify();
+    expect(lines()).toEqual(['i0', 'i1', 'i2', '+3 more']);
+  });
+
+  it('keeps the focus on a card that is replaced, arrow keys move it', () => {
+    item('a').focus();
+    noteService.updateNoteLocally({ id: 'a', title: 'New title' });
+    expect(document.activeElement).toBe(item('a'));
+    item('a').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    expect(document.activeElement).toBe(item('b'));
+    item('b').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(list.selectedId).toBe('b');
+  });
+
+  it('escape goes back one step: selection, search, folder', () => {
+    const press = () => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    noteService.setCurrentFolder('Work');
+    list.searchInput.value = 'x';
+    list.enterSelectionMode();
+    press();
+    expect(list.selectionMode).toBe(false);
+    press();
+    expect(list.searchInput.value).toBe('');
+    expect(noteService.getCurrentFolder()).toBe('Work');
+    press();
+    expect(noteService.getCurrentFolder()).toBeNull();
   });
 
   it('opens preview links externally instead of selecting the note', () => {
@@ -102,6 +176,8 @@ describe('NotesList', () => {
     noteService.setTrashMode(true);
     item('t').click();
     expect(list.selectedId).toBeNull();
+    item('t').querySelector('[data-action="restore"]').click();
+    expect(restoreNote).toHaveBeenCalledWith('t');
 
     noteService.setTrashMode(false);
     expect(ids()).toEqual(['a', 'b', 'c']);

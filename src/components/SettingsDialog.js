@@ -349,7 +349,7 @@ export class SettingsDialog {
     }
     this.encryptionGroup.hidden = !view;
     if (!view) return;
-    this.encryptionStatus.textContent = view.text;
+    this.encryptionStatus.textContent = view.title ? `${view.title}. ${view.text}` : view.text;
     this.encryptionBtn.hidden = !view.action;
     this.encryptionBtn.textContent = view.label ?? '';
     this.encryptionBtn.onclick = async () => {

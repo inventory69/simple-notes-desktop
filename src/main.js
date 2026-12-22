@@ -2,13 +2,18 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
 import { ChangelogDialog } from './components/ChangelogDialog.js';
 import { NoteEditor } from './components/NoteEditor.js';
-import { NotesList } from './components/NotesList.js';
+import { NotesList, needsDecision } from './components/NotesList.js';
 import { SettingsDialog } from './components/SettingsDialog.js';
 import { UpdateToast } from './components/UpdateToast.js';
 import { dialogService } from './services/DialogService.js';
 import noteService from './services/noteService.js';
 import * as tauri from './services/tauri.js';
 import { encryptionWarning } from './utils/encryption.js';
+import { fillIcons, icon } from './utils/icons.js';
+import { closeMenu, openMenu, openPop } from './utils/menu.js';
+import { ago } from './utils/time.js';
+
+const LAST_SYNC_KEY = 'lastSyncAt';
 
 /**
  * Main Application
@@ -25,26 +30,32 @@ export class App {
     this.mainContainer = document.getElementById('main-container');
     this.newNoteBtn = document.getElementById('new-note-btn');
     this.newChecklistBtn = document.getElementById('new-checklist-btn');
+    this.addBtn = document.getElementById('add-btn');
     this.syncBtn = document.getElementById('sync-btn');
+    this.syncIcon = document.getElementById('sync-icon');
+    this.syncLabel = document.getElementById('sync-label');
     this.syncBlockedBanner = document.getElementById('sync-blocked-banner');
+    this.syncBlockedTitle = document.getElementById('sync-blocked-title');
     this.syncBlockedText = document.getElementById('sync-blocked-text');
     this.syncBlockedBtn = document.getElementById('sync-blocked-btn');
-    this.selectModeBtn = document.getElementById('select-mode-btn');
     this.settingsBtn = document.getElementById('settings-btn');
 
     // F6: Batch Actions
+    this.listHeader = document.getElementById('list-header');
     this.batchActionsBar = document.getElementById('batch-actions');
     this.batchDeleteBtn = document.getElementById('batch-delete-btn');
     this.batchCancelBtn = document.getElementById('batch-cancel-btn');
     this.batchPinBtn = document.getElementById('batch-pin-btn');
-    this.batchUnpinBtn = document.getElementById('batch-unpin-btn');
     this.batchColorBtn = document.getElementById('batch-color-btn');
     this.batchMoveBtn = document.getElementById('batch-move-btn');
     this.batchArchiveBtn = document.getElementById('batch-archive-btn');
-    this.newFolderBtn = document.getElementById('new-folder-btn');
     this.trashViewBtn = document.getElementById('trash-view-btn');
     this.archiveViewBtn = document.getElementById('archive-view-btn');
-    this.selectionCount = this.batchActionsBar?.querySelector('.selection-count');
+    this.selectionCount = this.batchActionsBar.querySelector('.selection-count');
+
+    // Stand der Synchronisation für die Fußzeile, der Zeitpunkt überlebt einen Neustart
+    this.online = false;
+    this.syncState = { busy: false, error: null, paused: false, at: Number(localStorage.getItem(LAST_SYNC_KEY)) || 0 };
 
     this.init();
   }
@@ -74,8 +85,9 @@ export class App {
     // 'notes-synced' zuerst registrieren (lokale IPC, quasi sofort) — läuft damit
     // garantiert vor dem Hintergrund-Connect weiter unten, der das Event irgendwann
     // emittieren kann.
-    listen('notes-synced', async () => {
+    listen('notes-synced', async ({ payload: error }) => {
       noteService.firstSyncPending = false;
+      this._syncFinished(error);
       this.refreshSyncBlocked();
       await noteService.reload();
       const openNote = this.noteEditor.currentNote;
@@ -152,7 +164,7 @@ export class App {
 
     document.addEventListener('mousemove', (e) => {
       if (!dragging) return;
-      const w = Math.max(150, Math.min(520, startWidth + e.clientX - startX));
+      const w = Math.max(240, Math.min(520, startWidth + e.clientX - startX));
       root.style.setProperty('--sidebar-width', `${w}px`);
     });
 
@@ -230,14 +242,9 @@ export class App {
 
     // F6: Notes list selection mode changes
     this.notesList.onSelectionChange((state) => {
-      if (state.selectionMode) {
-        this.batchActionsBar.style.display = 'flex';
-        this.selectionCount.textContent = `${state.count} selected`;
-        this.selectModeBtn.classList.add('active');
-      } else {
-        this.batchActionsBar.style.display = 'none';
-        this.selectModeBtn.classList.remove('active');
-      }
+      this.batchActionsBar.hidden = !state.selectionMode;
+      this.listHeader.hidden = state.selectionMode;
+      this.selectionCount.textContent = state.count > 0 ? `${state.count} selected` : 'Select notes';
     });
 
     // Note editor delete
@@ -270,14 +277,14 @@ export class App {
     // Toolbar buttons
     this.newNoteBtn.addEventListener('click', () => this.handleNewNote());
     this.newChecklistBtn.addEventListener('click', () => this.handleNewChecklist());
-    this.syncBtn.addEventListener('click', () => this.handleSync());
-    this.selectModeBtn.addEventListener('click', () => {
-      if (this.notesList.selectionMode) {
-        this.notesList.exitSelectionMode();
-      } else {
-        this.notesList.enterSelectionMode();
-      }
-    });
+    this.addBtn.addEventListener('click', () =>
+      openMenu(this.addBtn, [
+        { icon: 'note', label: 'New note', run: () => this.handleNewNote() },
+        { icon: 'boxon', label: 'New checklist', run: () => this.handleNewChecklist() },
+        { icon: 'folder', label: 'New folder', run: () => this.handleNewFolder() },
+      ]),
+    );
+    this.syncBtn.addEventListener('click', () => this.showSyncState());
     this.settingsBtn.addEventListener('click', () => {
       // Speichern der Einstellungen leert den Editor (handleConnected).
       if (this.noteEditor.isDirty()) this.noteEditor.save();
@@ -292,10 +299,7 @@ export class App {
       this.notesList.exitSelectionMode();
     });
     this.batchPinBtn?.addEventListener('click', () => {
-      this.notesList.pinSelected(true);
-    });
-    this.batchUnpinBtn?.addEventListener('click', () => {
-      this.notesList.pinSelected(false);
+      this.notesList.pinSelected();
     });
     this.batchColorBtn?.addEventListener('click', () => {
       this.notesList.colorSelected((ids, color) => this.noteEditor.applyListColor(ids, color));
@@ -304,14 +308,8 @@ export class App {
       this.notesList.moveSelected();
     });
     this.batchArchiveBtn?.addEventListener('click', () => {
-      const ids = this.notesList.getSelectedIds();
-      const notes = noteService.getNotes().filter((n) => ids.includes(n.id));
-      const allArchived = notes.length > 0 && notes.every((n) => !!n.archivedAt);
-      this.notesList.archiveSelected(!allArchived);
+      this.notesList.archiveSelected();
     });
-
-    // New folder button
-    this.newFolderBtn?.addEventListener('click', () => this.handleNewFolder());
 
     // Trash view button
     this.trashViewBtn?.addEventListener('click', async () => {
@@ -335,9 +333,11 @@ export class App {
 
     // Keep trash/archive button active state in sync with mode (handles Escape / back button exits)
     noteService.subscribe(() => {
-      this.trashViewBtn?.classList.toggle('active', noteService.isTrashMode());
-      this.archiveViewBtn?.classList.toggle('active', noteService.isArchiveMode());
+      this.trashViewBtn?.setAttribute('aria-pressed', String(noteService.isTrashMode()));
+      this.archiveViewBtn?.setAttribute('aria-pressed', String(noteService.isArchiveMode()));
+      this.renderSyncState();
     });
+    setInterval(() => this.renderSyncState(), 60000);
 
     // F1: Global keyboard shortcuts
     document.addEventListener('keydown', (e) => {
@@ -383,25 +383,83 @@ export class App {
       if (e.ctrlKey && e.key === 'f') {
         e.preventDefault();
         document.getElementById('search-input')?.focus();
-        return;
-      }
-
-      // Escape → Clear search / deselect
-      if (e.key === 'Escape' && !e.target.closest('.dialog')) {
-        const searchInput = document.getElementById('search-input');
-        if (document.activeElement === searchInput && searchInput.value) {
-          searchInput.value = '';
-          searchInput.dispatchEvent(new Event('input'));
-        }
-        return;
       }
     });
   }
 
   _setOnline(online) {
     this.online = online;
-    document.documentElement.classList.toggle('is-offline', !online);
-    if (this.syncBtn) this.syncBtn.style.display = online ? '' : 'none';
+    this.renderSyncState();
+  }
+
+  /** `error`: Text vom Backend, null nach einem vollständigen Lauf. */
+  _syncFinished(error) {
+    this.syncState.error = error ?? null;
+    if (!error) {
+      this.syncState.at = Date.now();
+      localStorage.setItem(LAST_SYNC_KEY, String(this.syncState.at));
+    }
+    this.renderSyncState();
+  }
+
+  /** Was gerade gilt, das Wichtigste zuerst: [Symbol, Text in der Fußzeile, Überschrift, Erklärung]. */
+  _describeSync() {
+    const { busy, error, paused, at } = this.syncState;
+    const open = noteService.getNotes().filter(needsDecision).length;
+    const last = at ? `Last synced ${ago(at)}.` : 'Not synced yet on this computer.';
+    if (!this.online) return ['cloudoff', 'Offline mode', 'Offline mode is on', 'Your notes stay on this computer.'];
+    if (busy) return ['sync', 'Syncing…', 'Syncing…', last];
+    if (paused) {
+      return [
+        'cloudwarn',
+        'Sync paused',
+        'Sync is paused',
+        'Your notes are saved on this computer. They sync again once the question about encryption is answered.',
+      ];
+    }
+    if (error) return ['cloudwarn', 'Sync failed', 'The last sync failed', `${error.replace(/\.?$/, '.')} ${last}`];
+    if (open > 0) {
+      const notes = open === 1 ? '1 note' : `${open} notes`;
+      return [
+        'cloudwarn',
+        `${notes} to check`,
+        `${notes} ${open === 1 ? 'needs' : 'need'} a decision`,
+        `The others are synced. ${last}`,
+      ];
+    }
+    return ['cloud', at ? `Synced ${ago(at)}` : 'Not synced yet', at ? 'Everything is synced' : 'Not synced yet', last];
+  }
+
+  renderSyncState() {
+    const [name, label] = this._describeSync();
+    if (this._syncIconName !== name) this.syncIcon.innerHTML = icon(name, 20);
+    this._syncIconName = name;
+    // Nur bei neuem Text anfassen, sonst liest ein Screenreader ihn jedes Mal vor
+    if (this.syncLabel.textContent !== label) this.syncLabel.textContent = label;
+  }
+
+  showSyncState() {
+    const [, , title, text] = this._describeSync();
+    const { busy, paused, error } = this.syncState;
+    const box = document.createElement('div');
+    box.className = 'sync-state';
+    box.innerHTML = '<strong></strong><p></p><button type="button" class="btn-primary"></button>';
+    box.querySelector('strong').textContent = title;
+    box.querySelector('p').textContent = text;
+    const button = box.querySelector('button');
+    const conflict = !busy && !error && noteService.getNotes().find(needsDecision);
+    const [label, run] = !this.online
+      ? ['Connect a server', () => this.settingsBtn.click()]
+      : conflict
+        ? ['Decide now', () => this.notesList.resolve(conflict.id)]
+        : ['Sync now', () => this.handleSync()];
+    button.textContent = label;
+    button.hidden = busy || paused;
+    button.addEventListener('click', () => {
+      closeMenu();
+      run();
+    });
+    openPop(this.syncBtn, [box], { label: title });
   }
 
   async checkAutoConnect() {
@@ -412,9 +470,8 @@ export class App {
       /* defaults below */
     }
 
-    // Sync button visibility tracks the offline_mode SETTING, not whether the
-    // connection currently succeeds — otherwise a momentarily-unreachable server
-    // at startup hides the button even though the user is in online mode.
+    // Follows the offline_mode SETTING, not whether the connection currently succeeds:
+    // a momentarily unreachable server is a failed sync, not offline mode.
     const online = !!settings && settings.offline_mode === false;
     this._setOnline(online);
 
@@ -441,6 +498,7 @@ export class App {
       }
     } catch (error) {
       console.log('Auto-connect failed:', error);
+      this._syncFinished(error.message || String(error));
     }
   }
 
@@ -452,11 +510,15 @@ export class App {
     } catch (_e) {
       /* keep hidden */
     }
+    this.syncState.paused = !!warning?.paused;
+    this.renderSyncState();
     this.syncBlockedBanner.hidden = !warning;
     if (!warning) return;
+    this.syncBlockedTitle.textContent = warning.title;
     this.syncBlockedText.textContent = warning.text;
     this.syncBlockedBtn.hidden = !warning.action;
     this.syncBlockedBtn.textContent = warning.label ?? '';
+    this.syncBlockedBtn.className = warning.action === 'unlock' ? 'btn-primary' : 'btn-secondary';
     this.syncBlockedBtn.onclick = () => this.handleEncryption(warning.action);
   }
 
@@ -560,6 +622,12 @@ export class App {
     }
   }
 
+  /** Neue Notizen landen nie im Papierkorb oder Archiv. */
+  _leaveSpecialViews() {
+    noteService.setTrashMode(false);
+    noteService.setArchiveMode(false);
+  }
+
   async handleNewNote() {
     try {
       const title = await dialogService.prompt({
@@ -569,6 +637,7 @@ export class App {
       });
       if (!title) return;
 
+      this._leaveSpecialViews();
       const note = await noteService.createNote(title, 'TEXT');
       // Place note in the currently viewed folder if inside one
       if (noteService.getCurrentFolder()) {
@@ -595,6 +664,7 @@ export class App {
       });
       if (!title) return;
 
+      this._leaveSpecialViews();
       const note = await noteService.createNote(title, 'CHECKLIST');
       if (noteService.getCurrentFolder()) {
         note.folderName = noteService.getCurrentFolder();
@@ -611,29 +681,22 @@ export class App {
     }
   }
 
+  // Das Ergebnis steht in der Fußzeile. Die offene Notiz und die Liste aktualisiert der Listener für
+  // 'notes-synced', den das Backend nach jedem Lauf auslöst.
   async handleSync() {
+    this.syncState.busy = true;
+    this.renderSyncState();
     try {
-      this.syncBtn.disabled = true;
-      this.syncBtn.classList.add('spinning');
-      this._flashSync(null);
-
-      // Online mode but the client was dropped (e.g. server down at startup):
-      // reconnect first, so a success flash actually means the server was reached.
+      // Online mode but the client was dropped (e.g. server down at startup): reconnect first,
+      // so a success really means the server was reached.
       if (this.online) await this._ensureConnected();
-
       await noteService.sync();
-      this.syncBtn.disabled = false;
-      this.syncBtn.classList.remove('spinning');
-
-      // Die offene Notiz wird zentral vom globalen 'notes-synced'-Listener aktualisiert
-      // (Backend emittiert das Event nach jedem Sync). Hier nichts Eigenes nötig.
-
-      this._flashSync(true, 'Notes synchronized');
     } catch (error) {
       console.error('Sync failed:', error);
-      this.syncBtn.disabled = false;
-      this.syncBtn.classList.remove('spinning');
-      this._flashSync(false, error.message || error || 'Could not synchronize notes');
+      this._syncFinished(error.message || String(error));
+    } finally {
+      this.syncState.busy = false;
+      this.renderSyncState();
     }
   }
 
@@ -653,33 +716,13 @@ export class App {
     const ok = await tauri.connect(creds.url, creds.username, creds.password, syncFolder);
     if (!ok) throw new Error('Could not reach server');
   }
-
-  // Inline sync feedback on the button (badge + tooltip) instead of a modal dialog.
-  _flashSync(ok, message) {
-    clearTimeout(this._syncFlashTimer);
-    this.syncBtn.classList.remove('sync-ok', 'sync-err');
-    if (ok === null) {
-      this.syncBtn.title = 'Sync';
-      return;
-    }
-    // Restart the badge animation if the class was just removed.
-    void this.syncBtn.offsetWidth;
-    this.syncBtn.classList.add(ok ? 'sync-ok' : 'sync-err');
-    this.syncBtn.title = message;
-    this._syncFlashTimer = setTimeout(
-      () => {
-        this.syncBtn.classList.remove('sync-ok', 'sync-err');
-        this.syncBtn.title = 'Sync';
-      },
-      ok ? 2500 : 6000,
-    );
-  }
 }
 
 // Initialize app when DOM is ready
 window.addEventListener('DOMContentLoaded', () => {
   // Fenster wurde mit visible: false erstellt — jetzt zeigen, wo der Splash schon im DOM ist
   // (kein weißer Frame vor dem ersten Paint mehr).
+  fillIcons();
   tauri.showMainWindow();
   new App();
 });

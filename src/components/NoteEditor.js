@@ -10,7 +10,7 @@ import { Marked } from 'marked';
 import { dialogService } from '../services/DialogService.js';
 import noteService from '../services/noteService.js';
 import { assetUrl, attachImage, exportToCalendar, getAssetDataUrl } from '../services/tauri.js';
-import { colorPicker } from '../utils/ColorPicker.js';
+import { pickColor } from '../utils/ColorPicker.js';
 import { buildCalendarPayload, buildCalendarPayloadForItem } from '../utils/calendarExport.js';
 import {
   byOrder,
@@ -279,7 +279,7 @@ export class NoteEditor {
     // Color button
     this.colorBtn?.addEventListener('click', () => {
       if (!this.currentNote) return;
-      colorPicker.show(this.colorBtn, this.currentNote.color ?? null, async (color) => {
+      pickColor(this.colorBtn, this.currentNote.color, async (color) => {
         this.currentNote.color = color;
         this._markDirty();
         this._updateColorBtn();

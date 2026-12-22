@@ -410,21 +410,12 @@ class NoteService {
   }
 
   /**
-   * Search notes by query within the current folder view.
+   * Search notes: inside a folder only there, from the root view in all notes.
    * @param {string} query - Search query
    */
   searchNotes(query) {
-    if (!query.trim()) {
-      return this.getNotesInCurrentFolder();
-    }
-
-    const lowerQuery = query.toLowerCase();
-    return this.getNotesInCurrentFolder().filter((note) => {
-      if (note.title.toLowerCase().includes(lowerQuery)) return true;
-      if (note.content?.toLowerCase().includes(lowerQuery)) return true;
-      if (note.checklistItems?.some((item) => item.text.toLowerCase().includes(lowerQuery))) return true;
-      return false;
-    });
+    const scope = query.trim() && this.currentFolder === null ? this.notes : this.getNotesInCurrentFolder();
+    return scope.filter((note) => matchesQuery(note, query));
   }
 
   /**
@@ -453,6 +444,17 @@ class NoteService {
   getNotes() {
     return this.notes;
   }
+}
+
+/** Kommt `query` im Titel, Text oder einem Eintrag vor? Eine leere Suche passt immer. */
+export function matchesQuery(note, query) {
+  const q = query.trim().toLowerCase();
+  return (
+    !q ||
+    note.title.toLowerCase().includes(q) ||
+    !!note.content?.toLowerCase().includes(q) ||
+    !!note.checklistItems?.some((item) => item.text.toLowerCase().includes(q))
+  );
 }
 
 /** Angezeigte Bearbeitungszeit: Inhaltszeit (Android v2.21.0), Fallback für alte Notizen. */
