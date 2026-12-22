@@ -422,6 +422,10 @@ impl WebDavClient {
             .await
             .map_err(|e| AppError::NetworkError(e.to_string()))?;
 
+        // Auch „gibt es nicht" sagt dort ohne Anmeldung nichts über den Sync-Ordner.
+        if response.status() != StatusCode::MULTI_STATUS {
+            self.ensure_same_server(&url, response.url())?;
+        }
         match response.status() {
             StatusCode::OK | StatusCode::MULTI_STATUS => Ok(true),
             StatusCode::UNAUTHORIZED => Err(AppError::InvalidCredentials),
@@ -437,6 +441,33 @@ impl WebDavClient {
                 status
             ))),
         }
+    }
+
+    /// Fehler, wenn die Antwort auf `asked` nach Umleitungen von einem anderen Host oder Port kam. Dorthin
+    /// schickt reqwest die Anmeldung nicht mit (`remove_sensitive_headers`), und so soll es bleiben. Nur
+    /// fragen, wenn die Antwort nicht taugt: Manche Server lassen Dateien woanders abholen.
+    fn ensure_same_server(&self, asked: &str, answered: &Url) -> Result<()> {
+        let host = |url: &Url| {
+            (
+                url.host_str().map(str::to_string),
+                url.port_or_known_default(),
+            )
+        };
+        if Url::parse(asked).is_ok_and(|url| host(&url) == host(answered)) {
+            return Ok(());
+        }
+        // Nur die Adresse, eine Anfrage an eine Anmeldeseite kann Geheimes enthalten.
+        let mut to = answered.clone();
+        to.set_query(None);
+        to.set_fragment(None);
+        let _ = to.set_username("");
+        let _ = to.set_password(None);
+        let to = to.as_str().trim_end_matches('/');
+        let place = asked.strip_prefix(&self.base_url).unwrap_or(asked);
+        Err(match to.strip_suffix(place.trim_end_matches('/')) {
+            Some(base) => AppError::Redirected(base.to_string()),
+            None => AppError::RedirectedToPage(to.to_string()),
+        })
     }
 
     /// Liegen in `{sync_folder}-e2ee/` noch Notizen? Ausschalten löscht den ganzen Ordner. Fehlt nur
@@ -486,6 +517,7 @@ impl WebDavClient {
                 if status == StatusCode::UNAUTHORIZED
                     || status == StatusCode::PROXY_AUTHENTICATION_REQUIRED =>
             {
+                self.ensure_same_server(&self.e2ee_marker_url(), response.url())?;
                 Err(AppError::InvalidCredentials)
             }
             E2eeProbe::Error => Err(AppError::WebDav(format!("E2EE check failed: {}", status))),
@@ -2696,6 +2728,97 @@ mod tests {
             unreachable.fetch_e2ee_marker().await,
             Err(AppError::NetworkError(_))
         ));
+    }
+
+    // ── Umleitung auf einen anderen Host oder Port ──────────────────────────────
+
+    /// Antworten auf den Verbindungstest und die Marker-Prüfung, wenn `{server}/dav/…` mit `code` nach `to`
+    /// führt und dort alles `answer` bekommt. `to` steht vor dem Pfad unter `/dav`.
+    async fn redirected(code: u16, to: &str, answer: u16) -> [String; 2] {
+        let (old, new) = (MockServer::start().await, MockServer::start().await);
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(answer).set_body_string(LOGIN))
+            .mount(&new)
+            .await;
+        let target = format!("{}{to}", new.uri());
+        Mock::given(wiremock::matchers::any())
+            .respond_with(move |req: &wiremock::Request| {
+                let rest = req.url.path().strip_prefix("/dav").unwrap();
+                let to = match target.contains('?') {
+                    true => target.clone(),
+                    false => format!("{target}{rest}"),
+                };
+                ResponseTemplate::new(code).insert_header("Location", to)
+            })
+            .mount(&old)
+            .await;
+
+        let client = WebDavClient::new(&format!("{}/dav/", old.uri()), "u", "p", "notes").unwrap();
+        let test = match client.folder_exists().await {
+            Ok(found) => format!("{found}"),
+            Err(e) => e.to_string(),
+        };
+        let marker = match client.fetch_e2ee_marker().await {
+            Ok(marker) => format!("{marker:?}"),
+            Err(e) => e.to_string(),
+        };
+        let arrived = new.received_requests().await.unwrap();
+        assert_eq!(arrived.len(), 2);
+        for request in arrived {
+            let secret = request.headers.get("Authorization");
+            assert!(secret.is_none(), "the password went to the new address");
+        }
+        [test, marker].map(|text| text.replace(&new.uri(), "NEW"))
+    }
+
+    /// reqwest lässt die Anmeldung dann weg. Dass sie dort fehlt, heißt nicht, dass sie falsch ist.
+    #[tokio::test]
+    async fn test_a_redirect_to_another_server_is_named() {
+        for code in [301, 302, 307, 308] {
+            let moved = "The server redirects to NEW/files.";
+            assert_eq!(redirected(code, "/files", 401).await, [moved, moved]);
+        }
+        let page = "The server redirects to a different page, NEW/login.";
+        assert_eq!(redirected(302, "/login?rd=x", 401).await, [page, page]);
+    }
+
+    #[tokio::test]
+    async fn test_a_redirect_only_matters_if_the_new_address_does_not_answer() {
+        // Ohne Anmeldung ging das schon immer, und Bilder oder Notizen holt mancher Server per Umleitung ab.
+        assert_eq!(redirected(301, "", 207).await, ["true", "None"]);
+        // „Kein Ordner" oder eine Anmeldeseite von dort sagt nichts über den Sync-Ordner.
+        for answer in [200, 403, 404, 405] {
+            let [test, _] = redirected(301, "", answer).await;
+            assert_eq!(test, "The server redirects to NEW.", "{answer}");
+        }
+    }
+
+    /// Auf demselben Host geht die Anmeldung mit, dort ist 401 wirklich ein falsches Passwort.
+    #[tokio::test]
+    async fn test_a_redirect_on_the_same_server_keeps_the_login() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::path_regex("^/notes"))
+            .respond_with(ResponseTemplate::new(301).insert_header("Location", "/dav/"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/dav/"))
+            .and(wiremock::matchers::basic_auth("u", "right"))
+            .respond_with(ResponseTemplate::new(207))
+            .mount(&server)
+            .await;
+        Mock::given(path("/dav/"))
+            .respond_with(ResponseTemplate::new(401))
+            .with_priority(9)
+            .mount(&server)
+            .await;
+        let client = |password| WebDavClient::new(&server.uri(), "u", password, "notes").unwrap();
+        assert!(client("right").folder_exists().await.unwrap());
+        for result in [
+            client("wrong").folder_exists().await.map(drop),
+            client("wrong").fetch_e2ee_marker().await.map(drop),
+        ] {
+            assert!(matches!(result, Err(AppError::InvalidCredentials)));
+        }
     }
 
     // ── Strenger Zugriff (StrictClient) ─────────────────────────────────────────

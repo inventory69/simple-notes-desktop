@@ -78,6 +78,10 @@ describe('while encryption is being turned on', () => {
         'The server redirects to https://nas.example/dav. Cancel, enter that address under Connection, then turn on encryption again.',
       ],
       [
+        'The server redirects to https://nas.example/dav.',
+        'The server redirects to https://nas.example/dav. Cancel, enter that address under Connection, then turn on encryption again.',
+      ],
+      [
         'These files on the server can\'t be read: "A".',
         'These files on the server can\'t be read: "A". Check them there, then continue.',
       ],

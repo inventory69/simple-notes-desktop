@@ -15,6 +15,11 @@ it('turns errors of the backend into sentences', () => {
       'WebDAV error: GET e2ee.json: 301 Moved Permanently to https://nas.example/dav/notes-e2ee/e2ee.json',
       'The server redirects to https://nas.example/dav.',
     ],
+    ['The server redirects to https://nas.example/dav.', 'The server redirects to https://nas.example/dav.'],
+    [
+      'The server redirects to a different page, https://nas.example/login.',
+      'The server redirects to a different page, https://nas.example/login.',
+    ],
     ['WebDAV error: GET http://nas:3070/x: 404 Not Found', 'WebDAV error: GET http://nas:3070/x: 404 Not Found.'],
   ];
   for (const [error, text] of cases) expect(errorText(error)).toBe(text);

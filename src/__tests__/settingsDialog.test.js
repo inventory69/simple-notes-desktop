@@ -291,6 +291,27 @@ describe('settings', () => {
       expect(reconnected).not.toHaveBeenCalled();
     });
 
+    it('names the new address when the server redirects there', async () => {
+      await dialog.show('connection');
+      const typed = { 'settings-server-url': 'http://nas', 'settings-username': 'u', 'settings-password': 'p' };
+      for (const [error, hint] of [
+        [
+          'The server redirects to https://nas.example/dav.',
+          'The server redirects to https://nas.example/dav. Enter that address under “WebDAV server”. Nothing was changed.',
+        ],
+        [
+          'The server redirects to a different page, https://nas.example/login.',
+          'The server redirects to a different page, https://nas.example/login. Nothing was changed.',
+        ],
+      ]) {
+        tauri.testConnection.mockRejectedValue(error);
+        await connect(typed);
+        expect($('connection-hint').textContent).toBe(hint);
+      }
+      expect($('settings-server-url').value).toBe('http://nas'); // nie von selbst übernehmen
+      expect(tauri.saveCredentials).not.toHaveBeenCalled();
+    });
+
     it('puts everything back when connecting fails after the check', async () => {
       await dialog.show('connection');
       tauri.connect.mockRejectedValue('WebDAV error: 507');

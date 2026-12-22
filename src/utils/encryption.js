@@ -1,4 +1,4 @@
-import { errorText, REDIRECT } from './errorText.js';
+import { errorText, REDIRECT, redirectHint } from './errorText.js';
 
 /** Texts for the state from `e2ee_status` (reasons: `AppError::e2ee_why` in error.rs). */
 const BLOCKED = {
@@ -190,9 +190,8 @@ export function questionText({ ask, text }, folder) {
 
 /** Warum das Einschalten nicht begann. Eine Umleitung fällt schon vor dem Auftrag auf. */
 export function startError(error) {
-  const text = errorText(error);
-  if (!REDIRECT.test(error?.message || error)) return text;
-  return `${text} Enter that address under “WebDAV server” first. Nothing was changed.`;
+  const hint = redirectHint(error);
+  return `${errorText(error)}${hint && `${hint} Nothing was changed.`}`;
 }
 
 /** Recovery-Code in jeder Schreibweise, wie `normalize_recovery_code` in crypto.rs. */

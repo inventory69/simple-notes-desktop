@@ -35,6 +35,15 @@ pub enum AppError {
     #[error("Invalid credentials")]
     InvalidCredentials,
 
+    /// Der Server leitet auf einen anderen Host oder Port um, die Anmeldung geht dorthin nicht mit. Genannt
+    /// wird die Adresse, die in die Einstellungen gehört.
+    #[error("The server redirects to {0}.")]
+    Redirected(String),
+
+    /// Ebenso, aber zu etwas anderem als dem Sync-Ordner, etwa einer Anmeldeseite.
+    #[error("The server redirects to a different page, {0}.")]
+    RedirectedToPage(String),
+
     /// Netzwerk-Fehler
     #[error("Network error: {0}")]
     NetworkError(String),

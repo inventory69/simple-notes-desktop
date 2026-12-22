@@ -1,8 +1,9 @@
 /**
- * Umleitung, der das Einschalten der Verschlüsselung nicht folgt (`StrictClient` in webdav.rs). Ohne den Teil ab
- * `{sync_folder}-e2ee` ist es die Adresse, die in die Einstellungen gehört.
+ * Umleitung auf eine andere Adresse, als fertiger Satz oder vom `StrictClient` in webdav.rs, der keiner folgt. Ohne
+ * den Teil ab `{sync_folder}-e2ee` ist es die Adresse, die in die Einstellungen gehört.
  */
-export const REDIRECT = /: 30[12378] .* to (\S+?)(?:\/[\w-]+-e2ee(?:-assets)?(?:\/\S*)?)?$/;
+export const REDIRECT =
+  /(?:: 30[12378] .*|^The server redirects) to (\S+?)(?:\/[\w-]+-e2ee(?:-assets)?(?:\/\S*)?)?\.?$/;
 
 /** Fehler vom Backend als Satz für den Nutzer. Der genaue Text steht im Protokoll oder in der Konsole. */
 export function errorText(error) {
@@ -17,3 +18,7 @@ export function errorText(error) {
   if (redirect) return `The server redirects to ${redirect[1]}.`;
   return /[.!?]$/.test(text) ? text : `${text}.`;
 }
+
+/** Was bei einer Umleitung zu tun ist, sonst leer. */
+export const redirectHint = (error) =>
+  REDIRECT.test(error?.message || error) ? ' Enter that address under “WebDAV server”.' : '';

@@ -3,7 +3,7 @@ import { dialogService } from '../services/DialogService.js';
 import noteService from '../services/noteService.js';
 import * as tauri from '../services/tauri.js';
 import { describeEncryption, showEncryption } from '../utils/encryption.js';
-import { errorText } from '../utils/errorText.js';
+import { errorText, redirectHint } from '../utils/errorText.js';
 import { menuIsOpen } from '../utils/menu.js';
 import { isNarrow } from '../utils/narrow.js';
 import { NOTE_COLORS, tint } from '../utils/noteColors.js';
@@ -416,7 +416,7 @@ export class SettingsDialog {
       await this.onReconnectCallback?.({ online: true, switched });
     } catch (error) {
       console.error('Failed to connect:', error);
-      this._problem = ['Could not connect', `${errorText(error)} Nothing was changed.`];
+      this._problem = ['Could not connect', `${errorText(error)}${redirectHint(error)} Nothing was changed.`];
     } finally {
       this._setConnecting(false);
       this._refreshState();

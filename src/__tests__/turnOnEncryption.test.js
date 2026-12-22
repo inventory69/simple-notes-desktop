@@ -174,7 +174,7 @@ describe('turning on encryption', () => {
     await passphrase();
     await code();
     await error(
-      'The server redirects to https://nas/dav. Enter that address under “WebDAV server” first. Nothing was changed.',
+      'The server redirects to https://nas/dav. Enter that address under “WebDAV server”. Nothing was changed.',
     );
     expect($('dialog-title').textContent).toBe('Type the recovery code');
     ok();
