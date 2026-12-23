@@ -21,18 +21,16 @@ Notes for Windows and Linux that work offline and sync with your own WebDAV serv
 This is the desktop companion to [Simple Notes Sync](https://github.com/inventory69/simple-notes-sync) for Android, both apps use the same folder on the server. It also reaches servers a web app cannot, such as `localhost` or `http://192.168.x.x` at home. Without a server it works just as well.
 
 <p align="center">
-  <img src="docs/screenshots/1-overview.png" width="820" alt="Note list with folders next to an open note with a picture">
-</p>
-<p align="center">
-  <img src="docs/screenshots/2-editor.png" width="405" alt="Markdown editor with formatting buttons">
-  <img src="docs/screenshots/3-checklist.png" width="405" alt="Checklist with sub-items in a dark theme">
-  <img src="docs/screenshots/4-connection.png" width="405" alt="Server settings">
-  <img src="docs/screenshots/5-themes.png" width="405" alt="Choice of themes">
+  <img src="docs/screenshots/1-overview.png" width="270" alt="Note list with folders next to an open note with a picture">
+  <img src="docs/screenshots/2-editor.png" width="270" alt="Markdown editor with formatting buttons">
+  <img src="docs/screenshots/3-checklist.png" width="270" alt="Checklist with sub-items in a dark theme">
+  <img src="docs/screenshots/4-connection.png" width="270" alt="Server settings">
+  <img src="docs/screenshots/5-themes.png" width="270" alt="Choice of themes">
 </p>
 
 ## Install
 
-- **Windows 10 and 11:** `.exe` or `.msi` from the [latest release](https://github.com/inventory69/simple-notes-desktop/releases/latest). The app tells you about updates and installs them. If a warning appears, see [antivirus warnings](docs/TROUBLESHOOTING.md#windows-warns-about-the-installer).
+- **Windows 10 and 11:** `.exe` or `.msi` from the [latest release](https://github.com/inventory69/simple-notes-desktop/releases/latest). The app tells you about updates and installs them. The installers are not signed, so Windows may warn, see [antivirus warnings](docs/TROUBLESHOOTING.md#windows-warns-about-the-installer).
 - **Debian, Ubuntu, Fedora:** `.deb` or `.rpm` from the [latest release](https://github.com/inventory69/simple-notes-desktop/releases/latest)
 - **Arch Linux:** [`simple-notes-desktop-bin`](https://aur.archlinux.org/packages/simple-notes-desktop-bin) in the AUR
 - **Other Linux:** the `.AppImage` from the [latest release](https://github.com/inventory69/simple-notes-desktop/releases/latest)
@@ -62,10 +60,6 @@ Install the app and start writing. To sync with other devices:
 
 Addresses for Nextcloud and other servers, certificates and encryption are in the [setup guide](docs/SETUP.md).
 
-## What's next
-
-Signed Windows installers are in preparation, see the [code signing policy](#code-signing-policy). Everything else that is open, and the place for your own ideas, is in the [issues](https://github.com/inventory69/simple-notes-desktop/issues).
-
 ## Documentation
 
 - [Setup](docs/SETUP.md): installing, connecting a server, certificates, encryption
@@ -76,17 +70,13 @@ Signed Windows installers are in preparation, see the [code signing policy](#cod
 - [Building](BUILDING.md): from source, in German
 - [Changelog](CHANGELOG.md)
 
-## Code signing policy
+## Privacy
 
-The Windows installers are not signed yet. We are applying to the SignPath Foundation; once the project is accepted, this applies to Windows releases: free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-- **Committer, reviewer and approver:** [inventory69](https://github.com/inventory69)
-- **What gets signed:** only installers built by [GitHub Actions](https://github.com/inventory69/simple-notes-desktop/actions/workflows/build.yml) from a release tag of this repository. Each release is approved by hand.
-- **Privacy:** there is no telemetry. The app only connects to the WebDAV server you enter. On Windows it also asks GitHub for a new version at startup, which you can turn off in the settings, and downloads the update when you install it.
+There is no telemetry. The app only connects to the WebDAV server you enter. On Windows it also asks GitHub for a new version at startup, which you can turn off in the settings, and downloads the update when you install it.
 
 ## Contributing
 
-Bug reports and pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). If the app is useful to you, you can support it on [Liberapay](https://liberapay.com/inventory/).
+Bug reports, ideas and pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). What is open is in the [issues](https://github.com/inventory69/simple-notes-desktop/issues). If the app is useful to you, you can support it on [Liberapay](https://liberapay.com/inventory/).
 
 ## License
 

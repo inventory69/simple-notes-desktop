@@ -21,13 +21,11 @@ Notizen für Windows und Linux, die offline funktionieren und mit deinem eigenen
 Das Gegenstück zu [Simple Notes Sync](https://github.com/inventory69/simple-notes-sync) für Android, beide Apps nutzen denselben Ordner auf dem Server. Die App erreicht auch Server, an die eine Web-App nicht herankommt, etwa `localhost` oder `http://192.168.x.x` zu Hause. Ohne Server funktioniert sie genauso.
 
 <p align="center">
-  <img src="docs/screenshots/1-overview.png" width="820" alt="Notizliste mit Ordnern neben einer offenen Notiz mit Bild">
-</p>
-<p align="center">
-  <img src="docs/screenshots/2-editor.png" width="405" alt="Markdown-Editor mit Knöpfen zum Formatieren">
-  <img src="docs/screenshots/3-checklist.png" width="405" alt="Checkliste mit Unterpunkten in einem dunklen Theme">
-  <img src="docs/screenshots/4-connection.png" width="405" alt="Server-Einstellungen">
-  <img src="docs/screenshots/5-themes.png" width="405" alt="Auswahl der Themes">
+  <img src="docs/screenshots/1-overview.png" width="270" alt="Notizliste mit Ordnern neben einer offenen Notiz mit Bild">
+  <img src="docs/screenshots/2-editor.png" width="270" alt="Markdown-Editor mit Knöpfen zum Formatieren">
+  <img src="docs/screenshots/3-checklist.png" width="270" alt="Checkliste mit Unterpunkten in einem dunklen Theme">
+  <img src="docs/screenshots/4-connection.png" width="270" alt="Server-Einstellungen">
+  <img src="docs/screenshots/5-themes.png" width="270" alt="Auswahl der Themes">
 </p>
 
 Die Oberfläche der App gibt es bisher nur auf Englisch.
@@ -39,7 +37,7 @@ Die Oberfläche der App gibt es bisher nur auf Englisch.
 - **Arch Linux:** [`simple-notes-desktop-bin`](https://aur.archlinux.org/packages/simple-notes-desktop-bin) im AUR
 - **Anderes Linux:** das `.AppImage` aus dem [neuesten Release](https://github.com/inventory69/simple-notes-desktop/releases/latest)
 
-Die Windows-Installer sind noch nicht signiert, deshalb kann Windows oder ein Virenscanner warnen. Wie du deine Datei prüfst, steht in der [Fehlersuche](docs/TROUBLESHOOTING.md#windows-warns-about-the-installer).
+Die Windows-Installer sind nicht signiert, deshalb kann Windows oder ein Virenscanner warnen. Wie du deine Datei prüfst, steht in der [Fehlersuche](docs/TROUBLESHOOTING.md#windows-warns-about-the-installer).
 
 ## Schnellstart
 

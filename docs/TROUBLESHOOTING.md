@@ -60,7 +60,7 @@ WEBKIT_DISABLE_DMABUF_RENDERER=0 WEBKIT_DISABLE_COMPOSITING_MODE=0 simple-notes-
 
 ## Windows warns about the installer
 
-The Windows installers are not signed yet. Windows may say that it protected your PC (**More info → Run anyway**), and a few antivirus engines that judge files purely by machine learning may flag the `.exe`. In v0.17.0 they flagged the installer wrapper (NSIS, supplied by Tauri), while the app inside it was clean on all engines.
+The Windows installers are not signed. Windows may say that it protected your PC (**More info → Run anyway**), and a few antivirus engines that judge files purely by machine learning may flag the `.exe`. In v0.17.0 they flagged the installer wrapper (NSIS, supplied by Tauri), while the app inside it was clean on all engines.
 
 If in doubt, check that your file is the one our public build produced:
 
