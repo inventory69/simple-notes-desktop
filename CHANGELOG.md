@@ -71,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Search from the start view finds notes in all folders ([9210fd0](https://github.com/inventory69/simple-notes-desktop/commit/9210fd0fa602cb79fa1546e4ba335a1a63fdf91a))
   - Reported in [#16](https://github.com/inventory69/simple-notes-desktop/issues/16)
 - Links in the preview of a note open in the browser instead of replacing the app ([959a9d9](https://github.com/inventory69/simple-notes-desktop/commit/959a9d9a1447585397d01edf5d03181c627534fa))
+- Closing the app right after typing no longer loses the last words ([9d3107d](https://github.com/inventory69/simple-notes-desktop/commit/9d3107de81e64182e574b1925741ce4c74fb2084))
+  - The open note is saved before the app ends, also from the tray menu and before an update; if that fails, the app asks first
+  - F5, Ctrl+R and "Reload" in the right-click menu no longer restart the app and drop unsaved text; that menu now only appears on text and links
 - Clicking the card of the open note no longer drops text that was not saved yet ([fbdded0](https://github.com/inventory69/simple-notes-desktop/commit/fbdded06f8933b27582664ebf184ada5c046c7d1))
 - Ctrl+B, Ctrl+I and Ctrl+Z only change the open note while you are in it, no longer from the search field or the settings ([e64ef5b](https://github.com/inventory69/simple-notes-desktop/commit/e64ef5bb82a2f81750351db49d69334375f0c1cc))
   - Ctrl+I without a selection no longer puts the whole paragraph in italics, and Ctrl+F no longer opens a second search bar in the note
