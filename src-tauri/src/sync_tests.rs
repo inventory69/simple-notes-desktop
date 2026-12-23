@@ -2524,6 +2524,24 @@ async fn a_late_connection_does_not_replace_a_new_target() {
     assert!(!saved());
 }
 
+/// Derselbe Server, inzwischen ein anderes Konto oder ein neues Passwort.
+#[tokio::test]
+async fn a_late_connection_does_not_bring_back_the_old_account() {
+    let server = Server::start().await;
+    let a = Device::offline(&server);
+    a.save_target(&server);
+    let connected = || a.app.state::<WebDavState>().0.lock().unwrap().is_some();
+    *a.app.state::<WebDavState>().0.lock().unwrap() = None;
+    for (username, password) in [("old", "p"), ("u", "old")] {
+        let late = credentials(server.http.uri(), username, password);
+        assert!(!connect(&a, late, "notes").await.unwrap());
+        assert!(!connected(), "{username} {password}");
+    }
+    let saved = credentials(server.http.uri(), "u", "p");
+    assert!(connect(&a, saved, "notes").await.unwrap());
+    assert!(connected());
+}
+
 #[tokio::test]
 async fn syncing_a_folder_again_takes_newer_notes_without_a_conflict() {
     let (server, a, b, unchanged) = shared_note(Some("Work")).await;
@@ -7584,6 +7602,9 @@ async fn a_halt_while_turning_off_is_gone_with_the_target() {
     turn_off(desktop).await.unwrap_err();
     // Dasselbe Ziel, etwa mit neuem Passwort: Danach soll „Try again“ noch da sein.
     let same = credentials(world.server.http.uri(), "u", "new");
+    crate::save_credentials(same.clone(), desktop.handle())
+        .await
+        .unwrap();
     assert!(connect(desktop, same, "notes").await.unwrap());
     assert!(desktop.e2ee_status().migration.is_some());
     crate::migrate_to_new_target(desktop.handle())

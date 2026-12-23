@@ -109,8 +109,12 @@ async fn connect<R: Runtime>(
     let client = WebDavClient::new(&url, &username, &password, &folder)?;
     e2ee::check_connection(&client, &app, markdown_export_enabled(&app)).await?;
 
-    // Hat der Nutzer inzwischen ein anderes Ziel gewählt, darf ein später Versuch es nicht ersetzen.
-    if !is_saved_target(&app, &client)? {
+    // Hat der Nutzer inzwischen ein anderes Ziel oder Konto gewählt, darf ein später Versuch es nicht ersetzen.
+    let saved_login = (
+        saved_string(&app, "username")?,
+        saved_string(&app, "password")?,
+    );
+    if !is_saved_target(&app, &client)? || saved_login != (Some(username), Some(password)) {
         return Ok(false);
     }
 
