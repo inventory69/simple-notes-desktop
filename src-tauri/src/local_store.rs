@@ -387,7 +387,7 @@ pub fn clear_all_folders(app: &AppHandle<impl Runtime>) {
 }
 
 /// Zählt nicht-synchronisierte Notizen für den Remote-Ziel-Wechsel-Dialog.
-/// `at_risk` = Pending|LocalOnly (könnten beim Wechsel verloren gehen),
+/// `at_risk` = Pending|LocalOnly|Conflict (diese Fassung gibt es nur hier, sie ginge beim Wechsel verloren),
 /// `local_only` = LocalOnly (nie hochgeladen → beim Replace endgültig weg).
 pub fn unsynced_counts(notes: &[Note]) -> (usize, usize) {
     let mut at_risk = 0;
@@ -398,8 +398,9 @@ pub fn unsynced_counts(notes: &[Note]) -> (usize, usize) {
                 at_risk += 1;
                 local_only += 1;
             }
-            SyncStatus::Pending => at_risk += 1,
-            _ => {}
+            SyncStatus::Pending | SyncStatus::Conflict => at_risk += 1,
+            // DeletedOnServer liegt schon im Papierkorb, ein anderes Gerät hat die Notiz gelöscht.
+            SyncStatus::Synced | SyncStatus::DeletedOnServer => {}
         }
     }
     (at_risk, local_only)
@@ -453,9 +454,10 @@ mod tests {
             mk(SyncStatus::LocalOnly),
             mk(SyncStatus::LocalOnly),
             mk(SyncStatus::Conflict),
+            mk(SyncStatus::DeletedOnServer),
         ];
-        // at_risk = 1 Pending + 2 LocalOnly = 3; local_only = 2
-        assert_eq!(unsynced_counts(&notes), (3, 2));
+        // at_risk = 1 Pending + 2 LocalOnly + 1 Conflict = 4; local_only = 2
+        assert_eq!(unsynced_counts(&notes), (4, 2));
     }
 
     #[test]
