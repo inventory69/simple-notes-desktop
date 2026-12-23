@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
 
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::folders::FolderMeta;
 use crate::local_store;
 use crate::models::SyncStatus;
@@ -300,11 +300,7 @@ async fn check_purges(
         return cleared;
     }
     let listing = match client.list_notes_with_folders().await {
-        Ok(listing) if listing.failed.is_empty() => listing,
-        Ok(Listing { failed, .. }) => {
-            eprintln!("[drain_deletions] nicht geprüft, Ordner fehlen: {failed:?}");
-            return cleared;
-        }
+        Ok(listing) => listing,
         Err(e) => {
             eprintln!("[drain_deletions] nicht geprüft: {e}");
             return cleared;
@@ -338,6 +334,17 @@ async fn spare_unseen_edit(
 ) -> Result<bool> {
     let mut orders = load_deletions(app);
     orders.retain(|d| d.id == id);
+    // Ein Ordner ohne Listing hält nur auf, was darin liegen kann. Taucht die Notiz nirgends auf, hat sie
+    // vielleicht ein anderes Gerät dorthin verschoben.
+    let hidden = |d: &PendingDeletion| {
+        let folder = client.server_folder(d.folder.as_deref());
+        folder.is_some_and(|f| listing.failed.iter().any(|x| x == f))
+    };
+    let nowhere = !listing.failed.is_empty() && listing.files_of(id).next().is_none();
+    if nowhere || orders.iter().any(hidden) {
+        let failed = &listing.failed;
+        return Err(AppError::WebDav(format!("Ordner fehlen: {failed:?}")));
+    }
     let mut seen = Vec::new();
     let mut unseen = false;
     for file in listing.files_of(id) {

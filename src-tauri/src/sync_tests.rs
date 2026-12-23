@@ -3586,6 +3586,40 @@ async fn purging_waits_while_the_server_copy_cannot_be_checked() {
     }
 }
 
+/// Ein Ordner, der sich nicht listen lässt, hält nur die Löschungen auf, die er betreffen kann.
+#[tokio::test]
+async fn an_unreadable_folder_only_holds_back_its_own_purges() {
+    let (server, a, b, elsewhere) = shared_in(false, Some("Work")).await;
+    a.create_folder("Broken", false).await;
+    let inside = a.write("Inside", Some("Broken")).await;
+    let moved = a.write("Moved", None).await;
+    a.sync().await;
+    b.sync().await;
+    // B hat sie dorthin verschoben und bearbeitet, davon weiß A noch nichts.
+    b.move_to(&moved, Some("Broken")).await;
+    b.edit(&moved, "from b").await;
+    b.sync().await;
+    for id in [&elsewhere, &inside, &moved] {
+        a.purge(id).await;
+    }
+    server.fail("PROPFIND /notes/Broken/", 403);
+    a.sync().await;
+
+    assert!(copies_of(&server, &elsewhere).is_empty(), "held back");
+    assert!(recorded(&server, &elsewhere));
+    let waiting = crate::sync_queue::purged(a.app.handle());
+    assert_eq!(waiting, [inside.clone(), moved.clone()].into());
+    for id in [&inside, &moved] {
+        assert_eq!(copies_of(&server, id).len(), 1);
+        assert!(!recorded(&server, id));
+    }
+
+    server.recover();
+    assert_spared(&server, &a, &b, &moved, "from b", "after recovery").await;
+    assert!(copies_of(&server, &inside).is_empty() && b.find(&inside).is_none());
+    assert!(b.find(&elsewhere).is_none());
+}
+
 /// Beim Nachsehen scheitert das Listing, beim Herunterladen klappt es wieder: Die fremde Fassung gilt
 /// deshalb noch nicht als gesehen.
 #[tokio::test]
