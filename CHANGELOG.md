@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Notes, folders and images are copied encrypted and checked while you keep writing; after an interruption it continues by itself
   - Turning it off writes everything readable again before the encrypted copy is deleted
   - Markdown export is off in encrypted folders
+  - On Android this needs v2.28.0 (v2.28.0-beta3 or newer), so update the app there first
 - Conflicts: both versions of a note can be compared side by side before you choose one ([959f399](https://github.com/inventory69/simple-notes-desktop/commit/959f399fe3e5f55d08f6818b059be1307626ec46))
   - Lines that differ are highlighted, and the choice can be made right there
 - Narrow windows show either the list or the note, with a back button ([0dd6576](https://github.com/inventory69/simple-notes-desktop/commit/0dd6576858ac3185697a42254783ae37a70a11a3))
@@ -76,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux: browsers opened from the app, such as GNOME Web, keep their sandbox ([749c673](https://github.com/inventory69/simple-notes-desktop/commit/749c673ec6579cbc0599e65673a1c62a1eceb409))
 - Closing the app right after typing no longer loses the last words ([9d3107d](https://github.com/inventory69/simple-notes-desktop/commit/9d3107de81e64182e574b1925741ce4c74fb2084))
   - The open note is saved before the app ends, also from the tray menu and before an update; if that fails, the app asks first
+  - Logging out or shutting down no longer drops them either: the note is saved when the window is hidden in the tray and, with autosave, as soon as the window loses the focus ([fac6816](https://github.com/inventory69/simple-notes-desktop/commit/fac681602bceaba9b568cceb3ee68a43670c1f4e))
   - F5, Ctrl+R and "Reload" in the right-click menu no longer restart the app and drop unsaved text; that menu now only appears on text and links
 - Clicking the card of the open note no longer drops text that was not saved yet ([fbdded0](https://github.com/inventory69/simple-notes-desktop/commit/fbdded06f8933b27582664ebf184ada5c046c7d1))
 - Ctrl+B, Ctrl+I and Ctrl+Z only change the open note while you are in it, no longer from the search field or the settings ([e64ef5b](https://github.com/inventory69/simple-notes-desktop/commit/e64ef5bb82a2f81750351db49d69334375f0c1cc))
