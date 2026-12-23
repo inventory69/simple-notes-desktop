@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-23
+
 ### Added
 
 - Sync folders that were end-to-end encrypted in the Android app can be unlocked and synced on this computer ([4255077](https://github.com/inventory69/simple-notes-desktop/commit/42550775da7669ce1dc8a237f13db0743afd2df1), [a5fcf6e](https://github.com/inventory69/simple-notes-desktop/commit/a5fcf6ef7a3d477e8e85730b42880cfda3b6342a))
@@ -14,11 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Changes made on this computer in the meantime are merged with those of the other devices; if the text of a note was changed on both sides, you decide
   - If the encryption file is missing on the server, sync pauses and asks instead of uploading readable notes
   - Requested by [@SilentCoderHere](https://github.com/SilentCoderHere) in [simple-notes-sync#9](https://github.com/inventory69/simple-notes-sync/issues/9)
-- End-to-end encryption, a beta, can be turned on and off on this computer ([ba6e933](https://github.com/inventory69/simple-notes-desktop/commit/ba6e9337ae7f9514a3d1c4a51c47afe92a0e9a44), [b0e8665](https://github.com/inventory69/simple-notes-desktop/commit/b0e8665b3bf36c506eff8f82e060d04fb20e1977))
+- End-to-end encryption, a beta, can be turned on and off on this computer; phones need the Android app v2.28.0-beta3 or newer for it ([ba6e933](https://github.com/inventory69/simple-notes-desktop/commit/ba6e9337ae7f9514a3d1c4a51c47afe92a0e9a44), [b0e8665](https://github.com/inventory69/simple-notes-desktop/commit/b0e8665b3bf36c506eff8f82e060d04fb20e1977))
   - Notes, folders and images are copied encrypted and checked while you keep writing; after an interruption it continues by itself
   - Turning it off writes everything readable again before the encrypted copy is deleted
   - Markdown export is off in encrypted folders
-  - On Android this needs v2.28.0 (v2.28.0-beta3 or newer), so update the app there first
+  - Update all your devices first: Android v2.20.0 to v2.27.0 and desktop v0.15.0 to v0.17.0 pause the sync with an encrypted folder, older versions keep uploading readable notes
 - Conflicts: both versions of a note can be compared side by side before you choose one ([959f399](https://github.com/inventory69/simple-notes-desktop/commit/959f399fe3e5f55d08f6818b059be1307626ec46))
   - Lines that differ are highlighted, and the choice can be made right there
 - Narrow windows show either the list or the note, with a back button ([0dd6576](https://github.com/inventory69/simple-notes-desktop/commit/0dd6576858ac3185697a42254783ae37a70a11a3))

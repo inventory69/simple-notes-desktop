@@ -1,5 +1,5 @@
-- Checklists now support sub-items, in sync with the Android app
-- Tab indents a checklist item, Shift+Tab moves it back out
-- Checking or dragging an item takes its sub-items along
-- Sub-items also show up indented in the note list, when sharing and when printing
-- Checklists sorted by creation date on Android keep that order on the desktop
+- New design, matching the Android app: colored note cards, one bar in the open note, and settings inside the window
+- End-to-end encryption (beta) can be turned on and off here; update the Android app to v2.28.0-beta3 or newer first
+- Safer notes: text typed right before closing is kept, folders no longer stop syncing on their own, and changes from two devices no longer overwrite each other
+- Conflicts: compare both versions side by side before you choose one
+- Search from the start view finds notes in all folders
