@@ -7,6 +7,8 @@ class NoteService {
   constructor() {
     this.notes = [];
     this.currentNote = null;
+    // Neue Notiz, die nur hier steht: gespeichert wird sie erst, wenn etwas darin steht
+    this.unsavedId = null;
     this.folders = [];
     this.currentFolder = null; // null = root view
     this.listeners = new Set();
@@ -41,7 +43,7 @@ class NoteService {
    */
   async loadNotes() {
     try {
-      this.notes = await tauri.listNotes();
+      this.notes = this._withUnsaved(await tauri.listNotes());
       this.notify();
       return this.notes;
     } catch (error) {
@@ -54,7 +56,22 @@ class NoteService {
    * Notizen und Ordner zusammen neu laden, mit nur einem Rendern am Ende.
    */
   async reload() {
-    [this.notes, this.folders] = await Promise.all([tauri.listNotes(), tauri.listFolders()]);
+    const [notes, folders] = await Promise.all([tauri.listNotes(), tauri.listFolders()]);
+    this.notes = this._withUnsaved(notes);
+    this.folders = folders;
+    this.notify();
+  }
+
+  /** Das Backend kennt die neue Notiz noch nicht, in der Liste soll sie trotzdem stehen bleiben. */
+  _withUnsaved(notes) {
+    const unsaved = this.notes.find((n) => n.id === this.unsavedId);
+    return unsaved && !notes.some((n) => n.id === unsaved.id) ? [unsaved, ...notes] : notes;
+  }
+
+  /** Neue Notiz verwerfen, in die nichts eingetragen wurde. */
+  discardUnsaved() {
+    this.notes = this.notes.filter((n) => n.id !== this.unsavedId);
+    this.unsavedId = null;
     this.notify();
   }
 
@@ -96,6 +113,7 @@ class NoteService {
    * @param {string} id - Note ID
    */
   async getNote(id) {
+    if (id === this.unsavedId) return this.notes.find((n) => n.id === id);
     try {
       const note = await tauri.getNote(id);
       this.currentNote = note;
@@ -108,13 +126,16 @@ class NoteService {
   }
 
   /**
-   * Create a new note
+   * Create a new note in the current folder. It is not saved yet, see unsavedId.
    * @param {string} title - Note title
    * @param {string} type - Note type: "TEXT" or "CHECKLIST"
    */
   async createNote(title, type = 'TEXT') {
     try {
       const note = await tauri.createNote(title, type);
+      if (this.currentFolder) note.folderName = this.currentFolder;
+      if (this.unsavedId) this.discardUnsaved();
+      this.unsavedId = note.id;
       this.currentNote = note;
       this.notes.unshift(note);
       this.notify();
@@ -138,14 +159,11 @@ class NoteService {
       .catch(() => {}) // don't let a prior failure poison the chain
       .then(async () => {
         const updatedNote = await tauri.saveNote(note);
+        if (updatedNote.id === this.unsavedId) this.unsavedId = null;
 
-        // Update local cache with server response
-        const index = this.notes.findIndex((n) => n.id === updatedNote.id);
-        if (index >= 0) {
-          this.notes[index] = { ...updatedNote };
-        } else {
-          this.notes.unshift(updatedNote);
-        }
+        // Update local cache with server response. Papierkorb und Archiv stehen nicht in dieser Liste.
+        this.notes = this.notes.filter((n) => n.id !== updatedNote.id);
+        if (!updatedNote.trashedAt && !updatedNote.archivedAt) this.notes.unshift({ ...updatedNote });
 
         // Re-sort to match server ordering: pinned first, then edited time desc.
         this.notes.sort((a, b) => {
@@ -284,8 +302,9 @@ class NoteService {
    * Run server sync and refresh local data.
    */
   async sync() {
-    await tauri.sync();
+    const outcome = await tauri.sync();
     await this.reload();
+    return outcome;
   }
 
   /**
@@ -410,21 +429,12 @@ class NoteService {
   }
 
   /**
-   * Search notes by query within the current folder view.
+   * Search notes: inside a folder only there, from the root view in all notes.
    * @param {string} query - Search query
    */
   searchNotes(query) {
-    if (!query.trim()) {
-      return this.getNotesInCurrentFolder();
-    }
-
-    const lowerQuery = query.toLowerCase();
-    return this.getNotesInCurrentFolder().filter((note) => {
-      if (note.title.toLowerCase().includes(lowerQuery)) return true;
-      if (note.content?.toLowerCase().includes(lowerQuery)) return true;
-      if (note.checklistItems?.some((item) => item.text.toLowerCase().includes(lowerQuery))) return true;
-      return false;
-    });
+    const scope = query.trim() && this.currentFolder === null ? this.notes : this.getNotesInCurrentFolder();
+    return scope.filter((note) => matchesQuery(note, query));
   }
 
   /**
@@ -453,6 +463,17 @@ class NoteService {
   getNotes() {
     return this.notes;
   }
+}
+
+/** Kommt `query` im Titel, Text oder einem Eintrag vor? Eine leere Suche passt immer. */
+export function matchesQuery(note, query) {
+  const q = query.trim().toLowerCase();
+  return (
+    !q ||
+    note.title.toLowerCase().includes(q) ||
+    !!note.content?.toLowerCase().includes(q) ||
+    !!note.checklistItems?.some((item) => item.text.toLowerCase().includes(q))
+  );
 }
 
 /** Angezeigte Bearbeitungszeit: Inhaltszeit (Android v2.21.0), Fallback für alte Notizen. */

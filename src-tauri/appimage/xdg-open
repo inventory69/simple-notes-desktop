@@ -1,0 +1,23 @@
+#!/bin/sh
+# Liegt im AppImage unter usr/bin und damit im PATH vor dem echten xdg-open. Browser und Kalender
+# erben sonst die Umgebung des AppImage, laden dessen alte Bibliotheken und brechen ohne Meldung ab.
+# Nur Bordmittel der Shell: Auch env und sed laufen mit diesen Bibliotheken nicht überall.
+: "${APPDIR:?}"
+set -f
+IFS=:
+for name in PATH LD_LIBRARY_PATH XDG_DATA_DIRS GSETTINGS_SCHEMA_DIR GIO_MODULE_DIR GI_TYPELIB_PATH \
+  GDK_PIXBUF_MODULE_FILE GTK_PATH GTK_EXE_PREFIX GTK_DATA_PREFIX GTK_IM_MODULE_FILE QT_PLUGIN_PATH \
+  GST_PLUGIN_SYSTEM_PATH GST_PLUGIN_SYSTEM_PATH_1_0 PERLLIB PYTHONHOME PYTHONPATH; do
+  eval "value=\${$name-}"
+  kept=
+  for part in $value; do
+    case $part in
+      "$APPDIR"* | '') ;; # vom AppImage davorgesetzt, der Rest gehört dem Nutzer
+      *) kept=${kept:+$kept:}$part ;;
+    esac
+  done
+  if [ -n "$kept" ]; then export "$name=$kept"; else unset "$name"; fi
+done
+cd "${OWD:-/}" || cd / # bisher ein Ordner im AppImage
+unset GTK_THEME PYTHONDONTWRITEBYTECODE APPDIR APPIMAGE ARGV0 OWD OLDPWD
+exec xdg-open "$@"

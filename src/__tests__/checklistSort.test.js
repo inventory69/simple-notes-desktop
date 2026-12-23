@@ -4,6 +4,7 @@ import { byOrder } from '../utils/checklistNesting.js';
 vi.mock('codemirror', () => ({ basicSetup: [] }));
 vi.mock('@codemirror/state', () => ({ EditorState: { create: vi.fn(() => ({})) } }));
 vi.mock('@codemirror/view', () => ({
+  keymap: { of: vi.fn(() => []) },
   EditorView: Object.assign(
     class {
       destroy() {}
@@ -11,12 +12,14 @@ vi.mock('@codemirror/view', () => ({
     },
     {
       lineWrapping: {},
+      contentAttributes: { of: vi.fn(() => []) },
+      scrollMargins: { of: vi.fn(() => []) },
       updateListener: { of: vi.fn(() => []) },
     },
   ),
 }));
 vi.mock('@codemirror/commands', () => ({ undo: vi.fn() }));
-vi.mock('@codemirror/lang-markdown', () => ({ markdown: () => [] }));
+vi.mock('@codemirror/lang-markdown', () => ({ markdown: () => [], markdownLanguage: {} }));
 vi.mock('@codemirror/language', () => ({
   HighlightStyle: { define: vi.fn(() => ({})) },
   syntaxHighlighting: vi.fn(() => []),
@@ -36,27 +39,27 @@ vi.mock('marked', () => ({
 }));
 vi.mock('../services/tauri.js');
 vi.mock('../services/noteService.js', () => ({
-  default: { subscribe: vi.fn(() => vi.fn()), notify: vi.fn() },
+  default: { subscribe: vi.fn(() => vi.fn()), notify: vi.fn(), updateNoteLocally: vi.fn() },
+  editedAt: (note) => note.updatedAt,
 }));
 vi.mock('../services/DialogService.js', () => ({
-  dialogService: { confirm: vi.fn(), alert: vi.fn(), prompt: vi.fn() },
+  dialogService: { confirm: vi.fn(), alert: vi.fn(), error: vi.fn() },
 }));
 
 function setupDOM() {
   document.body.innerHTML = `
-    <div id="editor-container" class="hidden"></div>
-    <div id="editor"></div>
-    <div id="preview" class="hidden"></div>
-    <input id="note-title" />
-    <span id="sync-status"></span>
-    <button id="delete-note-btn"></button>
-    <button id="preview-toggle-btn"></button>
-    <button id="checklist-sort-btn" class="hidden"></button>
-    <div id="checklist-container" class="checklist-container"></div>
     <div id="no-note-selected"></div>
-    <button id="undo-btn"></button>
-    <button id="add-checklist-item-btn" class="hidden"></button>
-    <div id="markdown-toolbar" class="hidden"></div>
+    <div id="editor-container" class="hidden">
+      <button id="undo-btn"></button>
+      <button id="preview-toggle-btn"></button>
+      <button id="note-menu-btn"></button>
+      <div id="note-notice"></div>
+      <textarea id="note-title" class="note-title"></textarea>
+      <p id="note-meta"></p>
+      <div id="editor"></div>
+      <div id="preview"></div>
+      <div id="checklist-container" class="checklist-container"></div>
+    </div>
   `;
 }
 
@@ -342,7 +345,7 @@ describe('NoteEditor — addChecklistItem', () => {
   });
 });
 
-describe('NoteEditor — addChecklistItem shortcut & header button', () => {
+describe('NoteEditor — addChecklistItem shortcut', () => {
   let NoteEditor;
   let editor;
 
@@ -391,14 +394,6 @@ describe('NoteEditor — addChecklistItem shortcut & header button', () => {
 
     expect(editor.currentNote.noteType).toBe('TEXT');
   });
-
-  it('header button click adds an item', () => {
-    const btn = document.getElementById('add-checklist-item-btn');
-
-    btn.click();
-
-    expect(editor.currentNote.checklistItems.length).toBe(2);
-  });
 });
 
 describe('NoteEditor — Unterpunkte (Android-Parität)', () => {
@@ -428,8 +423,8 @@ describe('NoteEditor — Unterpunkte (Android-Parität)', () => {
     indentationLevel,
   });
   const rows = () =>
-    Array.from(document.querySelectorAll('#checklist-container .checklist-item, .checklist-separator')).map((el) =>
-      el.classList.contains('checklist-separator')
+    Array.from(document.querySelectorAll('#checklist-container .checklist-item, .checklist-heading')).map((el) =>
+      el.classList.contains('checklist-heading')
         ? '|'
         : `${el.classList.contains('checklist-item-child') ? '-' : ''}${el.dataset.itemId}${el.classList.contains('checked') ? '*' : ''}`,
     );
@@ -443,7 +438,7 @@ describe('NoteEditor — Unterpunkte (Android-Parität)', () => {
     };
     editor.renderChecklist();
     expect(rows()).toEqual(['A', '-a1*', '|', 'B*']);
-    expect(document.querySelector('.checklist-separator-text').textContent).toBe('1 completed');
+    expect(document.querySelector('.checklist-heading').textContent).toBe('1 done');
   });
 
   it('Oberpunkt abhaken nimmt die Gruppe unter den Trenner mit', () => {
@@ -649,15 +644,27 @@ describe('NoteEditor — Zeilen bleiben beim Neuzeichnen erhalten', () => {
     expect(textOf('A').value).toBe('a from phone');
   });
 
-  it('Tippen schaltet Kalender und Hinweis einer leeren Zeile um', () => {
-    editor.loadNote(note([['A', '']]));
-    const calendar = rowOf('A').querySelector('.checklist-item-calendar');
-    const hint = rowOf('A').querySelector('.checklist-item-unsaved-hint');
-    expect([calendar.disabled, hint.hidden]).toEqual([true, false]);
+  it('leerer Eintrag: die Zeile unter dem Titel sagt, dass nichts gespeichert wird', () => {
+    delete editor.scheduleSave;
+    editor.loadNote(note([['A', 'a']]));
+    const meta = document.getElementById('note-meta');
+    editor.addChecklistItem();
+    expect(meta.textContent).toBe('Not saved yet, one item is still empty');
+    expect(editor.saveTimeout).toBeNull();
 
-    textOf('A').value = 'x';
-    textOf('A').dispatchEvent(new Event('input'));
+    const added = document.activeElement;
+    added.value = 'x';
+    added.dispatchEvent(new Event('input'));
+    expect(meta.textContent).toBe('Edited just now · 2 open · 0 done');
+    expect(editor.saveTimeout).not.toBeNull();
+    clearTimeout(editor.saveTimeout);
+  });
 
-    expect([calendar.disabled, hint.hidden]).toEqual([false, true]);
+  it('eine Notiz aus dem Papierkorb lässt sich lesen, aber nicht ändern', () => {
+    editor.loadNote({ ...note([['A', 'a']]), trashedAt: 1 });
+    expect(rowOf('A').querySelector('input').disabled).toBe(true);
+    expect(textOf('A').readOnly).toBe(true);
+    expect(document.getElementById('add-checklist-item')).toBeNull();
+    expect(editor.addChecklistItem()).toBeNull();
   });
 });

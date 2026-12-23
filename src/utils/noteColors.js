@@ -17,3 +17,11 @@ export function getColorPair(hex) {
   if (!hex) return null;
   return NOTE_COLORS.find((c) => c.light.toLowerCase() === hex.toLowerCase()) ?? null;
 }
+
+/** Klasse und Farbwerte für ein Element in der Notizfarbe; die Töne rechnet styles.css (.has-color). */
+export function tint(hex) {
+  const pair = getColorPair(hex);
+  return pair
+    ? { className: ' has-color', style: `--nc-l:${pair.light};--nc-d:${pair.dark}` }
+    : { className: '', style: '' };
+}

@@ -15,7 +15,7 @@ export const SIZE_PRESETS = [
   { label: 'S', value: 25 },
   { label: 'M', value: 50 },
   { label: 'L', value: 75 },
-  { label: 'XL', value: 100 },
+  { label: 'Full', value: 100 },
 ];
 
 /** Matches `![alt](.assets/<name>)` image references (mirrors the Rust EXTRACT_REGEX). */
@@ -70,11 +70,6 @@ export function computeImageRewrite(content, ordinal, assetName, sizePercent, al
     to: match.index + match[0].length,
     insert: `![${newAlt}](.assets/${assetName})`,
   };
-}
-
-/** Replaces every image tag with `🖼 <cleanAlt>` — for the notes-list preview line. */
-export function imagePreviewText(content) {
-  return content.replace(IMAGE_REGEX, (_match, alt) => `🖼 ${parseImageAlt(alt).cleanAlt}`.trim());
 }
 
 /**

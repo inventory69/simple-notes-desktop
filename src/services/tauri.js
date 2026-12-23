@@ -244,10 +244,6 @@ export async function installUpdate() {
   return await invoke('install_update');
 }
 
-export async function trashNote(id) {
-  return await invoke('trash_note', { id });
-}
-
 export async function restoreNote(id) {
   return await invoke('restore_note', { id });
 }
@@ -278,11 +274,21 @@ export async function listArchive() {
 }
 
 /**
- * Run a server sync: download/upload notes, detect conflicts and server-side deletions.
- * @returns {Promise<void>}
+ * Run a server sync: download/upload notes, detect conflicts and server-side deletions. While encryption is
+ * being turned on, continue with that first.
+ * @returns {Promise<'done'|'busy'|'offline'>} `busy`: one is already running, 'notes-synced' tells when it ends
  */
 export async function sync() {
   return await invoke('sync');
+}
+
+/**
+ * The server's copy of a note in conflict, to compare. Changes nothing.
+ * @param {string} id - Note ID
+ * @returns {Promise<Object>} Note object
+ */
+export async function getServerVersion(id) {
+  return await invoke('get_server_version', { id });
 }
 
 /**
@@ -335,16 +341,12 @@ export async function replaceWithNewTarget(url, username, password, syncFolder =
 }
 
 /**
- * Check whether the Markdown mirror folder ({syncFolder}-md/) already exists on the server.
- * @returns {Promise<boolean>}
- */
-export async function mdMirrorExists(url, username, password, syncFolder = null) {
-  return await invoke('md_mirror_exists', { url, username, password, syncFolder });
-}
-
-/**
  * Encryption of the configured sync folder as of the last sync. No request.
- * @returns {Promise<{blocked: string|null, encrypted: boolean, undecryptable: number}>}
+ *
+ * `migration` is there while this computer turns encryption on or `off`, the event 'e2ee-progress' has the same
+ * content (`null` when it is over). `phase` is `null` if the saved progress is unreadable, then only cancelling helps.
+ * @returns {Promise<{blocked: ?string, encrypted: boolean, undecryptable: number, migration: ?{off: boolean,
+ *   running: boolean, phase: ?string, done: number, total: number, error: ?string, ask: ?string}}>}
  */
 export async function e2eeStatus() {
   return await invoke('e2ee_status');
@@ -368,7 +370,7 @@ export async function encryptedNotesLeft() {
 }
 
 /**
- * Continue without encryption after it was turned off on another device. Ask the user first.
+ * Continue without encryption after it was turned off elsewhere. Ask the user first.
  * @returns {Promise<void>}
  */
 export async function leaveEncryption() {
@@ -384,12 +386,72 @@ export async function e2eeCheck(url, username, password, syncFolder = null) {
 }
 
 /**
+ * A new recovery code to write down. Nothing happens until it goes to {@link startEncryption}.
+ * @returns {Promise<string>}
+ */
+export async function createRecoveryCode() {
+  return await invoke('create_recovery_code');
+}
+
+/**
+ * Turn on encryption for the configured sync folder. Resolves once nothing is left to ask, the copying then
+ * goes on in the background, see `migration` in {@link e2eeStatus}.
+ * @param {Object} confirmed - `{ [ask]: true }` for every question the user said yes to
+ * @returns {Promise<?{ask: string, text: string}>} what to confirm before calling this again, `null` if it started
+ */
+export async function startEncryption(passphrase, recoveryCode, confirmed = {}) {
+  return await invoke('start_encryption', { passphrase, recoveryCode, confirmed });
+}
+
+/**
+ * Continue after a stop. `replaceLeftover` answers the question `replace_leftover` in `migration.ask`.
+ * @returns {Promise<'done'|'busy'|'offline'>}
+ */
+export async function continueEncryption(replaceLeftover = false) {
+  return await invoke('continue_encryption', { replaceLeftover });
+}
+
+/**
+ * Turn off encryption for the configured sync folder. Resolves after a sync and the checks, writing everything back
+ * then goes on in the background, see `migration` in {@link e2eeStatus}. Rejects with what is in the way.
+ * @returns {Promise<void>}
+ */
+export async function turnOffEncryption() {
+  return await invoke('turn_off_encryption');
+}
+
+/**
+ * Cancel turning encryption on or off, also in the middle of copying. The question `only_here` means that the server
+ * can't be reached: only the state on this computer is dropped then.
+ * @param {Object} confirmed - as in {@link startEncryption}
+ * @returns {Promise<?{ask: string, text: string}>} what to confirm before calling this again, `null` if cancelled
+ */
+export async function cancelEncryption(confirmed = {}) {
+  return await invoke('cancel_encryption', { confirmed });
+}
+
+/**
  * Backfill the Markdown mirror for all existing notes after enabling the setting
  * (false → true). Marks every note PENDING so the next sync writes its `.md` file too.
  * @returns {Promise<void>}
  */
 export async function backfillMarkdown() {
   return await invoke('backfill_markdown');
+}
+
+/**
+ * Answer to the 'save-now' event, which the backend sends before the app ends.
+ * @param {boolean} saved - false: the open note could not be saved
+ */
+export async function noteSaved(saved) {
+  return await invoke('note_saved', { saved });
+}
+
+/**
+ * Quit without saving the open note.
+ */
+export async function quit() {
+  return await invoke('quit');
 }
 
 /**

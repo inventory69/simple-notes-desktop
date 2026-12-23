@@ -10,26 +10,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Sync folders that were end-to-end encrypted in the Android app can be unlocked and synced on this computer ([4255077](https://github.com/inventory69/simple-notes-desktop/commit/42550775da7669ce1dc8a237f13db0743afd2df1), [a5fcf6e](https://github.com/inventory69/simple-notes-desktop/commit/a5fcf6ef7a3d477e8e85730b42880cfda3b6342a))
-  - Enter the passphrase or the recovery code once, from the banner or in the settings; notes, folders and images are then encrypted before they are uploaded
+  - Enter the passphrase or the recovery code once, from the notice in the note list or in the settings; notes, folders and images are then encrypted before they are uploaded
   - Changes made on this computer in the meantime are merged with those of the other devices; if the text of a note was changed on both sides, you decide
   - If the encryption file is missing on the server, sync pauses and asks instead of uploading readable notes
-  - Turning encryption on or off stays in the Android app, and Markdown export is off in encrypted folders
   - Requested by [@SilentCoderHere](https://github.com/SilentCoderHere) in [simple-notes-sync#9](https://github.com/inventory69/simple-notes-sync/issues/9)
+- End-to-end encryption, a beta, can be turned on and off on this computer ([ba6e933](https://github.com/inventory69/simple-notes-desktop/commit/ba6e9337ae7f9514a3d1c4a51c47afe92a0e9a44), [b0e8665](https://github.com/inventory69/simple-notes-desktop/commit/b0e8665b3bf36c506eff8f82e060d04fb20e1977))
+  - Notes, folders and images are copied encrypted and checked while you keep writing; after an interruption it continues by itself
+  - Turning it off writes everything readable again before the encrypted copy is deleted
+  - Markdown export is off in encrypted folders
+  - On Android this needs v2.28.0 (v2.28.0-beta3 or newer), so update the app there first
+- Conflicts: both versions of a note can be compared side by side before you choose one ([959f399](https://github.com/inventory69/simple-notes-desktop/commit/959f399fe3e5f55d08f6818b059be1307626ec46))
+  - Lines that differ are highlighted, and the choice can be made right there
+- Narrow windows show either the list or the note, with a back button ([0dd6576](https://github.com/inventory69/simple-notes-desktop/commit/0dd6576858ac3185697a42254783ae37a70a11a3))
+  - The settings do the same with the categories and their pages, and the formatting buttons get a second line where they do not fit
+- Note cards, folders and menus work with the keyboard, and Escape goes back one step ([9210fd0](https://github.com/inventory69/simple-notes-desktop/commit/9210fd0fa602cb79fa1546e4ba335a1a63fdf91a), [e64ef5b](https://github.com/inventory69/simple-notes-desktop/commit/e64ef5bb82a2f81750351db49d69334375f0c1cc))
+  - Arrow keys move through the list and Enter opens; on Linux the menu key and Shift+F10 open the menu of a folder or picture
+- Notes in the archive and in the trash can be opened and restored from there ([fbdded0](https://github.com/inventory69/simple-notes-desktop/commit/fbdded06f8933b27582664ebf184ada5c046c7d1))
+- New app icon, matching the Android app ([2a83988](https://github.com/inventory69/simple-notes-desktop/commit/2a83988bb5bfabe4f054aa1f49fd5944a3de242b))
 - Release files carry a signed build provenance, so you can check that a download came from our public build ([3006e30](https://github.com/inventory69/simple-notes-desktop/commit/3006e30666731c9957e503ced343c7bb79480029))
-  - The README explains why some antivirus engines flag the unsigned Windows setup and how to verify a file
+  - The troubleshooting page explains why some antivirus engines flag the unsigned Windows setup and how to verify a file
 - Checklists can be sorted by unchecked first, then A to Z, matching the Android app v2.28.0 ([f22d448](https://github.com/inventory69/simple-notes-desktop/commit/f22d44812be12d9d45a1806b48a3db83bcc4e3f6))
 - On Linux, values for `WEBKIT_DISABLE_DMABUF_RENDERER` and `WEBKIT_DISABLE_COMPOSITING_MODE` set from outside are respected; setting both to 0 turns GPU rendering back on ([9af7504](https://github.com/inventory69/simple-notes-desktop/commit/9af75040079af539dc645561f110a7087a890c19))
 
+### Changed
+
+- New design, matching the Android app ([9210fd0](https://github.com/inventory69/simple-notes-desktop/commit/9210fd0fa602cb79fa1546e4ba335a1a63fdf91a), [fbdded0](https://github.com/inventory69/simple-notes-desktop/commit/fbdded06f8933b27582664ebf184ada5c046c7d1), [b6741e0](https://github.com/inventory69/simple-notes-desktop/commit/b6741e0abba7e04fa7fc66e382a96255a3756169))
+  - Only notes and folders carry color; an open note has the color of its card, fading out behind the title
+  - The toolbar is gone: search, sorting and the "+" button sit above the list, sync state, archive, trash and settings below it
+  - An open note has one bar for formatting and actions, everything else is in the note menu; the text uses the normal font without line numbers, long titles wrap, and the last edit and the word count stand below them
+  - All themes stay and get the new look
+- Settings open in the window instead of a dialog and apply at once ([b6741e0](https://github.com/inventory69/simple-notes-desktop/commit/b6741e0abba7e04fa7fc66e382a96255a3756169))
+  - The server and the sync folder change only with "Connect", once the server has answered
+  - Themes are shown as small previews, and the changelog is a page there
+- Conflicts, notes deleted on another device and failed saves are shown above the note instead of in a dialog ([fbdded0](https://github.com/inventory69/simple-notes-desktop/commit/fbdded06f8933b27582664ebf184ada5c046c7d1))
+  - If a note cannot be saved, the app stays on it, so that no text is lost
+- New notes start right away without asking for a title, and are stored once something is in them ([fbdded0](https://github.com/inventory69/simple-notes-desktop/commit/fbdded06f8933b27582664ebf184ada5c046c7d1))
+- Dialogs have the focus on the safe choice, and a folder name that already exists is reported right there ([b6741e0](https://github.com/inventory69/simple-notes-desktop/commit/b6741e0abba7e04fa7fc66e382a96255a3756169))
+- Errors are shown in plain words instead of technical messages ([763c745](https://github.com/inventory69/simple-notes-desktop/commit/763c7456d9836eab739a979aa3ee9542358067fa))
+
 ### Fixed
 
+- Moving a note on one device and changing it on another no longer loses one of the changes ([1b1dc76](https://github.com/inventory69/simple-notes-desktop/commit/1b1dc769893e363f36021598c848571dbba3bb44))
+  - If both happened before the devices synced, the note becomes a conflict and you decide
+- Permanently deleting a note no longer deletes a change from another device that this app had not seen yet ([d09b36e](https://github.com/inventory69/simple-notes-desktop/commit/d09b36ef8b235e4648d3379fb14ad58647127fb6))
+  - The note comes back with that change; if the server cannot be checked, the deletion waits for the next sync
+- Folders no longer stop syncing on their own ([396fe37](https://github.com/inventory69/simple-notes-desktop/commit/396fe37713bc23b4f9273b589eeedba2741573f5), [3589c5c](https://github.com/inventory69/simple-notes-desktop/commit/3589c5c59f72da660f118ef0d2a28186972cf7dc))
+  - Every start in offline mode marked all folders as local-only, and so did the first connection to a server; their notes never arrived there although the sync was reported as successful
+  - Whether a folder was meant to stay local cannot be told apart afterwards, so the app asks once and offers to sync these folders
+- Pictures in folders set to "Keep on this device" are no longer uploaded ([6948118](https://github.com/inventory69/simple-notes-desktop/commit/69481183fae321f6cdec7d0a6f740db38d1eceda), [d0cd316](https://github.com/inventory69/simple-notes-desktop/commit/d0cd31662c308b48d40c5744a0f84341b35aae33))
+  - Pictures of such folders that are already on the server are removed there once no note on the server needs them; "Remove copies" now covers them too
+- Large pictures are synced over slow connections too ([4488fc5](https://github.com/inventory69/simple-notes-desktop/commit/4488fc5f7b3eded2fbb74a08384c4f939831c468))
+  - Every transfer was cut off after 30 seconds, so such a picture failed again with every sync; the time limit now grows with its size
+- "Take notes along" to another server or sync folder also uploads the notes in folders ([3fd8d1c](https://github.com/inventory69/simple-notes-desktop/commit/3fd8d1cc1d0a99b20b1e54ac6aabbf0d200eca1f))
+- Notes in folders with an "&" in the name are synced on every server ([aadfc39](https://github.com/inventory69/simple-notes-desktop/commit/aadfc39eed3551fd81cf0751013a874d552528f2))
+- Folder names with umlauts are treated like in the Android app ([ff18e17](https://github.com/inventory69/simple-notes-desktop/commit/ff18e17aa9f6a0f385a973a0fe04cdbb2b1a79b2))
+  - Long names were refused here, and a folder kept only on this computer was synced if its name differed in the case of an umlaut
+- If the server redirects to another address, "Connect" names that address instead of reporting a wrong password ([7fe2e3a](https://github.com/inventory69/simple-notes-desktop/commit/7fe2e3a27f8242af330f95ee34fa3cc6e410ce24))
+- The app connects by itself once the server is reachable again after a start without it ([53ad216](https://github.com/inventory69/simple-notes-desktop/commit/53ad2165047d289b5550c92fb2dfdf710a66bade))
+- A slow connection attempt no longer brings back an account or password you have changed in the meantime ([0b5472c](https://github.com/inventory69/simple-notes-desktop/commit/0b5472c275c8ce8b461074b2b0dbbb148b2a35dd))
+- A sync that could not read the list of notes from the server is shown as failed instead of successful ([726b593](https://github.com/inventory69/simple-notes-desktop/commit/726b5935995aaf8d57afe134bc72e8eeb35fa9ad))
+- Search from the start view finds notes in all folders ([9210fd0](https://github.com/inventory69/simple-notes-desktop/commit/9210fd0fa602cb79fa1546e4ba335a1a63fdf91a))
+  - Reported in [#16](https://github.com/inventory69/simple-notes-desktop/issues/16)
+- Links in the preview of a note open in the browser instead of replacing the app ([959a9d9](https://github.com/inventory69/simple-notes-desktop/commit/959a9d9a1447585397d01edf5d03181c627534fa))
+- AppImage: links and "Add to calendar" open the browser and the calendar on newer systems too ([f498e3a](https://github.com/inventory69/simple-notes-desktop/commit/f498e3af4f07d4ec65c769f6e77671f719462c60))
+  - On Ubuntu 26.04, for example, nothing happened, because the opened program loaded the older libraries of the AppImage
+- Linux: browsers opened from the app, such as GNOME Web, keep their sandbox ([749c673](https://github.com/inventory69/simple-notes-desktop/commit/749c673ec6579cbc0599e65673a1c62a1eceb409))
+- Closing the app right after typing no longer loses the last words ([9d3107d](https://github.com/inventory69/simple-notes-desktop/commit/9d3107de81e64182e574b1925741ce4c74fb2084))
+  - The open note is saved before the app ends, also from the tray menu and before an update; if that fails, the app asks first
+  - Logging out or shutting down no longer drops them either: the note is saved when the window is hidden in the tray and, with autosave, as soon as the window loses the focus ([fac6816](https://github.com/inventory69/simple-notes-desktop/commit/fac681602bceaba9b568cceb3ee68a43670c1f4e))
+  - F5, Ctrl+R and "Reload" in the right-click menu no longer restart the app and drop unsaved text; that menu now only appears on text and links
+- Clicking the card of the open note no longer drops text that was not saved yet ([fbdded0](https://github.com/inventory69/simple-notes-desktop/commit/fbdded06f8933b27582664ebf184ada5c046c7d1))
+- Ctrl+B, Ctrl+I and Ctrl+Z only change the open note while you are in it, no longer from the search field or the settings ([e64ef5b](https://github.com/inventory69/simple-notes-desktop/commit/e64ef5bb82a2f81750351db49d69334375f0c1cc))
+  - Ctrl+I without a selection no longer puts the whole paragraph in italics, and Ctrl+F no longer opens a second search bar in the note
+- Placeholders and selected text are readable in all themes ([e37f62a](https://github.com/inventory69/simple-notes-desktop/commit/e37f62aeee7bfa327e75491f2ba7a8ae78348dea))
+- Printed checklists no longer strike through open sub-items of a done item ([e37f62a](https://github.com/inventory69/simple-notes-desktop/commit/e37f62aeee7bfa327e75491f2ba7a8ae78348dea))
 - Turning on encryption in the Android app no longer fails with "Some files on the server can't be read" after this app created the shared deletion list ([c0045f2](https://github.com/inventory69/simple-notes-desktop/commit/c0045f2de0c7e2c50e7c071542bbd81971c9eee1))
-- The "What's new" card and the update notice no longer cover an open dialog in a narrow window ([d778def](https://github.com/inventory69/simple-notes-desktop/commit/d778defa9bed318878bb20c75e18ee7bcea403f2))
+- The "What's new" card and the update notice are part of the note list now and no longer cover a note or an open dialog ([d778def](https://github.com/inventory69/simple-notes-desktop/commit/d778defa9bed318878bb20c75e18ee7bcea403f2), [9210fd0](https://github.com/inventory69/simple-notes-desktop/commit/9210fd0fa602cb79fa1546e4ba335a1a63fdf91a))
 - Images with 16 bits per channel or in grayscale can now be inserted with compressed or lossless image quality ([ae0cbdc](https://github.com/inventory69/simple-notes-desktop/commit/ae0cbdcd211e863e1398c03226665576632d3c16))
 - A folder named `.` or `..` in the shared folder list can no longer make the app delete all notes or the whole WebDAV directory on the server ([339ceb1](https://github.com/inventory69/simple-notes-desktop/commit/339ceb13ee2bd8b70643f18a23440ec78561393e))
 - A full disk or a crash while saving no longer leaves an empty notes file, which looked like "no notes" on the next start ([325357f](https://github.com/inventory69/simple-notes-desktop/commit/325357fa9113e2c5b194810ff8d587a7efa24da6))
   - A file that cannot be read is kept as `.broken`, and saving a note to a full disk shows an error and is tried again
 - Cancelling a change of server or sync folder no longer stores the new target ([da02ce1](https://github.com/inventory69/simple-notes-desktop/commit/da02ce10d5766cbb504b1cd06d79b0f206a6c12b))
   - Nothing is changed until the server has been reached; if the switch fails, the old settings are put back
+- The warning before switching to another server or sync folder also counts notes with an open conflict ([f28f663](https://github.com/inventory69/simple-notes-desktop/commit/f28f66314f697a7440a6dfba0ba3e5661bb1a015))
 - Turning on Markdown export or taking notes along to a new server no longer overwrites the other version of a note with an open conflict ([d3879de](https://github.com/inventory69/simple-notes-desktop/commit/d3879de14fbe7ca7648cd3988c5cd4114c767f50))
   - After a change of server, a folder that could not be listed is no longer marked as local-only for good
 - Editing a note again soon after its upload no longer ends in a conflict on Nextcloud ([a958d0b](https://github.com/inventory69/simple-notes-desktop/commit/a958d0b6ce9d99929d9ea55a3caf2566a3963fdd))
@@ -49,6 +112,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Checklists keep the focus, the caret and the scroll position when ticking, deleting or syncing ([9b26555](https://github.com/inventory69/simple-notes-desktop/commit/9b2655599d01ade925d4cb3f96f94f2cb38fc23b))
   - Long items are no longer cut off after the window width changes
 - Tab indents a checklist item by the order shown on screen, also while checked items are sorted below ([7974aff](https://github.com/inventory69/simple-notes-desktop/commit/7974affb40c36094c7b8427cb02b46b9e278e2fa))
+
+### Documentation
+
+- New README with current pictures, a list of all features and shortcuts, and a troubleshooting page ([01eba74](https://github.com/inventory69/simple-notes-desktop/commit/01eba74a91decc5b3baa525216c44a845e4975b0))
+  - The setup guide no longer describes an outdated server configuration, and the Arch Linux guide starts with the AUR package
 
 ## [0.17.0] - 2026-12-16
 

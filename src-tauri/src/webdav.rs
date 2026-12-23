@@ -1,14 +1,18 @@
 use crate::crypto;
 use crate::error::{AppError, Result};
-use crate::folders::{is_dot_segment, parse_folders_json, sanitize_folder_name, FolderMeta};
+use crate::folders::{
+    is_dot_segment, parse_folders_json, parse_folders_strict, sanitize_folder_name, FolderMeta,
+};
 use crate::markdown;
 use crate::models::{DeletionLedger, DeletionRecord, Note};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::Regex;
-use reqwest::{Client, Method, StatusCode};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 /// UUID.json Pattern – compiled once at program start
 static UUID_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -56,6 +60,37 @@ static ETAG_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         .expect("getetag pattern is valid")
 });
 
+/// Anfang und Ende einer PROPFIND-Antwort, um eine abgeschnittene zu erkennen ([`parse_listing`]).
+static RESPONSE_START_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(?:[a-z][\w.-]*:)?response[\s/>]").expect("response start pattern is valid")
+});
+static MULTISTATUS_END_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)</(?:[a-z][\w.-]*:)?multistatus\s*>\s*$")
+        .expect("multistatus end pattern is valid")
+});
+
+/// Ein `<d:propstat>`: Eigenschaften mit gemeinsamem Status.
+static PROPSTAT_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<(?:[a-z][\w.-]*:)?propstat(?:\s[^>]*)?>(.*?)</(?:[a-z][\w.-]*:)?propstat>")
+        .expect("propstat pattern is valid")
+});
+static STATUS_OK_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)status(?:\s[^>]*)?>\s*HTTP/[\d.]+ 200\b").expect("status pattern is valid")
+});
+
+/// Größe in Bytes, die ein Server für eine Datei meldet.
+static LENGTH_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(?:[a-z][\w.-]*:)?getcontentlength(?:\s[^>]*)?>\s*(\d+)\s*<")
+        .expect("getcontentlength pattern is valid")
+});
+
+/// So lange darf eine Anfrage dauern, samt Antwort. Bilder bekommen Zeit nach Größe dazu.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Ebenso das Löschen eines ganzen Ordners: Der Server räumt darin jede Datei einzeln weg.
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Langsamste Leitung, über die ein Bild noch ankommen soll: 256 kbit/s.
+const MIN_BYTES_PER_SEC: u64 = 32 * 1024;
+
 /// HTTP-Codes, mit denen ein Server signalisiert, dass er `If-Match` nicht auswerten kann.
 const PRECONDITION_UNSUPPORTED_CODES: [u16; 2] = [400, 501];
 
@@ -64,6 +99,36 @@ const PRECONDITION_UNSUPPORTED_CODES: [u16; 2] = [400, 501];
 /// Testvektoren): `project-docs/simple-notes-sync/e2ee/slice-1.md`.
 const E2EE_MARKER: &str = "\"simple-notes-e2ee\"";
 const E2EE_MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Eine Notizdatei auf dem Server, `folder` `None` = Root.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteFile {
+    pub id: String,
+    pub folder: Option<String>,
+    pub etag: Option<String>,
+}
+
+/// Alle Notizdateien auf dem Server. Eine Notiz kann mehrere haben: verschoben, und die alte Datei
+/// ist noch nicht aufgeräumt.
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub files: Vec<NoteFile>,
+    /// Unterordner, deren PROPFIND fehlschlug. Dann ist die Liste lückenhaft und taugt nicht für die
+    /// Löscherkennung.
+    pub failed: Vec<String>,
+}
+
+impl Listing {
+    pub fn files_of<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a NoteFile> {
+        self.files.iter().filter(move |f| f.id == id)
+    }
+
+    /// Sicher, dass die Notiz in diesem Ordner keine Datei hat.
+    pub fn lacks(&self, id: &str, folder: Option<&str>) -> bool {
+        !folder.is_some_and(|f| self.failed.iter().any(|x| x == f))
+            && !self.files_of(id).any(|f| f.folder.as_deref() == folder)
+    }
+}
 
 /// Ergebnis der Marker-Prüfung (Android-Parität `E2eeGate.Probe`).
 #[derive(Debug, PartialEq, Eq)]
@@ -101,10 +166,34 @@ static PROPFIND: LazyLock<Method> =
 static MKCOL: LazyLock<Method> =
     LazyLock::new(|| Method::from_bytes(b"MKCOL").expect("MKCOL is a valid HTTP method"));
 
+fn http_client(timeout: Duration, redirects: Policy) -> Result<Client> {
+    Client::builder()
+        .danger_accept_invalid_certs(true)
+        // Ohne User-Agent blockieren viele WAFs (z.B. Cloudflare-Regel
+        // `http.user_agent eq ""`) den Request am Edge mit 403.
+        .user_agent(concat!("SimpleNotesDesktop/", env!("CARGO_PKG_VERSION")))
+        // connect_timeout: schnelles Fehlschlagen wenn der Server nicht erreichbar ist
+        // (sonst hängt "Test connection" bis zum 30s-Request-Timeout).
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(timeout)
+        // Apache schließt ruhende Verbindungen nach 5 s, so lange wartet auch der Scheduler bis
+        // zum nächsten Sync. Dessen erster Request träfe sonst eine gerade geschlossene.
+        .pool_idle_timeout(Duration::from_secs(2))
+        .redirect(redirects)
+        .build()
+        .map_err(network)
+}
+
+fn network(e: impl std::fmt::Display) -> AppError {
+    AppError::NetworkError(e.to_string())
+}
+
 #[derive(Clone)]
 /// WebDAV Client für Server-Kommunikation
 pub struct WebDavClient {
     client: Client,
+    /// Zeitgrenze von `client`, Grundlage für [`Self::time_for`].
+    timeout: Duration,
     base_url: String,
     auth_header: String,
     /// Sync folder name (default: "notes"). JSON stored in `/{sync_folder}/`, Markdown in `/{sync_folder}-md/`.
@@ -120,20 +209,7 @@ pub struct WebDavClient {
 impl WebDavClient {
     /// Erstellt einen neuen WebDAV Client
     pub fn new(url: &str, username: &str, password: &str, sync_folder: &str) -> Result<Self> {
-        let client = Client::builder()
-            .danger_accept_invalid_certs(true)
-            // Ohne User-Agent blockieren viele WAFs (z.B. Cloudflare-Regel
-            // `http.user_agent eq ""`) den Request am Edge mit 403.
-            .user_agent(concat!("SimpleNotesDesktop/", env!("CARGO_PKG_VERSION")))
-            // connect_timeout: schnelles Fehlschlagen wenn der Server nicht erreichbar ist
-            // (sonst hängt "Test connection" bis zum 30s-Request-Timeout).
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(30))
-            // Apache schließt ruhende Verbindungen nach 5 s, so lange wartet auch der Scheduler bis
-            // zum nächsten Sync. Dessen erster Request träfe sonst eine gerade geschlossene.
-            .pool_idle_timeout(std::time::Duration::from_secs(2))
-            .build()
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
+        let client = http_client(REQUEST_TIMEOUT, Policy::default())?;
 
         let auth = format!("{}:{}", username, password);
         let auth_header = format!("Basic {}", STANDARD.encode(auth));
@@ -154,6 +230,7 @@ impl WebDavClient {
 
         Ok(Self {
             client,
+            timeout: REQUEST_TIMEOUT,
             base_url,
             auth_header,
             sync_folder,
@@ -170,6 +247,20 @@ impl WebDavClient {
             master_key: Some(master_key),
             ..self.clone()
         }
+    }
+
+    /// Derselbe Client für das Einschalten der Verschlüsselung, siehe [`StrictClient`].
+    pub fn strict(&self) -> Result<StrictClient> {
+        let client = Self {
+            client: http_client(self.timeout, Policy::none())?,
+            ..self.clone()
+        };
+        Ok(StrictClient(client, false))
+    }
+
+    /// Ebenso für das Ausschalten: Nur dieser darf auch im Klartext-Ordner schreiben und löschen.
+    pub fn strict_plain(&self) -> Result<StrictClient> {
+        Ok(StrictClient(self.strict()?.0, true))
     }
 
     pub fn encrypted(&self) -> bool {
@@ -345,6 +436,10 @@ impl WebDavClient {
             .await
             .map_err(|e| AppError::NetworkError(e.to_string()))?;
 
+        // Auch „gibt es nicht" sagt dort ohne Anmeldung nichts über den Sync-Ordner.
+        if response.status() != StatusCode::MULTI_STATUS {
+            self.ensure_same_server(&url, response.url())?;
+        }
         match response.status() {
             StatusCode::OK | StatusCode::MULTI_STATUS => Ok(true),
             StatusCode::UNAUTHORIZED => Err(AppError::InvalidCredentials),
@@ -360,6 +455,38 @@ impl WebDavClient {
                 status
             ))),
         }
+    }
+
+    /// Fehler, wenn die Antwort auf `asked` nach Umleitungen von einem anderen Host oder Port kam. Dorthin
+    /// schickt reqwest die Anmeldung nicht mit (`remove_sensitive_headers`), und so soll es bleiben. Nur
+    /// fragen, wenn die Antwort nicht taugt: Manche Server lassen Dateien woanders abholen.
+    fn ensure_same_server(&self, asked: &str, answered: &Url) -> Result<()> {
+        let host = |url: &Url| {
+            (
+                url.host_str().map(str::to_string),
+                url.port_or_known_default(),
+            )
+        };
+        if Url::parse(asked).is_ok_and(|url| host(&url) == host(answered)) {
+            return Ok(());
+        }
+        // Nur die Adresse, eine Anfrage an eine Anmeldeseite kann Geheimes enthalten.
+        let mut to = answered.clone();
+        to.set_query(None);
+        to.set_fragment(None);
+        let _ = to.set_username("");
+        let _ = to.set_password(None);
+        let to = to.as_str().trim_end_matches('/');
+        // `asked` kann schon normalisiert sein (`Response::url`), die Adresse aus den Einstellungen nicht.
+        let base = Url::parse(&self.base_url).map_or(self.base_url.clone(), String::from);
+        let place = [self.base_url.as_str(), base.trim_end_matches('/')]
+            .iter()
+            .find_map(|base| asked.strip_prefix(base))
+            .unwrap_or(asked);
+        Err(match to.strip_suffix(place.trim_end_matches('/')) {
+            Some(base) => AppError::Redirected(base.to_string()),
+            None => AppError::RedirectedToPage(to.to_string()),
+        })
     }
 
     /// Liegen in `{sync_folder}-e2ee/` noch Notizen? Ausschalten löscht den ganzen Ordner. Fehlt nur
@@ -409,6 +536,7 @@ impl WebDavClient {
                 if status == StatusCode::UNAUTHORIZED
                     || status == StatusCode::PROXY_AUTHENTICATION_REQUIRED =>
             {
+                self.ensure_same_server(&self.e2ee_marker_url(), response.url())?;
                 Err(AppError::InvalidCredentials)
             }
             E2eeProbe::Error => Err(AppError::WebDav(format!("E2EE check failed: {}", status))),
@@ -451,96 +579,42 @@ impl WebDavClient {
         Ok(())
     }
 
-    /// Prüft, ob der Markdown-Spiegelordner `{sync_folder}-md/` bereits auf dem Server existiert.
-    /// `200`/`207` → true, `404` → false. Nur informativ (für die Verbindungstest-Meldung).
-    pub async fn md_mirror_exists(&self) -> Result<bool> {
-        let url = format!("{}/{}-md/", self.base_url, self.sync_folder);
-        let response = self
-            .client
-            .request(PROPFIND.clone(), &url)
-            .header("Authorization", &self.auth_header)
-            .header("Depth", "0")
-            .send()
-            .await
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
-        match response.status() {
-            StatusCode::OK | StatusCode::MULTI_STATUS => Ok(true),
-            StatusCode::NOT_FOUND => Ok(false),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(AppError::InvalidCredentials),
-            status => Err(AppError::WebDav(format!(
-                "Markdown mirror check failed: {}",
-                status
-            ))),
-        }
-    }
-
     // ── Notiz-Listing ────────────────────────────────────────────────────────────
 
     /// Listet alle Notizen mit ihrer Ordner-Zuordnung.
-    /// Gibt `(id, folder_name)`, die Server-ETags je Notiz-ID sowie ein `complete`-Flag zurück —
-    /// `false`, wenn mindestens ein Unterordner-PROPFIND fehlschlug (das Listing also lückenhaft
-    /// ist). Aufrufer dürfen in dem Fall keine Löscherkennung auf Basis der zurückgegebenen IDs
-    /// durchführen.
-    ///
-    /// Die ETags werden aus denselben Antworten geerntet (kein zusätzlicher Request) und
-    /// getrennt von der ID-Liste geführt: ein Server ohne `getetag` liefert weiter ein
-    /// vollständiges Listing, nur eben ohne Konfliktschutz.
-    #[allow(clippy::type_complexity)]
-    pub async fn list_notes_with_folders(
-        &self,
-    ) -> Result<(Vec<(String, Option<String>)>, HashMap<String, String>, bool)> {
+    /// Die ETags stammen aus denselben Antworten (kein zusätzlicher Request). Ein Server ohne
+    /// `getetag` liefert weiter ein vollständiges Listing, nur eben ohne Konfliktschutz.
+    pub async fn list_notes_with_folders(&self) -> Result<Listing> {
         let text = self.propfind_text(&self.notes_root_url(), "1").await?;
-
-        let mut result: Vec<(String, Option<String>)> = Vec::new();
-        let mut etags = parse_note_etags(&text);
-
-        // Schritt 1: Root-Notizen aus dem Depth-1 PROPFIND (nur direkte Kinder)
-        let decoded_text = urlencoding::decode(&text).unwrap_or_else(|_| text.clone().into());
-        for cap in UUID_PATTERN.captures_iter(&decoded_text) {
-            let id = cap[1].to_lowercase();
-            if !result.iter().any(|(i, _)| i == &id) {
-                result.push((id, None));
-            }
-        }
-        for cap in UUID_PATTERN.captures_iter(&text) {
-            let id = cap[1].to_lowercase();
-            if !result.iter().any(|(i, _)| i == &id) {
-                result.push((id, None));
-            }
-        }
-
-        // Schritt 2: Unterordner aus href-Werten extrahieren
-        let subdirs = self.extract_subdirs_from_propfind(&text);
-
-        let mut complete = true;
-        for folder_name in subdirs {
-            let subdir_url = self.folder_json_dir_url(&folder_name);
-            match self.propfind_text(&subdir_url, "1").await {
-                Ok(sub_text) => {
-                    etags.extend(parse_note_etags(&sub_text));
-                    let sub_decoded =
-                        urlencoding::decode(&sub_text).unwrap_or_else(|_| sub_text.clone().into());
-                    for cap in UUID_PATTERN.captures_iter(&sub_decoded) {
-                        let id = cap[1].to_lowercase();
-                        if !result.iter().any(|(i, _)| i == &id) {
-                            result.push((id, Some(folder_name.clone())));
-                        }
-                    }
-                    for cap in UUID_PATTERN.captures_iter(&sub_text) {
-                        let id = cap[1].to_lowercase();
-                        if !result.iter().any(|(i, _)| i == &id) {
-                            result.push((id, Some(folder_name.clone())));
-                        }
-                    }
-                }
+        let mut listing = Listing {
+            files: note_files(&text, None),
+            failed: Vec::new(),
+        };
+        for folder in self.extract_subdirs_from_propfind(&text) {
+            match self
+                .propfind_text(&self.folder_json_dir_url(&folder), "1")
+                .await
+            {
+                Ok(text) => listing.files.extend(note_files(&text, Some(&folder))),
                 Err(e) => {
-                    eprintln!("[WebDAV] PROPFIND subdir {} failed: {}", folder_name, e);
-                    complete = false;
+                    eprintln!("[WebDAV] PROPFIND subdir {} failed: {}", folder, e);
+                    listing.failed.push(folder);
                 }
             }
         }
+        Ok(listing)
+    }
 
-        Ok((result, etags, complete))
+    /// ETag einer einzelnen Notizdatei, `None` = es gibt sie nicht.
+    pub async fn note_etag(&self, id: &str, folder: Option<&str>) -> Result<Option<String>> {
+        match self
+            .propfind_text(&self.note_json_url(folder, id), "0")
+            .await
+        {
+            Ok(text) => Ok(parse_note_etags(&text).remove(&id.to_lowercase())),
+            Err(AppError::FolderNotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Server-ETags aller `{uuid}.json` in **einem** Ordner (`None` = Root).
@@ -575,9 +649,7 @@ impl WebDavClient {
 
         for href in collection_hrefs {
             // URL-decode und letztes Pfadsegment ermitteln
-            let decoded = urlencoding::decode(href.trim_end_matches('/'))
-                .unwrap_or_else(|_| href.trim_end_matches('/').into())
-                .into_owned();
+            let decoded = decode_href(href.trim_end_matches('/'));
 
             let last_seg = match decoded.rsplit('/').next() {
                 Some(s) if !s.is_empty() => s,
@@ -598,15 +670,6 @@ impl WebDavClient {
         }
 
         subdirs
-    }
-
-    /// Gibt alle Ordner-Namen zurück, die als physische Verzeichnisse auf dem Server existieren.
-    #[allow(dead_code)]
-    pub async fn discover_folders(&self) -> Vec<String> {
-        match self.propfind_text(&self.notes_root_url(), "1").await {
-            Ok(text) => self.extract_subdirs_from_propfind(&text),
-            Err(_) => Vec::new(),
-        }
     }
 
     // ── Einzel-Notiz ────────────────────────────────────────────────────────────
@@ -1072,25 +1135,45 @@ impl WebDavClient {
 
     // ── Bild-Anhänge ────────────────────────────────────────────────────────────
 
+    /// So lange dürfen `bytes` Bytes eines Bildes unterwegs sein.
+    fn time_for(&self, bytes: usize) -> Duration {
+        self.timeout + Duration::from_secs(bytes as u64 / MIN_BYTES_PER_SEC)
+    }
+
+    /// Inhalt einer Antwort ohne eigene Zeitgrenze. Die Frist zählt ab `started`.
+    async fn read_body(&self, mut response: Response, started: Instant) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let left = self.time_for(body.len()).saturating_sub(started.elapsed());
+            let chunk = tokio::time::timeout(left, response.chunk()).await;
+            match chunk.map_err(network)?.map_err(network)? {
+                Some(chunk) => body.extend_from_slice(&chunk),
+                None => return Ok(body),
+            }
+        }
+    }
+
     /// Lädt ein Asset vom Server (`{sync_folder}-assets/{name}`).
     pub async fn get_asset(&self, name: &str) -> Result<Vec<u8>> {
         let url = self.asset_url(name);
-        let response = self
+        let started = Instant::now();
+        let request = self
             .client
             .get(&url)
             .header("Authorization", &self.auth_header)
-            .send()
+            // Die Größe steht erst in der Antwort. Die Frist wächst deshalb mit dem, was schon da ist.
+            .timeout(Duration::MAX)
+            .send();
+        let response = tokio::time::timeout(self.timeout, request)
             .await
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
+            .map_err(network)?
+            .map_err(network)?;
 
         match response.status() {
             StatusCode::OK => {
-                let body = response
-                    .bytes()
-                    .await
-                    .map_err(|e| AppError::NetworkError(e.to_string()))?;
+                let body = self.read_body(response, started).await?;
                 // Vor dem Speichern: Ciphertext im lokalen Bilderordner bliebe dort für immer.
-                self.open(&crypto::asset_context(name), body.to_vec())
+                self.open(&crypto::asset_context(name), body)
             }
             StatusCode::NOT_FOUND => Err(AppError::WebDav(format!("Asset not found: {}", name))),
             status => Err(AppError::WebDav(format!(
@@ -1109,6 +1192,7 @@ impl WebDavClient {
             .put(&url)
             .header("Authorization", &self.auth_header)
             .header("Content-Type", mime)
+            .timeout(self.time_for(bytes.len()))
             .body(self.seal(&crypto::asset_context(name), bytes.to_vec())?)
             .send()
             .await
@@ -1163,7 +1247,7 @@ impl WebDavClient {
 
     // ── Interner PROPFIND-Helfer ─────────────────────────────────────────────────
 
-    async fn propfind_text(&self, url: &str, depth: &str) -> Result<String> {
+    fn propfind(&self, url: &str, depth: &str) -> RequestBuilder {
         let body = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
   <d:prop>
@@ -1171,20 +1255,21 @@ impl WebDavClient {
     <d:getcontenttype/>
     <d:resourcetype/>
     <d:getlastmodified/>
+    <d:getcontentlength/>
     <d:getetag/>
   </d:prop>
 </d:propfind>"#;
 
-        let response = self
-            .client
+        self.client
             .request(PROPFIND.clone(), url)
             .header("Authorization", &self.auth_header)
             .header("Depth", depth)
             .header("Content-Type", "application/xml")
             .body(body)
-            .send()
-            .await
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
+    }
+
+    async fn propfind_text(&self, url: &str, depth: &str) -> Result<String> {
+        let response = self.propfind(url, depth).send().await.map_err(network)?;
 
         if response.status() == StatusCode::NOT_FOUND {
             return Err(AppError::FolderNotFound(url.to_string()));
@@ -1201,6 +1286,446 @@ impl WebDavClient {
             .await
             .map_err(|e| AppError::NetworkError(e.to_string()))
     }
+}
+
+// ── Strenger Zugriff ────────────────────────────────────────────────────────
+
+/// Verzeichnis, das ein [`StrictClient`] anlegt oder listet, je nach Layout des Clients.
+#[derive(Clone, Copy)]
+pub enum Dir {
+    Notes,
+    Assets,
+}
+
+/// Eintrag aus einem strengen Listing.
+#[derive(Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    pub etag: Option<String>,
+    /// Letzte Änderung in ms, nach der Uhr des Servers.
+    pub modified: Option<i64>,
+    pub size: Option<u64>,
+}
+
+/// Eine Datei des Sync-Ordners. Die Reihenfolge ist die beim Kopieren: Bilder vor den Notizen, die sie
+/// zeigen, die Löschliste zuletzt.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum File {
+    Asset(String),
+    /// Ordner und ID. Verschlüsselt immer ohne Ordner, dort liegen alle in der Wurzel.
+    Note(Option<String>, String),
+    Folders,
+    Deletions,
+}
+
+/// Zugriff für das Ein- und Ausschalten der Verschlüsselung (Android: `WebDavClient.forMigration`). Dort ist
+/// die Antwort ein Beweis, „frei" oder „leer" kostet sonst Notizen. Der normale Sync darf raten, die
+/// Leser in [`WebDavClient`] bleiben deshalb nachsichtig.
+///
+/// Hier gilt: `None` heißt 404 und nichts anderes, `Ok` heißt eindeutig, alles Übrige ist ein Fehler.
+/// Umleitungen folgt der Client nicht. Ein PUT landete sonst anderswo oder würde zum GET, dessen 200
+/// wie Erfolg aussieht.
+///
+/// Das zweite Feld erlaubt Änderungen im Klartext-Ordner, siehe [`WebDavClient::strict_plain`].
+pub struct StrictClient(WebDavClient, bool);
+
+impl StrictClient {
+    /// Antwort nur mit einem Code aus `accept`. 404 kommt als `FolderNotFound`, keine Antwort als
+    /// `NetworkError`: Dann ist offen, ob der Server die Anfrage noch ausgeführt hat.
+    async fn send(&self, what: &str, request: RequestBuilder, accept: &[u16]) -> Result<Response> {
+        let response = request.send().await.map_err(network)?;
+        let status = response.status();
+        if accept.contains(&status.as_u16()) {
+            return Ok(response);
+        }
+        let location = response.headers().get("location");
+        let location = location.map(|l| String::from_utf8_lossy(l.as_bytes()));
+        if let (true, Some(to)) = (status.is_redirection(), &location) {
+            if let Ok(to) = response.url().join(to) {
+                self.0.ensure_same_server(response.url().as_str(), &to)?;
+            }
+        }
+        let target = location.map(|to| format!(" to {to}"));
+        Err(match status {
+            StatusCode::NOT_FOUND => AppError::FolderNotFound(what.to_string()),
+            StatusCode::UNAUTHORIZED => AppError::InvalidCredentials,
+            StatusCode::PRECONDITION_FAILED => AppError::PreconditionFailed,
+            _ => AppError::WebDav(format!("{what}: {status}{}", target.unwrap_or_default())),
+        })
+    }
+
+    fn dir_url(&self, dir: Dir) -> String {
+        match dir {
+            Dir::Notes => self.0.notes_root_url(),
+            Dir::Assets => self.0.assets_dir_url(),
+        }
+    }
+
+    /// Text von `e2ee.json`, wie er dort steht: auch abgeschnitten oder eine Fehlerseite mit 200.
+    /// Der Aufrufer vergleicht ihn mit dem eigenen.
+    pub async fn marker(&self) -> Result<Option<String>> {
+        let request = self
+            .0
+            .client
+            .get(self.0.e2ee_marker_url())
+            .header("Authorization", &self.0.auth_header);
+        let mut response = match self.send("GET e2ee.json", request, &[200]).await {
+            Err(AppError::FolderNotFound(_)) => return Ok(None),
+            response => response?,
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(network)? {
+            if push_capped(&mut body, &chunk) {
+                return Err(AppError::WebDav("e2ee.json is too large".to_string()));
+            }
+        }
+        String::from_utf8(body)
+            .map(Some)
+            .map_err(|e| AppError::ParseError(e.to_string()))
+    }
+
+    /// Schreibt den Marker, aber nie über einen vorhandenen (`PreconditionFailed`). `Ok` heißt, er
+    /// steht Zeichen für Zeichen dort.
+    pub async fn create_marker(&self, text: &str) -> Result<()> {
+        self.put_marker(text, |put| put.header("If-None-Match", "*"))
+            .await
+    }
+
+    /// Ersetzt, was dort liegt. Nur für den eigenen Marker, der abgeschnitten ankam. `Ok` wie bei
+    /// [`Self::create_marker`].
+    // ponytail: ohne `If-Match`, das werten nicht alle Server aus. Zwischen Lesen und Schreiben bleibt
+    // ein kleines Fenster.
+    pub async fn rewrite_marker(&self, text: &str) -> Result<()> {
+        self.put_marker(text, |put| put).await
+    }
+
+    async fn put_marker(
+        &self,
+        text: &str,
+        condition: impl FnOnce(RequestBuilder) -> RequestBuilder,
+    ) -> Result<()> {
+        let request = self
+            .0
+            .client
+            .put(self.0.e2ee_marker_url())
+            .header("Authorization", &self.0.auth_header)
+            .header("Content-Type", "application/json")
+            .body(text.to_string());
+        let request = condition(request);
+        // 202 und 207 bestätigen den Schreibvorgang nicht (Android-Parität).
+        self.send("PUT e2ee.json", request, &[200, 201, 204])
+            .await?;
+        if self.marker().await?.as_deref() != Some(text) {
+            let error = "e2ee.json on the server differs from what was written";
+            return Err(AppError::WebDav(error.to_string()));
+        }
+        Ok(())
+    }
+
+    /// `Ok` heißt: Dieser Aufruf hat das Verzeichnis angelegt. Legen zwei Geräte es gleichzeitig an,
+    /// bekommt genau eines 201.
+    pub async fn create_dir(&self, dir: Dir) -> Result<()> {
+        let url = self.dir_url(dir);
+        let request = self
+            .0
+            .client
+            .request(MKCOL.clone(), &url)
+            .header("Authorization", &self.0.auth_header);
+        self.send(&format!("MKCOL {url}"), request, &[201]).await?;
+        Ok(())
+    }
+
+    /// Löscht ein verschlüsseltes Verzeichnis samt Inhalt in einem DELETE. Schon weg ist auch recht.
+    pub async fn remove_dir(&self, dir: Dir) -> Result<()> {
+        let url = self.dir_url(dir);
+        // Im Klartext-Layout wären das alle Notizen.
+        if !self.0.encrypted() {
+            return Err(AppError::WebDav(format!("Refused to delete {url}")));
+        }
+        let request = self
+            .0
+            .client
+            .delete(&url)
+            .header("Authorization", &self.0.auth_header)
+            .timeout(REMOVE_TIMEOUT);
+        // 207 heißt: Ein Teil ist noch da.
+        self.gone(&url, request).await
+    }
+
+    /// Nur der Marker. Danach hält jedes Gerät an.
+    pub async fn remove_marker(&self) -> Result<()> {
+        self.delete(&self.0.e2ee_marker_url()).await
+    }
+
+    /// Unterordner im Klartext-Layout. Gibt es ihn schon, ist das auch recht (405).
+    pub async fn create_folder(&self, folder: &str) -> Result<()> {
+        let url = self.0.folder_json_dir_url(folder);
+        self.ensure_writable(&url)?;
+        let request = self
+            .0
+            .client
+            .request(MKCOL.clone(), &url)
+            .header("Authorization", &self.0.auth_header);
+        self.send(&format!("MKCOL {url}"), request, &[201, 405])
+            .await?;
+        Ok(())
+    }
+
+    /// Löscht den Unterordner, falls nichts mehr darin liegt.
+    pub async fn remove_empty_folder(&self, folder: &str) -> Result<()> {
+        let url = self.0.folder_json_dir_url(folder);
+        match self.list_url(&url).await? {
+            Some(entries) if entries.is_empty() => self.delete(&url).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// Beim Einschalten bleibt der Klartext, wie er ist.
+    fn ensure_writable(&self, url: &str) -> Result<()> {
+        if self.0.encrypted() || self.1 {
+            return Ok(());
+        }
+        Err(AppError::WebDav(format!("Refused to change {url}")))
+    }
+
+    async fn delete(&self, url: &str) -> Result<()> {
+        self.ensure_writable(url)?;
+        let request = self
+            .0
+            .client
+            .delete(url)
+            .header("Authorization", &self.0.auth_header);
+        self.gone(url, request).await
+    }
+
+    async fn gone(&self, url: &str, request: RequestBuilder) -> Result<()> {
+        match self
+            .send(&format!("DELETE {url}"), request, &[200, 204])
+            .await
+        {
+            Ok(_) | Err(AppError::FolderNotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Alles in `dir`, ohne `dir` selbst.
+    pub async fn list(&self, dir: Dir) -> Result<Option<Vec<Entry>>> {
+        self.list_url(&self.dir_url(dir)).await
+    }
+
+    async fn list_url(&self, url: &str) -> Result<Option<Vec<Entry>>> {
+        let request = self.0.propfind(url, "1");
+        let response = match self.send(&format!("PROPFIND {url}"), request, &[207]).await {
+            Err(AppError::FolderNotFound(_)) => return Ok(None),
+            response => response?,
+        };
+        parse_listing(url, &response.text().await.map_err(network)?).map(Some)
+    }
+
+    /// Alle Notizdateien samt Unterordnern. Ist einer davon nicht lesbar, ist es die ganze Liste nicht.
+    pub async fn list_notes(&self) -> Result<Option<Vec<NoteFile>>> {
+        let folders = self.list_folders().await?;
+        Ok(folders.map(|folders| {
+            let folders = folders.iter();
+            let files =
+                folders.flat_map(|(folder, entries)| note_entries(entries, folder.as_deref()));
+            files.map(|(file, _)| file).collect()
+        }))
+    }
+
+    /// Die Wurzel (`None`) und ihre Unterordner mit allem, was darin liegt.
+    pub async fn list_folders(&self) -> Result<Option<Vec<(Option<String>, Vec<Entry>)>>> {
+        let Some(root) = self.list(Dir::Notes).await? else {
+            return Ok(None);
+        };
+        let mut folders = Vec::new();
+        for dir in root.iter().filter(|e| e.is_dir && !self.0.encrypted()) {
+            // Versteckte Ordner legt der Server an, dort sucht auch der normale Sync nicht.
+            let Some(folder) = sanitize_folder_name(&dir.name) else {
+                continue;
+            };
+            let entries = if folder == dir.name {
+                self.list_url(&self.0.folder_json_dir_url(&folder)).await?
+            } else {
+                None
+            };
+            let entries = entries.ok_or_else(|| AppError::FolderNotFound(dir.name.clone()))?;
+            folders.push((Some(folder), entries));
+        }
+        folders.insert(0, (None, root));
+        Ok(Some(folders))
+    }
+
+    /// Notiz aus [`Self::list_notes`]. `ParseError` heißt: Die Datei ist da, aber nicht diese Notiz.
+    pub async fn note(&self, file: &NoteFile) -> Result<Note> {
+        let note = self.0.get_note(&file.id, file.folder.as_deref()).await?;
+        if !note.id.eq_ignore_ascii_case(&file.id) {
+            let error = format!("{}.json contains {}", file.id, note.id);
+            return Err(AppError::ParseError(error));
+        }
+        Ok(note)
+    }
+
+    /// `folders.json`, ein Fehler auch dann, wenn nur ein Eintrag unlesbar ist.
+    pub async fn folders(&self) -> Result<Option<Vec<FolderMeta>>> {
+        let url = self.0.folders_file_url();
+        let text = self.0.get_shared_file(&url, crypto::FOLDERS).await?;
+        let unreadable = || AppError::ParseError("folders.json is not readable".to_string());
+        text.map(|t| parse_folders_strict(&t).ok_or_else(unreadable))
+            .transpose()
+    }
+
+    pub async fn deletions(&self) -> Result<Option<DeletionLedger>> {
+        self.0.read_deletions_strict().await
+    }
+
+    /// Adresse und Kontext der Verschlüsselung.
+    fn place(&self, file: &File) -> (String, String) {
+        match file {
+            File::Asset(name) => (self.0.asset_url(name), crypto::asset_context(name)),
+            File::Note(folder, id) => (
+                self.0.note_json_url(folder.as_deref(), id),
+                crypto::note_context(id),
+            ),
+            File::Folders => (self.0.folders_file_url(), crypto::FOLDERS.to_string()),
+            File::Deletions => (self.0.deletions_file_url(), crypto::DELETIONS.to_string()),
+        }
+    }
+
+    /// Entschlüsselter Inhalt. `Crypto` heißt: Die Datei ist da, aber unlesbar, etwa halb angekommen.
+    pub async fn read(&self, file: &File) -> Result<Option<Vec<u8>>> {
+        let (url, context) = self.place(file);
+        let started = Instant::now();
+        let request = self
+            .0
+            .client
+            .get(&url)
+            .header("Authorization", &self.0.auth_header)
+            .timeout(Duration::MAX);
+        let what = format!("GET {url}");
+        let response = self.send(&what, request, &[200]);
+        let response = tokio::time::timeout(self.0.timeout, response).await;
+        let response = match response.map_err(network)? {
+            Err(AppError::FolderNotFound(_)) => return Ok(None),
+            response => response?,
+        };
+        let body = self.0.read_body(response, started).await?;
+        self.0.open(&context, body).map(Some)
+    }
+
+    /// Löscht eine Datei. Schon weg ist auch recht.
+    pub async fn remove(&self, file: &File) -> Result<()> {
+        self.delete(&self.place(file).0).await
+    }
+
+    /// Schreibt oder ersetzt eine Datei. Ob alles ankam, sagt erst [`Self::read`].
+    pub async fn write(&self, file: &File, content: Vec<u8>) -> Result<()> {
+        let (url, context) = self.place(file);
+        self.ensure_writable(&url)?;
+        let content = self.0.seal(&context, content)?;
+        let request = self
+            .0
+            .client
+            .put(&url)
+            .header("Authorization", &self.0.auth_header)
+            .header("Content-Type", "application/octet-stream")
+            .timeout(self.0.time_for(content.len()))
+            .body(content);
+        // 202 und 207 bestätigen den Schreibvorgang nicht (Android-Parität).
+        self.send(&format!("PUT {url}"), request, &[200, 201, 204])
+            .await?;
+        Ok(())
+    }
+}
+
+/// Die Notizdateien unter den Einträgen von `folder`, je mit dem Eintrag selbst.
+pub fn note_entries<'a>(entries: &'a [Entry], folder: Option<&str>) -> Vec<(NoteFile, &'a Entry)> {
+    let notes = entries.iter().filter(|e| !e.is_dir).filter_map(|e| {
+        let id = UUID_PATTERN.captures(&e.name)?;
+        let file = NoteFile {
+            id: id[1].to_string(),
+            folder: folder.map(str::to_string),
+            etag: e.etag.clone(),
+        };
+        (id[0] == e.name).then_some((file, e))
+    });
+    notes.collect()
+}
+
+fn last_modified(props: &str) -> Option<i64> {
+    let found = LAST_MODIFIED_PATTERN.captures(props)?;
+    let time = chrono::DateTime::parse_from_rfc2822(found[1].trim()).ok()?;
+    Some(time.timestamp_millis())
+}
+
+/// Einträge der PROPFIND-Antwort auf `dir`, ohne `dir` selbst. [`note_files`] und
+/// [`parse_server_assets`] übergehen, was sie nicht verstehen. Hier ist jede Lücke ein Fehler: Die
+/// Antwort muss vollständig sein, `dir` genau einmal nennen und jeden Eintrag lesbar melden (Android:
+/// `PropfindParser`, `strict`).
+fn parse_listing(dir: &str, text: &str) -> Result<Vec<Entry>> {
+    let unusable = |why: &str| AppError::WebDav(format!("Unusable listing of {dir}: {why}"));
+    let base = Url::parse(dir).map_err(|e| unusable(&e.to_string()))?;
+    let root = path_segments(&base).ok_or_else(|| unusable("address"))?;
+
+    let blocks: Vec<_> = RESPONSE_BLOCK_PATTERN.captures_iter(text).collect();
+    if !MULTISTATUS_END_PATTERN.is_match(text)
+        || RESPONSE_START_PATTERN.find_iter(text).count() != blocks.len()
+    {
+        return Err(unusable("incomplete or not WebDAV"));
+    }
+    let mut entries = Vec::new();
+    let mut own = 0;
+    for block in &blocks {
+        // Server schreiben denselben Pfad absolut, mit Host oder mit `//`.
+        let href = HREF_PATTERN.captures(&block[1]);
+        let href = href.map_or(String::new(), |c| c[1].trim().replace("&amp;", "&"));
+        let url = base.join(&href).ok().filter(|_| !href.is_empty());
+        let path = url
+            .and_then(|u| path_segments(&u))
+            .ok_or_else(|| unusable("entry without a valid address"))?;
+        let props: String = PROPSTAT_PATTERN
+            .captures_iter(&block[1])
+            .filter(|c| STATUS_OK_PATTERN.is_match(&c[1]))
+            .map(|c| c[1].to_string())
+            .collect();
+        // Ein Ordner, der als Datei gälte, wäre eine Lücke: Niemand sähe hinein.
+        let is_dir = COLLECTION_PATTERN.is_match(&props);
+        if props.is_empty() || (href.ends_with('/') && !is_dir) {
+            return Err(unusable("entry without properties"));
+        }
+        match path.strip_prefix(root.as_slice()) {
+            Some([]) if is_dir => own += 1,
+            Some([name]) => entries.push(Entry {
+                name: name.clone(),
+                is_dir,
+                etag: ETAG_PATTERN
+                    .captures(&props)
+                    .map(|c| c[1].trim().to_string())
+                    .filter(|e| !e.is_empty()),
+                modified: last_modified(&props),
+                size: LENGTH_PATTERN
+                    .captures(&props)
+                    .and_then(|c| c[1].parse().ok()),
+            }),
+            _ => return Err(unusable("entry from elsewhere")),
+        }
+    }
+    if own != 1 {
+        return Err(unusable("the folder itself is missing"));
+    }
+    Ok(entries)
+}
+
+/// Dekodierte Segmente eines Pfads. `None`, wenn ein unkodiertes `?` oder `#` ihn abschneidet.
+fn path_segments(url: &Url) -> Option<Vec<String>> {
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    let segments = url.path_segments()?.filter(|s| !s.is_empty());
+    segments
+        .map(|s| urlencoding::decode(s).ok().map(|s| s.into_owned()))
+        .collect()
 }
 
 /// Fügt einen Lösch-Eintrag in ein Ledger ein, dedupliziert nach id (neuestes
@@ -1263,10 +1788,41 @@ fn to_if_match_value(etag: &str) -> String {
     format!("\"{}\"", normalize_etag(etag))
 }
 
+/// Klartext eines `href`. Apache und hacdias/webdav lassen `&` im Pfad stehen, im XML steht dann
+/// `&amp;`: Ohne die Umwandlung hieße der Ordner „A & B" hier „A &amp; B" und wäre nicht lesbar.
+fn decode_href(href: &str) -> String {
+    let href = href.replace("&amp;", "&");
+    match urlencoding::decode(&href) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => href,
+    }
+}
+
 /// Ist dieser Response-Block ein Verzeichnis? `/` am `href`-Ende **oder** Ordner-Marker im Block
 /// (Android-Parität; Koofr schickt Ordner ohne `/` am Ende).
 fn is_collection(block: &str, href: &str) -> bool {
     href.ends_with('/') || COLLECTION_PATTERN.is_match(block)
+}
+
+/// Notizdateien aus der PROPFIND-Antwort auf `folder`.
+fn note_files(text: &str, folder: Option<&str>) -> Vec<NoteFile> {
+    let mut etags = parse_note_etags(text);
+    let decoded = urlencoding::decode(text).unwrap_or_else(|_| text.into());
+    let mut files: Vec<NoteFile> = Vec::new();
+    for cap in UUID_PATTERN
+        .captures_iter(&decoded)
+        .chain(UUID_PATTERN.captures_iter(text))
+    {
+        let id = cap[1].to_lowercase();
+        if !files.iter().any(|f| f.id == id) {
+            files.push(NoteFile {
+                etag: etags.remove(&id),
+                folder: folder.map(str::to_owned),
+                id,
+            });
+        }
+    }
+    files
 }
 
 /// Sammelt `{uuid}.json` → ETag aus den Response-Blöcken einer PROPFIND-Antwort.
@@ -1279,9 +1835,7 @@ fn parse_note_etags(text: &str) -> HashMap<String, String> {
             continue;
         };
         let href = href_cap[1].trim();
-        let decoded = urlencoding::decode(href)
-            .unwrap_or_else(|_| href.into())
-            .into_owned();
+        let decoded = decode_href(href);
         let Some(id) = UUID_PATTERN.captures(&decoded).map(|c| c[1].to_lowercase()) else {
             continue;
         };
@@ -1310,17 +1864,11 @@ fn parse_server_assets(text: &str) -> Vec<(String, Option<i64>)> {
         if is_collection(block, href) {
             continue; // das Verzeichnis selbst
         }
-        let decoded = urlencoding::decode(href)
-            .unwrap_or_else(|_| href.into())
-            .into_owned();
+        let decoded = decode_href(href);
         let Some(name) = decoded.rsplit('/').next().filter(|s| !s.is_empty()) else {
             continue;
         };
-        let mtime = LAST_MODIFIED_PATTERN
-            .captures(block)
-            .and_then(|c| chrono::DateTime::parse_from_rfc2822(c[1].trim()).ok())
-            .map(|dt| dt.timestamp_millis());
-        result.push((name.to_string(), mtime));
+        result.push((name.to_string(), last_modified(block)));
     }
     result
 }
@@ -1404,6 +1952,7 @@ mod tests {
                 .danger_accept_invalid_certs(true)
                 .build()
                 .unwrap(),
+            timeout: REQUEST_TIMEOUT,
             base_url: "http://server".to_string(),
             auth_header: "Basic dGVzdA==".to_string(),
             sync_folder: "notes".to_string(),
@@ -2268,5 +2817,610 @@ mod tests {
             unreachable.fetch_e2ee_marker().await,
             Err(AppError::NetworkError(_))
         ));
+    }
+
+    // ── Umleitung auf einen anderen Host oder Port ──────────────────────────────
+
+    /// Antworten auf den Verbindungstest und die Marker-Prüfung, wenn `{server}/dav/…` mit `code` nach `to`
+    /// führt und dort alles `answer` bekommt. `to` steht vor dem Pfad unter `/dav`.
+    async fn redirected(code: u16, to: &str, answer: u16) -> [String; 2] {
+        let (old, new) = (MockServer::start().await, MockServer::start().await);
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(answer).set_body_string(LOGIN))
+            .mount(&new)
+            .await;
+        let target = format!("{}{to}", new.uri());
+        Mock::given(wiremock::matchers::any())
+            .respond_with(move |req: &wiremock::Request| {
+                let rest = req.url.path().strip_prefix("/dav").unwrap();
+                let to = match target.contains('?') {
+                    true => target.clone(),
+                    false => format!("{target}{rest}"),
+                };
+                ResponseTemplate::new(code).insert_header("Location", to)
+            })
+            .mount(&old)
+            .await;
+
+        let client = WebDavClient::new(&format!("{}/dav/", old.uri()), "u", "p", "notes").unwrap();
+        let test = match client.folder_exists().await {
+            Ok(found) => format!("{found}"),
+            Err(e) => e.to_string(),
+        };
+        let marker = match client.fetch_e2ee_marker().await {
+            Ok(marker) => format!("{marker:?}"),
+            Err(e) => e.to_string(),
+        };
+        let arrived = new.received_requests().await.unwrap();
+        assert_eq!(arrived.len(), 2);
+        for request in arrived {
+            let secret = request.headers.get("Authorization");
+            assert!(secret.is_none(), "the password went to the new address");
+        }
+        [test, marker].map(|text| text.replace(&new.uri(), "NEW"))
+    }
+
+    /// reqwest lässt die Anmeldung dann weg. Dass sie dort fehlt, heißt nicht, dass sie falsch ist.
+    #[tokio::test]
+    async fn test_a_redirect_to_another_server_is_named() {
+        for code in [301, 302, 307, 308] {
+            let moved = "The server redirects to NEW/files.";
+            assert_eq!(redirected(code, "/files", 401).await, [moved, moved]);
+        }
+        let page = "The server redirects to a different page, NEW/login.";
+        assert_eq!(redirected(302, "/login?rd=x", 401).await, [page, page]);
+    }
+
+    #[tokio::test]
+    async fn test_a_redirect_only_matters_if_the_new_address_does_not_answer() {
+        // Ohne Anmeldung ging das schon immer, und Bilder oder Notizen holt mancher Server per Umleitung ab.
+        assert_eq!(redirected(301, "", 207).await, ["true", "None"]);
+        // „Kein Ordner" oder eine Anmeldeseite von dort sagt nichts über den Sync-Ordner.
+        for answer in [200, 403, 404, 405] {
+            let [test, _] = redirected(301, "", answer).await;
+            assert_eq!(test, "The server redirects to NEW.", "{answer}");
+        }
+    }
+
+    /// Auf demselben Host geht die Anmeldung mit, dort ist 401 wirklich ein falsches Passwort.
+    #[tokio::test]
+    async fn test_a_redirect_on_the_same_server_keeps_the_login() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::path_regex("^/notes"))
+            .respond_with(ResponseTemplate::new(301).insert_header("Location", "/dav/"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/dav/"))
+            .and(wiremock::matchers::basic_auth("u", "right"))
+            .respond_with(ResponseTemplate::new(207))
+            .mount(&server)
+            .await;
+        Mock::given(path("/dav/"))
+            .respond_with(ResponseTemplate::new(401))
+            .with_priority(9)
+            .mount(&server)
+            .await;
+        let client = |password| WebDavClient::new(&server.uri(), "u", password, "notes").unwrap();
+        assert!(client("right").folder_exists().await.unwrap());
+        for result in [
+            client("wrong").folder_exists().await.map(drop),
+            client("wrong").fetch_e2ee_marker().await.map(drop),
+        ] {
+            assert!(matches!(result, Err(AppError::InvalidCredentials)));
+        }
+    }
+
+    // ── Strenger Zugriff (StrictClient) ─────────────────────────────────────────
+
+    const LOGIN: &str = "<html><body>Login</body></html>";
+
+    /// Server, der auf alles gleich antwortet, und ein strenger Client dafür. Nach einer
+    /// Umleitung steht hinter `/gone` nichts und hinter `/login` eine Seite mit 200.
+    async fn strict_against(response: ResponseTemplate) -> (MockServer, StrictClient) {
+        let server = MockServer::start().await;
+        for (target, code) in [("/gone", 404), ("/login", 200)] {
+            Mock::given(path(target))
+                .respond_with(ResponseTemplate::new(code).set_body_string(LOGIN))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(wiremock::matchers::any())
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let client = WebDavClient::new(&server.uri(), "u", "p", "notes").unwrap();
+        (server, client.strict().unwrap())
+    }
+
+    /// Kein Beweis für irgendetwas: jedes Mal Halt, nie „leer" oder „frei".
+    #[tokio::test]
+    async fn test_strict_stops_at_every_unclear_answer() {
+        let mut answers: Vec<(String, ResponseTemplate)> = Vec::new();
+        for code in [
+            400, 401, 403, 405, 409, 410, 423, 429, 500, 502, 503, 504, 507,
+        ] {
+            answers.push((code.to_string(), ResponseTemplate::new(code)));
+        }
+        for code in [301, 302, 303, 307, 308] {
+            for target in ["/gone", "/login"] {
+                let response = ResponseTemplate::new(code).insert_header("Location", target);
+                answers.push((format!("{code} to {target}"), response));
+            }
+        }
+        for (code, body) in [(200, LOGIN), (202, ""), (204, ""), (207, LOGIN), (207, "")] {
+            let response = ResponseTemplate::new(code).set_body_string(body);
+            answers.push((format!("{code} {body:?}"), response));
+        }
+        for (name, response) in answers {
+            let (_server, client) = strict_against(response).await;
+            match client.marker().await {
+                Err(_) => {}
+                // Der Aufrufer vergleicht den Text. „Kein Marker" ist es jedenfalls nicht.
+                Ok(text) => assert_eq!((name.as_str(), text.as_deref()), HTML_MARKER),
+            }
+            assert!(client.create_marker("{}").await.is_err(), "PUT: {name}");
+            assert!(client.rewrite_marker("{}").await.is_err(), "PUT: {name}");
+            for dir in [Dir::Notes, Dir::Assets] {
+                assert!(client.create_dir(dir).await.is_err(), "MKCOL: {name}");
+                assert!(client.list(dir).await.is_err(), "PROPFIND: {name}");
+            }
+            assert!(client.list_notes().await.is_err(), "notes: {name}");
+            let file = NoteFile {
+                id: "id".to_string(),
+                folder: None,
+                etag: None,
+            };
+            assert!(client.note(&file).await.is_err(), "note: {name}");
+            assert!(client.folders().await.is_err(), "folders.json: {name}");
+            assert!(client.deletions().await.is_err(), "deletions.json: {name}");
+        }
+    }
+
+    const HTML_MARKER: (&str, Option<&str>) =
+        ("200 \"<html><body>Login</body></html>\"", Some(LOGIN));
+
+    #[tokio::test]
+    async fn test_strict_only_404_means_missing() {
+        let (_server, client) = strict_against(ResponseTemplate::new(404)).await;
+        assert_eq!(client.marker().await.unwrap(), None);
+        assert_eq!(client.list(Dir::Notes).await.unwrap(), None);
+        assert_eq!(client.list(Dir::Assets).await.unwrap(), None);
+        assert_eq!(client.list_notes().await.unwrap(), None);
+        assert_eq!(client.folders().await.unwrap(), None);
+        assert!(client.deletions().await.unwrap().is_none());
+        // Schreiben ins Leere ist auch bei 404 kein Erfolg.
+        assert!(client.create_dir(Dir::Notes).await.is_err());
+        assert!(client.create_marker("{}").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_strict_removes_only_encrypted_folders() {
+        let codes = [
+            202, 207, 301, 400, 401, 403, 405, 409, 412, 423, 429, 500, 503,
+        ];
+        for (code, removed) in [(200, true), (204, true), (404, true)]
+            .into_iter()
+            .chain(codes.map(|c| (c, false)))
+        {
+            let (server, plain) = strict_against(ResponseTemplate::new(code)).await;
+            let encrypted = plain.0.with_key(Vec::new()).strict().unwrap();
+            for dir in [Dir::Notes, Dir::Assets] {
+                assert_eq!(encrypted.remove_dir(dir).await.is_ok(), removed, "{code}");
+                assert!(plain.remove_dir(dir).await.is_err(), "{code}");
+            }
+            let sent = server.received_requests().await.unwrap();
+            let sent: Vec<&str> = sent.iter().map(|r| r.url.path()).collect();
+            assert_eq!(sent, ["/notes-e2ee/", "/notes-e2ee-assets/"]);
+        }
+    }
+
+    /// Genannt wird die Adresse für die Einstellungen, nicht die der einzelnen Datei.
+    #[tokio::test]
+    async fn test_strict_redirect_names_the_server() {
+        let id = "bdcd3b2f-1aaa-4276-a4e6-23f23806b1e4";
+        let to = format!("https://new.example/notes/{id}.json");
+        let moved = ResponseTemplate::new(302).insert_header("Location", to.as_str());
+        let (_server, client) = strict_against(moved).await;
+        let plain = client.0.strict_plain().unwrap();
+        let file = File::Note(None, id.to_string());
+        let error = plain.write(&file, Vec::new()).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The server redirects to https://new.example."
+        );
+    }
+
+    #[tokio::test]
+    async fn test_strict_errors_name_the_cause() {
+        let moved = ResponseTemplate::new(301).insert_header("Location", "https://new.example/");
+        let (_server, client) = strict_against(moved).await;
+        assert!(matches!(
+            client.marker().await,
+            Err(AppError::RedirectedToPage(to)) if to == "https://new.example"
+        ));
+
+        // Auf demselben Server ist die Adresse in den Einstellungen nicht das Problem.
+        let moved = ResponseTemplate::new(301).insert_header("Location", "/login");
+        let (_server, client) = strict_against(moved).await;
+        let error = client.marker().await.unwrap_err().to_string();
+        assert!(error.contains("301") && error.contains("/login"));
+
+        let (_server, client) = strict_against(ResponseTemplate::new(401)).await;
+        assert!(matches!(
+            client.create_dir(Dir::Notes).await,
+            Err(AppError::InvalidCredentials)
+        ));
+
+        // Keine Antwort ist etwas anderes als ein Nein: Der Ordner kann entstanden sein.
+        let unreachable = WebDavClient::new("http://127.0.0.1:1", "u", "p", "notes").unwrap();
+        assert!(matches!(
+            unreachable.strict().unwrap().create_dir(Dir::Notes).await,
+            Err(AppError::NetworkError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_strict_marker_is_read_completely() {
+        // Eine halbe Datei nach einem abgebrochenen PUT ist da, nur eben halb.
+        for body in ["", r#"{"format":"simple-no"#] {
+            let (_server, client) =
+                strict_against(ResponseTemplate::new(200).set_body_string(body)).await;
+            assert_eq!(client.marker().await.unwrap().as_deref(), Some(body));
+        }
+        let huge = " ".repeat(E2EE_MAX_BODY_BYTES);
+        let (_server, client) =
+            strict_against(ResponseTemplate::new(200).set_body_string(huge)).await;
+        assert!(client.marker().await.is_err());
+        let (_server, client) =
+            strict_against(ResponseTemplate::new(200).set_body_bytes(vec![0xff, 0xfe])).await;
+        assert!(client.marker().await.is_err());
+    }
+
+    fn entry(name: &str, is_dir: bool, etag: Option<&str>) -> Entry {
+        Entry {
+            name: name.to_string(),
+            is_dir,
+            etag: etag.map(str::to_string),
+            modified: None,
+            size: None,
+        }
+    }
+
+    #[test]
+    fn test_parse_listing_real_servers() {
+        let note = "aaaaaaaa-1111-2222-3333-444444444444.json";
+        let cases = [
+            (
+                "https://app.koofr.net/dav/Koofr/notes/",
+                KOOFR_PROPFIND_ROOT,
+                vec![
+                    entry("folders.json", false, Some("\"18db5e92cbb866803c\"")),
+                    entry("ideas", true, None),
+                ],
+            ),
+            (
+                "http://server/dav/notes/",
+                APACHE_PROPFIND_ROOT,
+                vec![
+                    entry("folders.json", false, Some("\"55-65d065fe81930\"")),
+                    entry("ideas", true, Some("\"3c-65d065cac94d4\"")),
+                ],
+            ),
+            (
+                "http://server/dav/notes/ideas/",
+                APACHE_PROPFIND_IDEAS,
+                vec![entry(note, false, Some("W/\"ea-65d0657523f23\""))],
+            ),
+            (
+                "http://server/notes/",
+                WSGIDAV_PROPFIND_ROOT,
+                vec![
+                    entry("folders.json", false, Some("1095-1791131766-60")),
+                    entry("ideas", true, None),
+                ],
+            ),
+            (
+                "http://server/notes-assets/",
+                WSGIDAV_PROPFIND_ASSETS,
+                vec![entry("pic1.png", false, Some("1098-1791131766-123"))],
+            ),
+        ];
+        for (dir, body, expected) in cases {
+            let mut found = parse_listing(dir, body).unwrap();
+            for entry in &mut found {
+                assert!(entry.modified.is_some(), "{dir}");
+                (entry.modified, entry.size) = (None, None);
+            }
+            assert_eq!(found, expected, "{dir}");
+        }
+    }
+
+    /// Apache mit eigenem Präfix, Nextcloud ohne, IIS mit Typangabe.
+    #[test]
+    fn test_parse_listing_reads_time_and_size() {
+        for (open, close) in [("lp1:", "lp1:"), ("d:", "d:"), ("D:", "D:")] {
+            for types in ["", " xmlns:b=\"urn:uuid:c2f41010/\" b:dt=\"int\""] {
+                let props = format!(
+                    "<d:resourcetype/><{open}getcontentlength{types}>1234</{close}getcontentlength>\
+                     <{open}getlastmodified>Sun, 04 Oct 2026 15:54:21 GMT</{close}getlastmodified>"
+                );
+                let body = format!(
+                    "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/notes/</d:href>\
+                     <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>\
+                     <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
+                     <d:response><d:href>/notes/a.png</d:href><d:propstat><d:prop>{props}</d:prop>\
+                     <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+                );
+                let found = parse_listing("http://server/notes/", &body).unwrap();
+                assert_eq!(found[0].size, Some(1234), "{open}{types}");
+                assert_eq!(found[0].modified, Some(1_791_129_261_000), "{open}");
+            }
+        }
+    }
+
+    /// Nur das Ausschalten darf im Klartext-Ordner etwas ändern.
+    #[tokio::test]
+    async fn test_strict_changes_plaintext_only_with_permission() {
+        let (server, plain) = strict_against(ResponseTemplate::new(204)).await;
+        let note = File::Note(Some("A & B".to_string()), "id".to_string());
+        assert!(plain.write(&note, b"{}".to_vec()).await.is_err());
+        assert!(plain.remove(&note).await.is_err());
+        assert!(plain.create_folder("A & B").await.is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let writer = plain.0.strict_plain().unwrap();
+        writer.write(&note, b"{}".to_vec()).await.unwrap();
+        writer.remove(&note).await.unwrap();
+        // Alle Notizen auf einmal löscht auch er nicht.
+        assert!(writer.remove_dir(Dir::Notes).await.is_err());
+        assert!(writer.remove_dir(Dir::Assets).await.is_err());
+        let sent = server.received_requests().await.unwrap();
+        let sent: Vec<&str> = sent.iter().map(|r| r.url.path()).collect();
+        assert_eq!(sent, ["/notes/A%20%26%20B/id.json"; 2]);
+    }
+
+    /// Antwort auf `/dav/notes/`, `extra` sind weitere `<d:response>`.
+    fn multistatus(extra: &str) -> String {
+        format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/notes/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>{extra}</d:multistatus>"#
+        )
+    }
+
+    fn file(href: &str, status: &str) -> String {
+        format!(
+            "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype/>\
+             <d:getetag>\"e\"</d:getetag></d:prop><d:status>HTTP/1.1 {status}</d:status>\
+             </d:propstat></d:response>"
+        )
+    }
+
+    #[test]
+    fn test_parse_listing_accepts_every_spelling_of_a_path() {
+        let parse = |extra: &str| parse_listing("http://server/dav/notes/", &multistatus(extra));
+        assert_eq!(parse("").unwrap(), []);
+        for (href, name) in [
+            ("/dav/notes/a.json", "a.json"),
+            ("https://proxy.example/dav//notes/a.json", "a.json"),
+            ("/dav/notes/A%20&amp;%20B", "A & B"),
+            ("/dav/notes/Grüße%20%231", "Grüße #1"),
+        ] {
+            let found = parse(&file(href, "200 OK")).unwrap();
+            assert_eq!(found, [entry(name, false, Some("\"e\""))], "{href}");
+        }
+    }
+
+    #[test]
+    fn test_parse_listing_refuses_gaps() {
+        let dir = "http://server/dav/notes/";
+        let good = multistatus(&file("/dav/notes/a.json", "200 OK"));
+        assert_eq!(parse_listing(dir, &good).unwrap().len(), 1);
+
+        let own = multistatus("");
+        let own_block = &own[own.find("<d:response>").unwrap()..own.find("</d:multi").unwrap()];
+        let cases = [
+            ("no answer", String::new()),
+            ("html", LOGIN.to_string()),
+            ("cut off", good.replace("</d:multistatus>", "")),
+            ("cut off in an entry", good[..good.len() - 40].to_string()),
+            (
+                "damaged entry",
+                good.replace("</d:response></d:multi", "</d:multi"),
+            ),
+            ("no entry at all", own.replace(own_block, "")),
+            ("own folder missing", good.replace(own_block, "")),
+            ("own folder twice", multistatus(own_block)),
+            ("own folder is a file", own.replace("<d:collection/>", "")),
+            (
+                "a folder of unknown type",
+                multistatus(&file("/dav/notes/Work/", "200 OK")),
+            ),
+            ("another folder", good.replace("/dav/", "/other/")),
+            (
+                "a stranger",
+                multistatus(&file("/dav/other/a.json", "200 OK")),
+            ),
+            (
+                "too deep",
+                multistatus(&file("/dav/notes/b/a.json", "200 OK")),
+            ),
+            (
+                "no href",
+                good.replace("<d:href>/dav/notes/a.json</d:href>", ""),
+            ),
+            (
+                "no status",
+                good.replace("<d:status>HTTP/1.1 200 OK</d:status>", ""),
+            ),
+            (
+                "unreadable entry",
+                multistatus(&file("/dav/notes/a.json", "403 Forbidden")),
+            ),
+            (
+                "broken entry",
+                multistatus(&file("/dav/notes/a.json", "500 Error")),
+            ),
+            (
+                "cut off by #",
+                multistatus(&file("/dav/notes/a#b.json", "200 OK")),
+            ),
+        ];
+        for (name, body) in cases {
+            assert!(parse_listing(dir, &body).is_err(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_strict_note_list_has_no_gaps() {
+        const ID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+        let folder = |name: &str| {
+            file(&format!("/dav/notes/{name}/"), "200 OK").replace(
+                "<d:resourcetype/>",
+                "<d:resourcetype><d:collection/></d:resourcetype>",
+            )
+        };
+        // Antworten auf `/dav/notes/` mit diesen Einträgen und auf `/dav/notes/Work/` mit `work`.
+        let list = |root: String, work: ResponseTemplate| async move {
+            let server = MockServer::start().await;
+            let root = ResponseTemplate::new(207).set_body_string(multistatus(&root));
+            for (at, response) in [("/dav/notes/", root), ("/dav/notes/Work/", work)] {
+                let mock = Mock::given(path(at)).respond_with(response);
+                mock.mount(&server).await;
+            }
+            let url = format!("{}/dav", server.uri());
+            let client = WebDavClient::new(&url, "u", "p", "notes").unwrap();
+            client.strict().unwrap().list_notes().await
+        };
+        let in_work = || {
+            let body = multistatus(&file(&format!("/dav/notes/Work/{ID}.json"), "200 OK"));
+            let body = body.replace(
+                "<d:href>/dav/notes/</d:href>",
+                "<d:href>/dav/notes/Work/</d:href>",
+            );
+            ResponseTemplate::new(207).set_body_string(body)
+        };
+        let root = file("/dav/notes/folders.json", "200 OK")
+            + &file(&format!("/dav/notes/{ID}.json"), "200 OK")
+            + &file(&format!("/dav/notes/{ID}.json.bak"), "200 OK");
+
+        // Versteckte Ordner legt der Server an (`.DAV`), kein Client sieht darin Notizen.
+        let files = list(root.clone() + &folder("Work") + &folder(".DAV"), in_work()).await;
+        let note = |folder: Option<&str>| NoteFile {
+            id: ID.to_string(),
+            folder: folder.map(str::to_string),
+            etag: Some("\"e\"".to_string()),
+        };
+        assert_eq!(files.unwrap().unwrap(), [note(None), note(Some("Work"))]);
+
+        // Ein Unterordner fehlt, scheitert oder hat einen Namen, den der Sync nicht adressiert.
+        for code in [301, 403, 404, 423, 500] {
+            let files = list(root.clone() + &folder("Work"), ResponseTemplate::new(code)).await;
+            assert!(files.is_err(), "{code}");
+        }
+        assert!(list(root + &folder("a%3Ab"), in_work()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_strict_folders_json_is_complete_or_an_error() {
+        let read = |body: &'static str| async move {
+            let response = ResponseTemplate::new(200).set_body_string(body);
+            strict_against(response).await.1.folders().await
+        };
+        assert_eq!(read("[]").await.unwrap(), Some(Vec::new()));
+        let both = read(r#"[{"name":"Work","updatedAt":5},"Old"]"#).await;
+        assert_eq!(both.unwrap().unwrap().len(), 2);
+        for body in [
+            "",
+            "{}",
+            r#"{"error":"busy"}"#,
+            r#"[{"name":"Work","#,
+            r#"[{"name":"Work"},{"color":"red"}]"#,
+            r#"[{"name":"Work"},7]"#,
+        ] {
+            assert!(read(body).await.is_err(), "{body}");
+        }
+    }
+
+    // ── Zeitgrenze für Bilder ───────────────────────────────────────────────────
+
+    #[test]
+    fn test_image_time_limit_grows_with_the_size() {
+        let client = make_client();
+        assert_eq!(client.time_for(0), REQUEST_TIMEOUT);
+        // 10 MB über 2 Mbit/s brauchen 40 s, über 0,5 Mbit/s 160 s.
+        assert!(client.time_for(10_000_000).as_secs() > 160);
+        assert!(client.time_for(10_000_000).as_secs() < 600);
+    }
+
+    /// Client mit so kurzer Zeitgrenze, dass sich das Warten testen lässt.
+    fn impatient(url: &str) -> WebDavClient {
+        let timeout = std::time::Duration::from_secs(1);
+        WebDavClient {
+            client: http_client(timeout, Policy::default()).unwrap(),
+            timeout,
+            ..WebDavClient::new(url, "u", "p", "notes").unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_large_image_may_upload_longer_than_other_requests() {
+        let server = MockServer::start().await;
+        let slow = ResponseTemplate::new(201).set_delay(std::time::Duration::from_millis(1500));
+        Mock::given(method("PUT"))
+            .respond_with(slow)
+            .mount(&server)
+            .await;
+        let client = impatient(&server.uri());
+        let large = vec![7; 2 * MIN_BYTES_PER_SEC as usize];
+        client
+            .put_asset("a.png", &large, "image/png")
+            .await
+            .unwrap();
+        // Ein kleines Bild und eine Notiz warten nicht länger als bisher.
+        let small = client.put_asset("a.png", b"small", "image/png").await;
+        assert!(matches!(small, Err(AppError::NetworkError(_))));
+        let note = Note::new("Note".to_string(), "dev".to_string());
+        assert!(client.save_note(&note, false, None).await.is_err());
+        // Beim Kopieren in den verschlüsselten Ordner gilt dasselbe.
+        let strict = client.with_key(vec![7; 32]).strict().unwrap();
+        let file = File::Asset("a.png".to_string());
+        strict.write(&file, large).await.unwrap();
+        let small = strict.write(&file, b"small".to_vec()).await;
+        assert!(matches!(small, Err(AppError::NetworkError(_))));
+    }
+
+    /// Schickt sofort `first` Bytes eines Bildes mit `total` Bytes, den Rest nach `pause`.
+    async fn slow_image(first: usize, total: usize, pause: u64) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n\r\n");
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&vec![7; first]).await;
+            tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+            let _ = socket.write_all(&vec![7; total - first]).await;
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn test_a_large_image_may_download_longer_but_never_hangs() {
+        let second = MIN_BYTES_PER_SEC as usize;
+        let url = slow_image(2 * second, 3 * second, 1500).await;
+        let image = impatient(&url).get_asset("a.png").await.unwrap();
+        assert_eq!(image, vec![7; 3 * second]);
+        let url = slow_image(2 * second, 3 * second, 1500).await;
+        let strict = impatient(&url).strict().unwrap();
+        let image = strict.read(&File::Asset("a.png".to_string())).await;
+        assert_eq!(image.unwrap(), Some(vec![7; 3 * second]));
+
+        // Kommt nichts mehr, endet es nach der gewöhnlichen Frist, egal wie groß das Bild ist.
+        let url = slow_image(10, 100 * second, 60_000).await;
+        let started = std::time::Instant::now();
+        let stalled = impatient(&url).get_asset("a.png").await;
+        assert!(matches!(stalled, Err(AppError::NetworkError(_))));
+        assert!(started.elapsed().as_secs() < 5);
     }
 }

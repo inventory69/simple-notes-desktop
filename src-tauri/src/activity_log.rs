@@ -48,6 +48,10 @@ pub enum Op {
     SyncUnblocked,
     /// Eine Notiz auf dem Server lässt sich nicht entschlüsseln, einmal je neu betroffener ID.
     DecryptFail,
+    /// Dieses Gerät hat die Verschlüsselung eingeschaltet, geschrieben nach dem Abschluss.
+    EncryptionOn,
+    /// Ebenso ausgeschaltet.
+    EncryptionOff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

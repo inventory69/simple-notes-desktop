@@ -157,22 +157,6 @@ export function applyChecklist(view) {
   view.focus();
 }
 
-export function applyHR(view) {
-  const { state } = view;
-  const sel = state.selection.main;
-  const line = state.doc.lineAt(sel.head);
-  const isEmpty = line.text.trim() === '';
-
-  const insert = isEmpty ? '---\n' : '\n---\n';
-  const insertPos = isEmpty ? line.from : line.to;
-
-  view.dispatch({
-    changes: { from: insertPos, insert },
-    selection: EditorSelection.cursor(insertPos + insert.length),
-  });
-  view.focus();
-}
-
 const TABLE_HEADER = 'Header';
 const TABLE_CELL = 'Cell';
 

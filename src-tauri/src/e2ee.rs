@@ -1,15 +1,16 @@
 //! E2EE-Zustand des Sync-Ziels: gespeicherter Masterkey plus Marker auf dem Server. Dazu der Wechsel:
 //! einem verschlüsselten Ordner beitreten und zurück auf Klartext, wenn anderswo ausgeschaltet wurde.
 //! Gegenstück zu Androids `E2eeKeyStore`, `E2eeState`, `E2eeGate.state` und `E2eeSwitch`. Das Format
-//! selbst steht in `crypto.rs`. Einrichten und Ausschalten bleiben bei Android.
+//! selbst steht in `crypto.rs`, das Ein- und Ausschalten in `e2ee_migration.rs`.
 
 use crate::crypto::{CryptoError, Marker};
+use crate::e2ee_migration::Progress;
 use crate::error::{AppError, Result};
 use crate::folders::same_name;
 use crate::models::{DeletionLedger, DeletionRecord, Note, SyncStatus};
-use crate::store::replace_file;
-use crate::webdav::{etags_match, WebDavClient};
-use crate::{local_store, sync_engine, sync_queue};
+use crate::store::{remove_if_present, replace_file};
+use crate::webdav::{etags_match, NoteFile, WebDavClient};
+use crate::{e2ee_migration, local_store, sync_engine, sync_queue};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -69,10 +70,7 @@ fn delete_key(app: &AppHandle<impl Runtime>, target: &str) -> Result<()> {
         files.push(path);
     }
     for file in files {
-        match std::fs::remove_file(file) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(storage(e)),
-            _ => {}
-        }
+        remove_if_present(&file).map_err(storage)?;
     }
     Ok(())
 }
@@ -92,11 +90,12 @@ fn parse_marker(json: &str) -> Result<Marker> {
 ///
 /// Kein Marker und hier nie verschlüsselt: Klartext wie bisher. Marker mit passendem Schlüssel:
 /// Client für das verschlüsselte Layout. Sonst ein Fehler mit [`AppError::e2ee_why`], Prüffehler
-/// kommen unverändert.
+/// kommen unverändert. Mit offenem Auftrag nie, auch nicht für ein anderes Ziel, und ohne Request.
 pub async fn open_target(
     client: &WebDavClient,
     app: &AppHandle<impl Runtime>,
 ) -> Result<WebDavClient> {
+    e2ee_migration::ensure_none(app)?;
     let url = client.e2ee_marker_url();
     // Eine unlesbare Schlüsseldatei heißt: hier wurde verschlüsselt. Mit Marker hilft die Passphrase.
     let (key, had_key) = match load_key(app, &url) {
@@ -196,18 +195,50 @@ pub async fn join(
     app: &AppHandle<impl Runtime>,
     secret: String,
 ) -> Result<()> {
+    e2ee_migration::ensure_none(app)?;
     let Some(unlocked) = unlock(client, secret).await? else {
         return Ok(()); // Der nächste Sync sieht es selbst.
     };
+    enter(client, app, unlocked, HashMap::new()).await
+}
+
+/// Abschluss des Einschaltens: dem eigenen Ordner beitreten, mit dem Schlüssel aus dem Auftrag.
+/// `copied`: je Notiz der Hash des Textes, den dieses Gerät dorthin kopiert hat.
+pub async fn enter_own(
+    client: &WebDavClient,
+    app: &AppHandle<impl Runtime>,
+    key: &[u8],
+    ledger: DeletionLedger,
+    copied: HashMap<String, String>,
+) -> Result<()> {
+    let unlocked = Unlocked {
+        target: client.with_key(key.to_vec()),
+        key: key.to_vec(),
+        ledger,
+    };
+    enter(client, app, unlocked, copied).await
+}
+
+async fn enter(
+    client: &WebDavClient,
+    app: &AppHandle<impl Runtime>,
+    unlocked: Unlocked,
+    copied: HashMap<String, String>,
+) -> Result<()> {
     let copies = read_all(&unlocked.target).await?;
     if !copies.unreadable.is_empty() {
         let mut ids: Vec<String> = copies.unreadable.into_iter().collect();
         ids.sort_unstable();
         return Err(AppError::E2eeUnreadable(ids.join(", ")));
     }
-    let texts = shared_texts(app, Some(client), &copies).await?;
+    let mut bases = shared_bases(app, Some(client), &copies).await?;
+    // Jünger als der letzte Sync, sonst wäre eine Änderung nach dem Kopieren ein Konflikt mit sich selbst.
+    // Beim zweiten Versuch nach `switch_target` ist es umgekehrt.
+    if !sync_engine::encrypts(app, &client.e2ee_marker_url()) {
+        bases.texts.extend(copied);
+    }
 
-    let (bases, _) = reconcile(app, &copies, &unlocked.ledger, &texts, false)?;
+    let (bases, _) = reconcile(app, bases, &copies, &unlocked.ledger, false)?;
     unlocked.adopt(app, &bases)
 }
 
@@ -219,6 +250,7 @@ pub async fn leave(
     app: &AppHandle<impl Runtime>,
     write_markdown: bool,
 ) -> Result<()> {
+    e2ee_migration::ensure_none(app)?;
     if client.fetch_e2ee_marker().await?.is_some() {
         return Err(AppError::E2eeStillOn);
     }
@@ -228,26 +260,36 @@ pub async fn leave(
     client.ensure_directories(write_markdown).await?;
     let mut ledger = client.read_deletions_strict().await?.unwrap_or_default();
     let mut copies = read_all(client).await?;
-    let texts = shared_texts(app, None, &copies).await?;
+    let bases = shared_bases(app, None, &copies).await?;
     // Verschlüsselt endgültig Gelöschtes zählt nicht als Fassung im Ziel.
     let mut purged = Vec::new();
     if outdated {
         for record in purged_while_encrypted(client, app, &copies).await? {
-            let folder = copies
-                .notes
-                .remove(&record.id)
-                .and_then(|(n, _)| n.folder_name);
-            purged.push((record.id.clone(), folder));
+            purged.push((record.id.clone(), copies.notes.remove(&record.id)));
             ledger.deleted_notes.push(record);
         }
     }
 
-    let (bases, moved) = reconcile(app, &copies, &ledger, &texts, outdated)?;
+    let (mut bases, moved) = reconcile(app, bases, &copies, &ledger, outdated)?;
+    // Genau diese Fassungen sind der alte Klartext. Schreibt dort noch jemand, bleibt es.
+    for (note, etag) in purged.iter().filter_map(|(_, copy)| copy.as_ref()) {
+        bases.set(note, etag.clone());
+    }
+    let orders: Vec<(String, Option<String>)> = purged
+        .into_iter()
+        .map(|(id, copy)| (id, copy.and_then(|(n, _)| n.folder_name)))
+        .collect();
     // Anders als verschlüsselt ist ein anderer Ordner hier eine andere Datei.
     sync_queue::enqueue_move_deletions(app, &moved);
     // Der nächste Sync löscht den alten Klartext und trägt die Notizen in die Löschliste ein.
-    sync_queue::enqueue_deletions(app, &purged);
+    sync_queue::enqueue_deletions(app, &orders);
     sync_engine::switch_target(app, &bases, None)?;
+    // Mit einer lebenden Notiz gälte der Auftrag als überholt.
+    for (id, _) in &orders {
+        if local_store::get_note(app, id).is_some_and(|n| n.sync_status == SyncStatus::Synced) {
+            local_store::remove_note(app, id);
+        }
+    }
     let url = client.e2ee_marker_url();
     delete_key(app, &url)?;
     if write_markdown {
@@ -268,7 +310,8 @@ async fn purged_while_encrypted(
     let Ok(Some(key)) = load_key(app, &client.e2ee_marker_url()) else {
         return Ok(Vec::new());
     };
-    let ledger = match client.with_key(key).read_deletions_strict().await {
+    let encrypted = client.with_key(key);
+    let ledger = match encrypted.read_deletions_strict().await {
         Ok(ledger) => ledger.unwrap_or_default(),
         // Ein kaputtes Ledger darf das Zurück auf Klartext nicht für immer sperren.
         Err(e @ (AppError::Crypto(_) | AppError::ParseError(_))) => {
@@ -277,6 +320,10 @@ async fn purged_while_encrypted(
         }
         Err(e) => return Err(e),
     };
+    // Android lässt den Eintrag stehen, wenn es eine gelöschte Notiz wieder hochlädt. Liegt ihre
+    // verschlüsselte Datei noch da, lebt sie.
+    let files = list_all(&encrypted).await?;
+    let alive: HashSet<String> = files.into_iter().map(|f| f.id).collect();
     let purged = ledger.deleted_notes.into_iter().filter(|r| {
         let local = local_store::get_note(app, &r.id);
         let copy = copies.notes.get(&r.id).map(|(n, _)| n);
@@ -284,7 +331,7 @@ async fn purged_while_encrypted(
             .as_ref()
             .is_some_and(|n| n.sync_status != SyncStatus::Synced || n.updated_at > r.deleted_at)
             || copy.is_some_and(|n| n.updated_at > r.deleted_at);
-        (local.is_some() || copy.is_some()) && !kept
+        (local.is_some() || copy.is_some()) && !kept && !alive.contains(&r.id)
     });
     Ok(purged.collect())
 }
@@ -303,10 +350,14 @@ async fn read_all(target: &WebDavClient) -> Result<Copies> {
         notes: HashMap::new(),
         unreadable: HashSet::new(),
     };
-    for (id, folder) in list_all(target).await? {
+    for NoteFile { id, folder, .. } in list_all(target).await? {
         match target.get_note_with_etag(&id, folder.as_deref()).await {
+            // Halb verschoben liegt sie an zwei Plätzen, dann gilt die neuere.
             Ok((note, etag)) => {
-                copies.notes.insert(id, (note, etag));
+                let known = copies.notes.get(&id);
+                if known.is_none_or(|(n, _)| n.updated_at <= note.updated_at) {
+                    copies.notes.insert(id, (note, etag));
+                }
             }
             Err(AppError::Crypto(_) | AppError::ParseError(_)) => {
                 copies.unreadable.insert(id);
@@ -317,69 +368,68 @@ async fn read_all(target: &WebDavClient) -> Result<Copies> {
     Ok(copies)
 }
 
-async fn list_all(target: &WebDavClient) -> Result<Vec<(String, Option<String>)>> {
-    match target.list_notes_with_folders().await? {
-        (places, _, true) => Ok(places),
-        _ => Err(AppError::WebDav("Folder listing is incomplete".to_string())),
+async fn list_all(target: &WebDavClient) -> Result<Vec<NoteFile>> {
+    let listing = target.list_notes_with_folders().await?;
+    if !listing.failed.is_empty() {
+        return Err(AppError::WebDav("Folder listing is incomplete".to_string()));
     }
+    Ok(listing.files)
 }
 
-/// Gemeinsame Texte, die [`sync_engine::Bases`] noch nicht kennt, weil der Desktop beim Update auf
-/// diese Version schon gesperrt war. Eine Notiz ohne offene Änderung ist selbst der gemeinsame Stand.
+/// Gemeinsamer Stand, ergänzt um Texte, die er noch nicht kennt, weil der Desktop beim Update auf diese
+/// Version schon gesperrt war. Eine Notiz ohne offene Änderung ist selbst der gemeinsame Stand.
 /// Für eine geänderte zählt beim Beitritt die alte Klartextdatei aus `plain`, wenn sie noch die ist,
 /// auf der die Änderung aufsetzt: Die Migration auf Android lässt sie liegen.
-async fn shared_texts(
+async fn shared_bases(
     app: &AppHandle<impl Runtime>,
     plain: Option<&WebDavClient>,
     copies: &Copies,
-) -> Result<HashMap<String, String>> {
-    let known = sync_engine::load_bases(app);
-    let mut texts = HashMap::new();
+) -> Result<sync_engine::Bases> {
+    let mut bases = sync_engine::load_bases(app);
     let mut wanted = HashMap::new();
     for note in local_store::list_notes(app) {
-        if known.texts.contains_key(&note.id) || !copies.notes.contains_key(&note.id) {
+        if bases.texts.contains_key(&note.id) || !copies.notes.contains_key(&note.id) {
             continue;
         }
         if note.sync_status == SyncStatus::Synced {
-            texts.insert(note.id.clone(), note.text_hash());
-        } else if let Some(etag) = known.etags.get(&note.id) {
-            wanted.insert(note.id, etag);
+            bases.texts.insert(note.id.clone(), note.text_hash());
+        } else if let Some(etag) = bases.etags.get(&note.id) {
+            wanted.insert(note.id, etag.clone());
         }
     }
     let Some(plain) = plain.filter(|_| !wanted.is_empty()) else {
-        return Ok(texts);
+        return Ok(bases);
     };
     let places = match list_all(plain).await {
-        Err(AppError::FolderNotFound(_)) => return Ok(texts),
+        Err(AppError::FolderNotFound(_)) => return Ok(bases),
         places => places?,
     };
-    for (id, folder) in places {
+    for NoteFile { id, folder, .. } in places {
         let Some(etag) = wanted.get(&id) else {
             continue;
         };
         match plain.get_note_with_etag(&id, folder.as_deref()).await {
             Ok((note, found)) if etags_match(found.as_deref(), Some(etag)) => {
-                texts.insert(id, note.text_hash());
+                bases.texts.insert(id, note.text_hash());
             }
             Ok(_) | Err(AppError::NoteNotFound(_) | AppError::ParseError(_)) => {}
             Err(e) => return Err(e),
         }
     }
-    Ok(texts)
+    Ok(bases)
 }
 
 /// Je lokaler Notiz den Stand gegen ihre Fassung im Ziel bestimmen und in einem Schreibvorgang
-/// ablegen. Gibt den neuen gemeinsamen Stand zurück, dazu Fassungen, die im Ziel in einem anderen
-/// Ordner liegen als hier. `outdated`: Das Ziel ist älter als der letzte gemeinsame Stand.
+/// ablegen. `bases` ist der bisherige gemeinsame Stand. Gibt den neuen zurück, dazu Fassungen, die im
+/// Ziel in einem anderen Ordner liegen als hier. `outdated`: Das Ziel ist älter als der bisherige Stand.
 #[allow(clippy::type_complexity)]
 fn reconcile(
     app: &AppHandle<impl Runtime>,
+    mut bases: sync_engine::Bases,
     copies: &Copies,
     ledger: &DeletionLedger,
-    texts: &HashMap<String, String>,
     outdated: bool,
 ) -> Result<(sync_engine::Bases, Vec<(String, Option<String>)>)> {
-    let mut bases = sync_engine::load_bases(app);
     let mut elsewhere = Vec::new();
     let queue = sync_queue::all_deletions(app);
     let folders = local_store::active_folders(app);
@@ -422,7 +472,7 @@ fn reconcile(
             .iter()
             .any(|d| d.is_move && d.id == *id && !same_folder(d.folder.as_deref(), folder));
         let follow = !moved_here && copy.trashed_at.is_none() && !local_only(copy_folder);
-        let base = bases.texts.get(id).or_else(|| texts.get(id)).cloned();
+        let base = bases.texts.get(id).cloned();
         // Was dort seitdem doch jemand geändert hat, wird wie sonst abgeglichen.
         let keep_mine = outdated
             && copy.updated_at < local.updated_at
@@ -488,7 +538,7 @@ fn reconciled(local: &Note, copy: &Note, base: Option<&str>, follow_folder: bool
     }
 }
 
-fn with_status(note: &Note, sync_status: SyncStatus) -> Note {
+pub(crate) fn with_status(note: &Note, sync_status: SyncStatus) -> Note {
     Note {
         sync_status,
         ..note.clone()
@@ -496,12 +546,12 @@ fn with_status(note: &Note, sync_status: SyncStatus) -> Note {
 }
 
 /// Alles gleich außer dem Status, der nur auf dem Gerät etwas bedeutet.
-fn same_note(a: &Note, b: &Note) -> bool {
+pub(crate) fn same_note(a: &Note, b: &Note) -> bool {
     let json = |n| serde_json::to_value(with_status(n, SyncStatus::Synced)).ok();
     json(a) == json(b)
 }
 
-fn same_folder(a: Option<&str>, b: Option<&str>) -> bool {
+pub(crate) fn same_folder(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => same_name(a, b),
         (a, b) => a == b,
@@ -510,7 +560,8 @@ fn same_folder(a: Option<&str>, b: Option<&str>) -> bool {
 
 // ── Anzeige ─────────────────────────────────────────────────────────────────
 
-/// Zustand für Banner und Einstellungen, vom letzten Sync. Ohne Request, also auch offline.
+/// Zustand für Banner und Einstellungen, vom letzten Sync. Ohne Request, also auch offline. Mit offenem
+/// Auftrag ist `blocked` immer `e2ee_migrating`.
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Status {
     /// [`AppError::e2ee_why`], `None` = der Sync läuft.
@@ -519,18 +570,25 @@ pub struct Status {
     pub encrypted: bool,
     /// Notizen auf dem Server, die sich nicht entschlüsseln ließen.
     pub undecryptable: usize,
+    /// Dieses Gerät schaltet die Verschlüsselung gerade ein oder aus.
+    pub migration: Option<Progress>,
 }
 
-pub fn status(app: &AppHandle<impl Runtime>, client: &WebDavClient) -> Status {
-    let url = client.e2ee_marker_url();
-    let encrypted = sync_engine::encrypts(app, &url);
-    Status {
-        blocked: sync_engine::blocked_why(app, &url),
-        encrypted,
-        undecryptable: if encrypted {
-            sync_engine::undecryptable(app).len()
-        } else {
-            0
-        },
+/// `client`: das gespeicherte Ziel, falls es eins gibt.
+pub fn status(app: &AppHandle<impl Runtime>, client: Option<&WebDavClient>) -> Status {
+    let mut status = Status::default();
+    if let Some(url) = client.map(WebDavClient::e2ee_marker_url) {
+        status.blocked = sync_engine::blocked_why(app, &url);
+        status.encrypted = sync_engine::encrypts(app, &url);
+        if status.encrypted {
+            status.undecryptable = sync_engine::undecryptable(app).len();
+        }
     }
+    // Der Halt beim Ausschalten gilt nur für dieses Ziel, und eine Sperre ist wichtiger.
+    let halted = |p: &Progress| !p.off || (status.encrypted && status.blocked.is_none());
+    status.migration = e2ee_migration::progress(app).filter(halted);
+    if status.migration.as_ref().is_some_and(|p| !p.off) {
+        status.blocked = AppError::E2eeMigrating.e2ee_why().map(str::to_string);
+    }
+    status
 }

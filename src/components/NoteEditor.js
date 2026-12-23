@@ -1,16 +1,16 @@
 import { undo as cmUndo } from '@codemirror/commands';
-import { markdown } from '@codemirror/lang-markdown';
+import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { EditorState } from '@codemirror/state';
-import { EditorView } from '@codemirror/view';
+import { EditorView, keymap } from '@codemirror/view';
 import { writeHtml, writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { open } from '@tauri-apps/plugin-dialog';
 import { basicSetup } from 'codemirror';
 import DOMPurify from 'dompurify';
 import { Marked } from 'marked';
 import { dialogService } from '../services/DialogService.js';
-import noteService from '../services/noteService.js';
-import { assetUrl, attachImage, exportToCalendar, getAssetDataUrl } from '../services/tauri.js';
-import { colorPicker } from '../utils/ColorPicker.js';
+import noteService, { editedAt } from '../services/noteService.js';
+import { assetUrl, attachImage, exportToCalendar, getAssetDataUrl, getServerVersion } from '../services/tauri.js';
+import { pickColor } from '../utils/ColorPicker.js';
 import { buildCalendarPayload, buildCalendarPayloadForItem } from '../utils/calendarExport.js';
 import {
   byOrder,
@@ -27,6 +27,9 @@ import {
   toggle,
   withoutBlank,
 } from '../utils/checklistNesting.js';
+import { errorText } from '../utils/errorText.js';
+import { pickFolder } from '../utils/folderMenu.js';
+import { icon } from '../utils/icons.js';
 import { computeImageRewrite, parseImageAlt } from '../utils/imageAltTokens.js';
 import { markdownHighlightExtensions } from '../utils/markdownHighlight.js';
 import { tolerantTables } from '../utils/markdownTable.js';
@@ -35,7 +38,6 @@ import {
   applyChecklist,
   applyCode,
   applyHeading,
-  applyHR,
   applyImage,
   applyItalic,
   applyLink,
@@ -43,10 +45,12 @@ import {
   applyStrikethrough,
   applyTable,
 } from '../utils/markdownToolbar.js';
-import { getColorPair } from '../utils/noteColors.js';
+import { onRightClick, openMenu } from '../utils/menu.js';
+import { tint } from '../utils/noteColors.js';
 import { collectAssetNames, markdownToShareHtml, noteToMarkdown, noteToPlainText } from '../utils/noteShare.js';
+import { noteStats } from '../utils/noteStats.js';
 import { UndoStack } from '../utils/UndoStack.js';
-import { imageActionsMenu } from './ImageActionsMenu.js';
+import { showImageMenu } from './ImageActionsMenu.js';
 import { imageViewerDialog } from './ImageViewerDialog.js';
 
 /** Autosave debounce delay in milliseconds (matches Android app: 3 seconds) */
@@ -67,6 +71,82 @@ function assetNameFrom(href) {
 function escapeAttr(str) {
   return String(str).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
+
+/** Knöpfe der Leiste: #md-btn-<Name>. */
+const FORMATS = {
+  bold: applyBold,
+  italic: applyItalic,
+  strikethrough: applyStrikethrough,
+  heading: applyHeading,
+  code: applyCode,
+  link: applyLink,
+  list: applyList,
+  checklist: applyChecklist,
+  table: applyTable,
+};
+
+const format = (apply) => (view) => {
+  apply(view);
+  return true;
+};
+const nothing = () => true;
+
+/**
+ * Kürzel im Text, sie gehen denen von basicSetup vor. Strg+I markierte dort erst den ganzen Absatz, und
+ * Strg+F, F3, Strg+G, Strg+Alt+G und Strg+Umschalt+M öffneten Leisten von CodeMirror in der Notiz.
+ */
+const TEXT_KEYS = keymap.of([
+  { key: 'Mod-b', run: format(applyBold) },
+  { key: 'Mod-i', run: format(applyItalic) },
+  ...['Mod-f', 'F3', 'Mod-g', 'Mod-Alt-g', 'Mod-Shift-m'].map((key) => ({ key, run: nothing, shift: nothing })),
+]);
+
+/** Hinweise über dem Titel: [Überschrift, Erklärung, Knöpfe als [Wahl, Text], der erste ist der sichere]. */
+const NOTICES = {
+  failed: ['This note could not be saved', 'Your text stays open here, nothing is lost.', [['retry', 'Try again']]],
+  deleted: [
+    'Deleted on another device',
+    'The note is gone from the server but still on this computer.',
+    [
+      ['keep', 'Keep note'],
+      ['discard', 'Delete here too'],
+    ],
+  ],
+  conflict: [
+    'Changed on another device',
+    'This note was edited here and somewhere else. Pick the version to keep. Until then it is not synced.',
+    [
+      ['keep_mine', 'Keep mine'],
+      ['use_server', 'Use server version'],
+      ['compare', 'Compare'],
+    ],
+  ],
+};
+
+const SORT_OPTIONS = [
+  ['MANUAL', 'Manual (drag and drop)'],
+  ['UNCHECKED_FIRST', 'Open first'],
+  ['UNCHECKED_FIRST_ALPHABETICAL', 'Open first, A to Z'],
+  ['CHECKED_FIRST', 'Done first'],
+  ['ALPHABETICAL_ASC', 'A to Z'],
+  ['ALPHABETICAL_DESC', 'Z to A'],
+];
+
+const isReadOnly = (note) => !!(note.trashedAt || note.archivedAt);
+
+/** Steht in beiden dasselbe? Dann muss der Editor nicht neu laden und Cursor und Verlauf bleiben. */
+const sameContent = (a, b) => {
+  const key = (n) => [
+    n.title,
+    n.content,
+    n.checklistSortOption,
+    // Der gerade angelegte leere Eintrag wird nie gespeichert und zählt nicht
+    byOrder(n.checklistItems ?? [])
+      .filter((i) => i.text.trim())
+      .map((i) => [i.id, i.text, i.isChecked, i.indentationLevel ?? 0]),
+  ];
+  return JSON.stringify(key(a)) === JSON.stringify(key(b));
+};
 
 /** Ordinal counter for `.md-img` renders, reset per `updatePreview()` call — see the `ponytail:`
  *  note in imageAltTokens.js: it drifts from IMAGE_REGEX's raw-match count inside code fences,
@@ -98,6 +178,18 @@ const previewMarked = new Marked(tolerantTables).use({
   },
 });
 
+/** Für Vorschau und Druck: Erledigtes durchstreichen, die Unteraufgaben nicht. */
+function strikeDone(root) {
+  for (const box of root.querySelectorAll('li > input, li > p > input')) {
+    // marked setzt ein Leerzeichen hinter das Kästchen, den Abstand macht das CSS
+    if (box.nextSibling?.nodeType === Node.TEXT_NODE) box.nextSibling.data = box.nextSibling.data.trimStart();
+    if (!box.checked) continue;
+    const done = document.createElement('s');
+    while (box.nextSibling && !/^(UL|OL|P)$/.test(box.nextSibling.nodeName)) done.append(box.nextSibling);
+    box.after(done);
+  }
+}
+
 /**
  * Note Editor Component
  */
@@ -107,37 +199,29 @@ export class NoteEditor {
     this.editorDiv = document.getElementById('editor');
     this.previewDiv = document.getElementById('preview');
     this.titleInput = document.getElementById('note-title');
-    this.syncStatus = document.getElementById('sync-status');
-    this.deleteBtn = document.getElementById('delete-note-btn');
+    this.metaEl = document.getElementById('note-meta');
+    this.noticeEl = document.getElementById('note-notice');
+    this.bar = this.container?.querySelector('.editor-bar');
     this.menuBtn = document.getElementById('note-menu-btn');
     this.previewToggleBtn = document.getElementById('preview-toggle-btn');
-    this.sortBtn = document.getElementById('checklist-sort-btn');
     this.checklistContainer = document.getElementById('checklist-container');
     this.placeholderDiv = document.getElementById('no-note-selected');
-
     this.undoBtn = document.getElementById('undo-btn');
-    this.addItemHeaderBtn = document.getElementById('add-checklist-item-btn');
     this.colorBtn = document.getElementById('note-color-btn');
-
+    this.restoreBtn = document.getElementById('restore-btn');
     this.mdToolbar = document.getElementById('markdown-toolbar');
-    this.mdBtnBold = document.getElementById('md-btn-bold');
-    this.mdBtnItalic = document.getElementById('md-btn-italic');
-    this.mdBtnStrikethrough = document.getElementById('md-btn-strikethrough');
-    this.mdBtnHeading = document.getElementById('md-btn-heading');
-    this.mdBtnCode = document.getElementById('md-btn-code');
-    this.mdBtnLink = document.getElementById('md-btn-link');
-    this.mdBtnImage = document.getElementById('md-btn-image');
-    this.mdBtnList = document.getElementById('md-btn-list');
-    this.mdBtnChecklist = document.getElementById('md-btn-checklist');
-    this.mdBtnHr = document.getElementById('md-btn-hr');
-    this.mdBtnTable = document.getElementById('md-btn-table');
 
     this.editorView = null;
     this.currentNote = null;
     this.saveTimeout = null;
     this.autosave = true;
-    this.onDeleteCallback = null;
+    this.onCloseCallback = null;
     this.showPreview = false;
+    // Archiv und Papierkorb: ansehen und zurückholen, nicht bearbeiten
+    this.readOnly = false;
+    // Während die Notiz offen war, wurde sie anderswo gelöscht
+    this._deleted = false;
+    this._saveError = null;
 
     // Undo/Redo stack (used for checklist notes and title changes)
     this._undoStack = new UndoStack(50);
@@ -166,64 +250,73 @@ export class NoteEditor {
   init() {
     // Title input handler
     this.titleInput.addEventListener('input', () => {
-      if (this.currentNote) {
-        this.currentNote.title = this.titleInput.value;
-        this._schedulePushSnapshot();
-        this._scheduleLocalUpdate();
-        this.scheduleSave();
+      if (!this.currentNote) return;
+      // Der Titel bricht um, hat aber nur eine Zeile: eingefügte Umbrüche werden Leerzeichen
+      if (this.titleInput.value.includes('\n')) {
+        const caret = this.titleInput.selectionStart;
+        this.titleInput.value = this.titleInput.value.replaceAll('\n', ' ');
+        this.titleInput.setSelectionRange(caret, caret);
       }
+      this.currentNote.title = this.titleInput.value;
+      this._fitTextareas([this.titleInput]);
+      this._schedulePushSnapshot();
+      this._scheduleLocalUpdate();
+      this.scheduleSave();
     });
 
     // F1: Enter im Title → Fokus auf Content / erstes Checklist-Item
     this.titleInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        if (this.currentNote?.noteType === 'CHECKLIST') {
-          const firstItem = this.checklistContainer.querySelector('.checklist-item-text');
-          firstItem?.focus();
-        } else if (this.editorView) {
-          this.editorView.focus();
-        }
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      // Strg+Enter legt einen Eintrag an, siehe unten
+      if (e.ctrlKey || e.metaKey) return;
+      if (this.currentNote?.noteType === 'CHECKLIST') {
+        const firstItem = this.checklistContainer.querySelector('.checklist-item-text');
+        if (firstItem) firstItem.focus();
+        else this.addChecklistItem();
+      } else if (!this.showPreview) {
+        this.editorView?.focus();
       }
     });
 
-    // Delete button
-    this.deleteBtn.addEventListener('click', () => this.handleDelete());
-
-    // ⋮ overflow menu (share / copy-text / calendar / archive)
     this.menuBtn?.addEventListener('click', () => this.showNoteMenu());
-
-    // Preview toggle
+    this.restoreBtn?.addEventListener('click', () => this.handleRestore());
     this.previewToggleBtn.addEventListener('click', () => this.togglePreview());
+    this.noticeEl?.addEventListener('click', (e) => {
+      const choice = e.target.closest('[data-choice]')?.dataset.choice;
+      if (choice) this._decide(choice);
+    });
 
-    // Preview images: left-click opens the fullscreen viewer, right-click opens the
-    // alignment/size/alt/info menu. Both delegate off `.md-img` (missing-asset placeholders
-    // are plain divs, not images, so they're naturally excluded).
+    // Preview images: left-click opens the viewer, right-click opens the size/position/description
+    // menu. Both delegate off `.md-img` (missing-asset placeholders are plain divs, not images, so
+    // they're naturally excluded).
     this.previewDiv.addEventListener('click', (e) => {
       const img = e.target.closest('.md-img');
       if (!img) return;
       // A drag-select that ends on top of an image must not open the viewer — that would
       // destroy the just-made selection before the user can Ctrl+C it.
       if (!window.getSelection()?.isCollapsed) return;
-      imageViewerDialog.show(img.dataset.asset);
+      imageViewerDialog.show(img.dataset.asset, img.alt);
+    });
+
+    this.previewDiv.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || !e.target.matches('.md-img')) return;
+      e.preventDefault();
+      imageViewerDialog.show(e.target.dataset.asset, e.target.alt);
     });
 
     this.previewDiv.addEventListener('contextmenu', (e) => {
       const img = e.target.closest('.md-img');
       if (!img) return;
-      e.preventDefault();
-      imageActionsMenu.show(
-        e.clientX,
-        e.clientY,
-        {
-          assetName: img.dataset.asset,
-          sizePercent: Number(img.dataset.size),
-          align: img.dataset.align,
-          cleanAlt: img.alt,
-          ordinal: Number(img.dataset.ordinal),
-        },
-        (newState) => this._applyImageRewrite(newState),
-      );
+      const image = {
+        assetName: img.dataset.asset,
+        sizePercent: Number(img.dataset.size),
+        align: img.dataset.align,
+        cleanAlt: img.alt,
+        ordinal: Number(img.dataset.ordinal),
+      };
+      const onChange = this.readOnly ? null : (state) => this._applyImageRewrite(state);
+      onRightClick(e, (point) => showImageMenu(img, image, onChange, point));
     });
 
     // Selection-copy: rewrite `.md-img` sources from `snasset:` (app-only) to the warm data-URL
@@ -258,62 +351,34 @@ export class NoteEditor {
       e.preventDefault();
     });
 
-    // F2: Sort button with dropdown
-    this.sortBtn.addEventListener('click', () => this.showSortMenu());
+    // Breite oder Schriftgröße geändert (Fenster, Seitenleiste, Sichtbarwerden): Zeilen brechen anders um
+    let size = '';
+    new ResizeObserver(([{ contentRect }]) => {
+      const now = `${Math.round(contentRect.width)}/${Math.round(contentRect.height)}`;
+      if (now === size || !contentRect.width) return;
+      size = now;
+      this._fitTextareas([this.titleInput, ...this.checklistContainer.querySelectorAll('.checklist-item-text')]);
+    }).observe(this.metaEl);
 
-    // Breite geändert (Fenster, Seitenleiste, Sichtbarwerden): Zeilen brechen anders um
-    let checklistWidth = 0;
-    new ResizeObserver(([entry]) => {
-      const width = Math.round(entry.contentRect.width);
-      if (width === checklistWidth) return;
-      checklistWidth = width;
-      this._fitTextareas([...this.checklistContainer.querySelectorAll('.checklist-item-text')]);
-    }).observe(this.checklistContainer);
-
-    // Undo button
     this.undoBtn.addEventListener('click', () => this._handleUndo());
-
-    // Header add-item button (checklist only)
-    this.addItemHeaderBtn.addEventListener('click', () => this.addChecklistItem());
 
     // Color button
     this.colorBtn?.addEventListener('click', () => {
       if (!this.currentNote) return;
-      colorPicker.show(this.colorBtn, this.currentNote.color ?? null, async (color) => {
+      pickColor(this.colorBtn, this.currentNote.color, async (color) => {
         this.currentNote.color = color;
         this._markDirty();
-        this._updateColorBtn();
-        this.updateSyncStatus('Saving...');
-        await this.save();
+        this._updateColor();
+        await this.flush();
       });
     });
 
-    // Markdown toolbar button listeners
-    this.mdBtnBold?.addEventListener('click', () => this._mdFormat('bold'));
-    this.mdBtnItalic?.addEventListener('click', () => this._mdFormat('italic'));
-    this.mdBtnStrikethrough?.addEventListener('click', () => this._mdFormat('strikethrough'));
-    this.mdBtnHeading?.addEventListener('click', () => this._mdFormat('heading'));
-    this.mdBtnCode?.addEventListener('click', () => this._mdFormat('code'));
-    this.mdBtnLink?.addEventListener('click', () => this._mdFormat('link'));
-    this.mdBtnImage?.addEventListener('click', () => this._insertImage());
-    this.mdBtnList?.addEventListener('click', () => this._mdFormat('list'));
-    this.mdBtnChecklist?.addEventListener('click', () => this._mdFormat('checklist'));
-    this.mdBtnHr?.addEventListener('click', () => this._mdFormat('hr'));
-    this.mdBtnTable?.addEventListener('click', () => this._mdFormat('table'));
+    for (const [name, apply] of Object.entries(FORMATS)) {
+      document.getElementById(`md-btn-${name}`)?.addEventListener('click', () => this._format(apply));
+    }
+    document.getElementById('md-btn-image')?.addEventListener('click', () => this._insertImage());
 
-    // Ctrl+B / Ctrl+I shortcuts for bold and italic (text notes only)
-    document.addEventListener('keydown', (e) => {
-      if (!this.currentNote || this.currentNote.noteType !== 'TEXT') return;
-      if (!(e.ctrlKey || e.metaKey)) return;
-      if (e.key === 'b') {
-        e.preventDefault();
-        this._mdFormat('bold');
-      }
-      if (e.key === 'i') {
-        e.preventDefault();
-        this._mdFormat('italic');
-      }
-    });
+    setInterval(() => this._updateMeta(), 60000);
 
     // Ctrl+Z / Ctrl+Shift+Z keyboard shortcut
     document.addEventListener('keydown', (e) => {
@@ -321,6 +386,8 @@ export class NoteEditor {
       if (e.key === 'z' && !e.shiftKey) {
         // Only intercept when a note is loaded
         if (!this.currentNote) return;
+        // Im Suchfeld gilt es dem Suchtext, und hinter den Einstellungen ist die Notiz nicht zu sehen
+        if (e.target.closest?.('.sidebar') || document.querySelector('.show-settings')) return;
         if (this.currentNote.noteType === 'CHECKLIST') {
           e.preventDefault();
           this._handleUndo();
@@ -336,40 +403,8 @@ export class NoteEditor {
     });
   }
 
-  _mdFormat(action) {
-    if (!this.editorView) return;
-    switch (action) {
-      case 'bold':
-        applyBold(this.editorView);
-        break;
-      case 'italic':
-        applyItalic(this.editorView);
-        break;
-      case 'strikethrough':
-        applyStrikethrough(this.editorView);
-        break;
-      case 'heading':
-        applyHeading(this.editorView);
-        break;
-      case 'code':
-        applyCode(this.editorView);
-        break;
-      case 'link':
-        applyLink(this.editorView);
-        break;
-      case 'list':
-        applyList(this.editorView);
-        break;
-      case 'checklist':
-        applyChecklist(this.editorView);
-        break;
-      case 'hr':
-        applyHR(this.editorView);
-        break;
-      case 'table':
-        applyTable(this.editorView);
-        break;
-    }
+  _format(apply) {
+    if (this.editorView && !this.showPreview) apply(this.editorView);
   }
 
   /** Opens a native file picker, processes the chosen image, and inserts it at the cursor. */
@@ -385,7 +420,7 @@ export class NoteEditor {
       applyImage(this.editorView, `.assets/${name}`, this.defaultImageSizePercent);
     } catch (error) {
       console.error('Failed to insert image:', error);
-      await dialogService.error({ title: 'Insert Image', message: error.message || String(error) });
+      await dialogService.error({ title: 'Image not inserted', message: error.message || String(error) });
     }
   }
 
@@ -394,26 +429,21 @@ export class NoteEditor {
       this.editorView.destroy();
     }
 
-    // ponytail: EditorView.theme() wins over basicSetup's baseTheme (same scoping class)
-    const gutterTheme = EditorView.theme({
-      '.cm-gutters': {
-        backgroundColor: 'var(--color-bg-elevated)',
-        borderRight: '1px solid var(--color-border)',
-        color: 'var(--color-muted)',
-      },
-      '.cm-activeLineGutter': {
-        backgroundColor: 'color-mix(in srgb, var(--color-fg) 5%, transparent)',
-      },
-    });
-
     const startState = EditorState.create({
       doc: this.currentNote?.content || '',
       extensions: [
+        TEXT_KEYS,
         basicSetup,
-        gutterTheme,
-        markdown(),
+        // Mit Tabellen, Aufgaben und Durchgestrichenem, wie die Vorschau
+        markdown({ base: markdownLanguage }),
         ...markdownHighlightExtensions,
         EditorView.lineWrapping,
+        EditorView.contentAttributes.of({ 'aria-label': 'Note text' }),
+        // Leiste und Hinweis liegen über dem Text, der darunter durchscrollt
+        EditorView.scrollMargins.of(() => ({
+          top: this.bar.offsetHeight + 6 + this.noticeEl.offsetHeight,
+          bottom: 48,
+        })),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && this.currentNote) {
             this.currentNote.content = update.state.doc.toString();
@@ -423,10 +453,6 @@ export class NoteEditor {
               if (this._previewTimer) clearTimeout(this._previewTimer);
               this._previewTimer = setTimeout(() => this.updatePreview(), 200);
             }
-          }
-          // Keep undo-button state in sync with CodeMirror's own history
-          if (update.docChanged || update.selectionSet) {
-            this._updateUndoButton();
           }
         }),
       ],
@@ -440,40 +466,68 @@ export class NoteEditor {
 
   togglePreview() {
     this.showPreview = !this.showPreview;
+    if (this.showPreview) this.updatePreview();
+    this._updateView();
+    if (!this.showPreview) this.editorView?.focus();
+  }
 
-    if (this.showPreview) {
-      this.editorDiv.classList.add('hidden');
-      this.previewDiv.classList.remove('hidden');
-      this.previewToggleBtn.classList.add('active');
-      this.mdToolbar?.classList.add('hidden');
-      this.updatePreview();
-    } else {
-      this.previewDiv.classList.add('hidden');
-      this.editorDiv.classList.remove('hidden');
-      this.previewToggleBtn.classList.remove('active');
-      this.mdToolbar?.classList.remove('hidden');
+  /** Eintragsliste, Textfeld oder Vorschau, und dazu die passenden Knöpfe in der Leiste. */
+  _updateView() {
+    const { noteType, trashedAt } = this.currentNote;
+    const list = noteType === 'CHECKLIST';
+    const editing = !list && !this.showPreview;
+    this.checklistContainer.classList.toggle('hidden', !list);
+    this.previewDiv.classList.toggle('hidden', list || !this.showPreview);
+    this.editorDiv.classList.toggle('hidden', !editing);
+    this.mdToolbar?.classList.toggle('hidden', !editing);
+
+    this.previewToggleBtn.hidden = list || this.readOnly;
+    const label = this.showPreview ? 'Edit' : 'Preview';
+    this.previewToggleBtn.innerHTML = icon(this.showPreview ? 'pen' : 'eye');
+    this.previewToggleBtn.title = label;
+    this.previewToggleBtn.setAttribute('aria-label', label);
+
+    this.titleInput.readOnly = this.readOnly;
+    if (this.colorBtn) this.colorBtn.hidden = this.readOnly;
+    if (this.menuBtn) this.menuBtn.hidden = this.readOnly;
+    if (this.restoreBtn) {
+      this.restoreBtn.hidden = !this.readOnly;
+      this.restoreBtn.textContent = trashedAt ? 'Restore' : 'Unarchive';
     }
+    this._updateUndoButton();
   }
 
   /** Renders the preview synchronously — text and images appear together, no IPC round-trip.
    *  Images load natively through the `snasset:` custom protocol (parallel, cached by the
    *  webview) after the sanitized HTML is in the DOM; see previewMarked's image renderer. */
   updatePreview() {
-    const note = this.currentNote;
-    if (!note?.content) {
-      this.previewDiv.innerHTML = '<div class="empty-placeholder">No content to preview</div>';
-      return;
-    }
-
     previewImgOrdinal = 0;
-    const html = previewMarked.parse(note.content);
+    const html = previewMarked.parse(this.currentNote?.content ?? '');
+    // Bilder laden erst nach dem Einsetzen: bis dahin die Höhe halten, sonst springt die Ansicht
+    this.previewDiv.style.minHeight = `${this.previewDiv.offsetHeight}px`;
     this.previewDiv.innerHTML = DOMPurify.sanitize(html);
 
-    this.previewDiv.querySelectorAll('img[data-asset]').forEach((img) => {
-      img.addEventListener('error', () => this._showMissingAssetPlaceholder(img), { once: true });
-      img.src = assetUrl(img.dataset.asset);
+    const loading = [...this.previewDiv.querySelectorAll('img[data-asset]')].map(
+      (img) =>
+        new Promise((done) => {
+          img.addEventListener('load', done, { once: true });
+          img.addEventListener(
+            'error',
+            () => {
+              this._showMissingAssetPlaceholder(img);
+              done();
+            },
+            { once: true },
+          );
+          img.tabIndex = 0;
+          img.src = assetUrl(img.dataset.asset);
+        }),
+    );
+    Promise.all(loading).then(() => {
+      this.previewDiv.style.minHeight = '';
     });
 
+    strikeDone(this.previewDiv);
     this._warmAssetDataUrls();
   }
 
@@ -532,47 +586,39 @@ export class NoteEditor {
     const sortOption = this.currentNote.checklistSortOption || 'UNCHECKED_FIRST';
     const items = this.sortChecklistItems(this.currentNote.checklistItems, sortOption);
 
-    // F2: Separator-Position berechnen
-    // Unterpunkte: der Abschnitt einer Zeile ist der Zustand ihres Oberpunkts; abgehakte Unterpunkte
-    // offener Oberpunkte stehen über dem Trenner (Android-Parität, ChecklistNesting.openRowCount).
-    const uncheckedCount = openRowCount(items);
-    const checkedCount = items.length - uncheckedCount;
-    let separatorIndex = -1;
-
-    // Separator only makes sense when BOTH groups exist
-    if (checkedCount > 0 && uncheckedCount > 0) {
-      if (
-        sortOption === 'UNCHECKED_FIRST' ||
-        sortOption === 'UNCHECKED_FIRST_ALPHABETICAL' ||
-        sortOption === 'MANUAL'
-      ) {
-        separatorIndex = uncheckedCount;
-      } else if (sortOption === 'CHECKED_FIRST') {
-        separatorIndex = checkedCount;
-      }
-    }
-
     const box = this.checklistContainer;
     const active = document.activeElement;
     const existing = new Map([...box.querySelectorAll('.checklist-item')].map((el) => [el.dataset.itemId, el]));
-    box.querySelector('.checklist-separator')?.remove();
-    const next = [];
     const toFit = [];
-    items.forEach((item, index) => {
-      if (index === separatorIndex) next.push(this._fromHtml(this.renderSeparator(checkedCount)));
+    const rows = items.map((item) => {
       let row = existing.get(item.id);
       existing.delete(item.id);
       if (!row) {
         row = this._fromHtml(this.renderChecklistItem(item));
-        this._bindChecklistRow(row, item.id);
+        if (!this.readOnly) this._bindChecklistRow(row, item.id);
         toFit.push(row);
       } else if (this._syncRow(row, item)) {
         toFit.push(row);
       }
-      next.push(row);
+      return row;
     });
-    next.push(box.querySelector('#add-checklist-item') ?? this._createAddItemButton());
     for (const row of existing.values()) row.remove();
+    for (const heading of box.querySelectorAll('.checklist-heading')) heading.remove();
+
+    // Unterpunkte: der Abschnitt einer Zeile ist der Zustand ihres Oberpunkts; abgehakte Unterpunkte
+    // offener Oberpunkte stehen über dem Trenner (Android-Parität, ChecklistNesting.openRowCount).
+    const open = openRowCount(items);
+    const done = items.length - open;
+    const heading = (text) => this._fromHtml(`<h2 class="checklist-heading">${text}</h2>`);
+    const add = this.readOnly ? [] : [box.querySelector('#add-checklist-item') ?? this._createAddItemButton()];
+    const doneHeading = done > 0 ? [heading(`${done} done`)] : [];
+    let next = [...rows, ...add];
+    if (['MANUAL', 'UNCHECKED_FIRST', 'UNCHECKED_FIRST_ALPHABETICAL'].includes(sortOption)) {
+      next = [...rows.slice(0, open), ...add, ...doneHeading, ...rows.slice(open)];
+    } else if (sortOption === 'CHECKED_FIRST') {
+      const openHeading = done > 0 && open > 0 ? [heading(`${open} open`)] : [];
+      next = [...doneHeading, ...rows.slice(0, done), ...openHeading, ...rows.slice(done), ...add];
+    }
 
     let at = box.firstElementChild;
     for (const el of next) {
@@ -591,7 +637,9 @@ export class NoteEditor {
   }
 
   _createAddItemButton() {
-    const btn = this._fromHtml('<button class="checklist-add-btn" id="add-checklist-item">+ Add Item</button>');
+    const btn = this._fromHtml(
+      `<button class="checklist-add-btn" id="add-checklist-item" type="button">${icon('plus', 19)}Add item</button>`,
+    );
     btn.addEventListener('click', () => this.addChecklistItem());
     return btn;
   }
@@ -599,7 +647,6 @@ export class NoteEditor {
   /** Bestehende Zeile an `item` angleichen. true, wenn sich ihre Höhe geändert haben kann. */
   _syncRow(row, item) {
     const text = row.querySelector('.checklist-item-text');
-    const empty = item.text.trim() === '';
     const child = (item.indentationLevel ?? 0) > 0;
     // Ein Textfeld speichert Zeilenumbrüche als \n: ohne Angleichen wäre der Wert immer "anders"
     const value = item.text.replace(/\r\n?/g, '\n');
@@ -607,10 +654,7 @@ export class NoteEditor {
     if (text.value !== value) text.value = value;
     row.classList.toggle('checked', item.isChecked);
     row.classList.toggle('checklist-item-child', child);
-    row.classList.toggle('checklist-item-empty', empty);
     row.querySelector('input[type="checkbox"]').checked = item.isChecked;
-    row.querySelector('.checklist-item-calendar').disabled = empty;
-    row.querySelector('.checklist-item-unsaved-hint').hidden = !empty;
     return resize;
   }
 
@@ -630,7 +674,7 @@ export class NoteEditor {
   }
 
   addChecklistItem(afterItemId = null) {
-    if (!this.currentNote || this.currentNote.noteType !== 'CHECKLIST') return null;
+    if (!this.currentNote || this.currentNote.noteType !== 'CHECKLIST' || this.readOnly) return null;
 
     // Unterpunkte: in Strukturreihenfolge arbeiten (Gruppen ergeben sich aus der Position)
     const items = byOrder(this.currentNote.checklistItems);
@@ -662,20 +706,10 @@ export class NoteEditor {
     this.renderChecklist();
     this.scheduleSave();
 
-    const el = this.checklistContainer.querySelector(
-      `.checklist-item[data-item-id="${newItem.id}"] .checklist-item-text`,
-    );
-    if (el) {
-      el.focus();
-      requestAnimationFrame(() => {
-        const item = el.closest('.checklist-item');
-        if (!item) return;
-        const containerRect = this.checklistContainer.getBoundingClientRect();
-        const itemRect = item.getBoundingClientRect();
-        const gap = containerRect.bottom - itemRect.bottom;
-        if (gap < 48) this.checklistContainer.scrollTop += 48 - gap;
-      });
-    }
+    const row = this.checklistContainer.querySelector(`.checklist-item[data-item-id="${newItem.id}"]`);
+    row?.querySelector('.checklist-item-text').focus({ preventScroll: true });
+    // Abstand zur Leiste und zum unteren Rand: scroll-padding in styles.css
+    row?.scrollIntoView?.({ block: 'nearest' });
     return newItem;
   }
 
@@ -692,18 +726,6 @@ export class NoteEditor {
         }
       });
     }
-  }
-
-  // F2: Render separator between checked/unchecked groups
-  renderSeparator(checkedCount) {
-    const label = checkedCount === 1 ? '1 completed' : `${checkedCount} completed`;
-    return `
-      <div class="checklist-separator" data-separator="true">
-        <div class="checklist-separator-line"></div>
-        <span class="checklist-separator-text">${label}</span>
-        <div class="checklist-separator-line"></div>
-      </div>
-    `;
   }
 
   // F2: Listener einer Zeile, einmal beim Anlegen. Der Eintrag wird bei jedem Ereignis über die ID
@@ -733,8 +755,6 @@ export class NoteEditor {
       this._schedulePushSnapshot();
       this._scheduleLocalUpdate();
       this.scheduleSave();
-      // F3: Leer-Status (Hinweis, Kalender) und Höhe nachziehen
-      this._syncRow(el, item);
       this._fitTextareas([textInput]);
     });
 
@@ -787,7 +807,9 @@ export class NoteEditor {
     });
 
     // Delete button
-    el.querySelector('.checklist-item-delete').addEventListener('click', () => {
+    el.querySelector('.checklist-item-delete').addEventListener('click', (e) => {
+      const rows = [...this.checklistContainer.querySelectorAll('.checklist-item')];
+      const at = rows.indexOf(el);
       this._pushSnapshot();
       // Unterpunkte eines gelöschten Oberpunkts werden Oberpunkte
       this.currentNote.checklistItems = remove(byOrder(this.currentNote.checklistItems), id);
@@ -795,27 +817,26 @@ export class NoteEditor {
       this._pushSnapshot();
       this.renderChecklist();
       this.scheduleSave();
+      // Mit der Tastatur entfernt (detail 0): weiter beim Nachbarn, der Knopf mit dem Fokus ist weg
+      const next = (rows[at + 1] ?? rows[at - 1])?.querySelector('.checklist-item-delete');
+      if (e.detail === 0) (next ?? this.checklistContainer.querySelector('#add-checklist-item')).focus();
     });
 
     // Add to calendar
     el.querySelector('.checklist-item-calendar').addEventListener('click', async () => {
       const item = find();
-      if (!item) return;
+      if (!item?.text.trim()) return;
       const payload = buildCalendarPayloadForItem(item, this.currentNote.title);
       try {
         await exportToCalendar(payload.title, payload.description);
       } catch (error) {
         console.error('Failed to export item to calendar:', error);
-        await dialogService.error({ title: 'Calendar', message: error.message || String(error) });
+        await dialogService.error({ title: 'Not added to the calendar', message: error.message || String(error) });
       }
     });
 
     // F2: Drag-and-Drop via drag handle
     this.setupDragAndDrop(el.querySelector('.checklist-drag-handle'), el);
-
-    // v0.3.1: Scroll event for gradient visibility
-    const scrollContainer = el.querySelector('.checklist-item-scroll');
-    scrollContainer.addEventListener('scroll', () => this.updateScrollGradients(scrollContainer));
   }
 
   // F2: Drag-and-Drop setup for a checklist item
@@ -825,6 +846,7 @@ export class NoteEditor {
       if (e.button !== 0) return;
       e.preventDefault();
       const container = this.checklistContainer;
+      const scroller = this.container;
       const sortOption = this.currentNote.checklistSortOption || 'UNCHECKED_FIRST';
       const sortedItems = this.sortChecklistItems(this.currentNote.checklistItems, sortOption);
       const allItems = Array.from(container.querySelectorAll('.checklist-item'));
@@ -836,24 +858,23 @@ export class NoteEditor {
       moving.forEach((el) => {
         el.classList.add('dragging');
       });
+      // Nur beim Ziehen gleiten die anderen Zeilen: nach dem Loslassen stehen sie schon richtig
+      container.classList.add('sorting');
       let currentIndex = dragIndex;
 
       const startY = e.clientY;
       let lastY = e.clientY;
-      const initialScrollTop = container.scrollTop;
-      const maxScrollTop = container.scrollHeight - container.clientHeight;
-      // Platz, den die gezogenen Zeilen samt Abstand freimachen
-      const blockHeight =
-        moving.at(-1).getBoundingClientRect().bottom -
-        dragItem.getBoundingClientRect().top +
-        parseFloat(getComputedStyle(dragItem).marginBottom);
+      const initialScrollTop = scroller.scrollTop;
+      const maxScrollTop = scroller.scrollHeight - scroller.clientHeight;
+      // Platz, den die gezogenen Zeilen freimachen
+      const blockHeight = moving.at(-1).getBoundingClientRect().bottom - dragItem.getBoundingClientRect().top;
       // Cache initial item center positions for separator-aware calculation
       const itemCenters = allItems.map((el) => {
         const rect = el.getBoundingClientRect();
         return rect.top + rect.height / 2;
       });
       // Cache container rect once — it doesn't change during a drag
-      const containerRect = container.getBoundingClientRect();
+      const containerRect = scroller.getBoundingClientRect();
 
       // Auto-scroll state
       const SCROLL_ZONE = 60;
@@ -870,10 +891,9 @@ export class NoteEditor {
 
       const update = () => {
         // Compensate transform for container scroll so the item follows the mouse
-        const deltaY = lastY - startY + container.scrollTop - initialScrollTop;
+        const deltaY = lastY - startY + scroller.scrollTop - initialScrollTop;
         moving.forEach((el) => {
           el.style.transform = `translateY(${deltaY}px)`;
-          el.style.zIndex = '100';
         });
 
         // Ziel: nächstgelegene Zeilenmitte, die eigenen Unterpunkte zählen nicht als Ziel
@@ -901,12 +921,8 @@ export class NoteEditor {
         }
 
         if (clampedTarget !== currentIndex) {
-          // Visual feedback: shift items AND separator together.
-          // Build a visual slot list (items + separator) in DOM order so the
-          // separator moves with the items that surround it.
-          const allVisual = Array.from(
-            container.querySelectorAll('.checklist-item, .checklist-separator[data-separator]'),
-          );
+          // Visual feedback: headings and the add button shift with the items that surround them.
+          const allVisual = [...container.children];
           const dragVisualIdx = allVisual.indexOf(dragItem);
           const targetVisualIdx = allVisual.indexOf(allItems[clampedTarget]);
           const lo = Math.min(dragVisualIdx, targetVisualIdx);
@@ -925,7 +941,7 @@ export class NoteEditor {
       // zurück. Begrenzt auf die Höhe beim Start: die verschobene Zeile vergrößert die Liste sonst endlos.
       const runScroll = () => {
         if (scrollDir === 0) return;
-        container.scrollTop = Math.max(0, Math.min(maxScrollTop, container.scrollTop + scrollDir * SCROLL_SPEED));
+        scroller.scrollTop = Math.max(0, Math.min(maxScrollTop, scroller.scrollTop + scrollDir * SCROLL_SPEED));
         update();
         scrollRAF = requestAnimationFrame(runScroll);
       };
@@ -962,11 +978,9 @@ export class NoteEditor {
         if (scrollRAF) cancelAnimationFrame(scrollRAF);
         scrollDir = 0;
 
-        // Reset visual state (items + separator): die Elemente werden weiterverwendet
-        container.querySelectorAll('.checklist-item, .checklist-separator[data-separator]').forEach((el) => {
-          el.style.transform = '';
-          el.style.zIndex = '';
-        });
+        // Reset visual state: die Elemente werden weiterverwendet
+        container.classList.remove('sorting');
+        for (const el of container.children) el.style.transform = '';
         moving.forEach((el) => {
           el.classList.remove('dragging');
         });
@@ -1001,178 +1015,77 @@ export class NoteEditor {
     });
   }
 
-  // F2: Render checklist item with drag handle
-  // v0.3.1: textarea for word-wrap + scroll gradient container
   renderChecklistItem(item) {
     const checked = item.isChecked ? 'checked' : '';
-    const isEmpty = item.text.trim() === '';
-    const emptyClass = isEmpty ? 'checklist-item-empty' : '';
     // Unterpunkte: eingerückt, Griff rückt mit ein
     const childClass = (item.indentationLevel ?? 0) > 0 ? 'checklist-item-child' : '';
+    const [locked, disabled] = this.readOnly ? ['readonly', 'disabled'] : ['', ''];
     return `
-      <div class="checklist-item ${checked} ${emptyClass} ${childClass}" data-item-id="${item.id}">
-        <span class="checklist-drag-handle" title="Drag to reorder">⋮</span>
-        <input type="checkbox" ${checked} />
-        <div class="checklist-item-text-wrapper">
-          <div class="checklist-item-scroll">
-            <textarea class="checklist-item-text" placeholder="Item..." rows="1">${this.escapeHtml(item.text)}</textarea>
-          </div>
-          <div class="checklist-gradient-top"></div>
-          <div class="checklist-gradient-bottom"></div>
-        </div>
-        <button class="checklist-item-calendar" type="button" title="Add to calendar" ${isEmpty ? 'disabled' : ''}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
-            <line x1="16" y1="2" x2="16" y2="6"></line>
-            <line x1="8" y1="2" x2="8" y2="6"></line>
-            <line x1="3" y1="10" x2="21" y2="10"></line>
-          </svg>
-        </button>
-        <button class="checklist-item-delete" type="button">✕</button>
-        <span class="checklist-item-unsaved-hint" ${isEmpty ? '' : 'hidden'}>not saved</span>
+      <div class="checklist-item ${checked} ${childClass}" data-item-id="${item.id}">
+        <span class="checklist-drag-handle" title="Drag to reorder">${icon('grip', 16)}</span>
+        <input type="checkbox" aria-label="Done" ${checked} ${disabled} />
+        <textarea class="checklist-item-text" placeholder="Empty item" aria-label="Item" rows="1" ${locked}>${this.escapeHtml(item.text)}</textarea>
+        <button class="btn-round checklist-item-calendar" type="button" title="Add to calendar" aria-label="Add to calendar">${icon('clock')}</button>
+        <button class="btn-round checklist-item-delete" type="button" title="Remove item" aria-label="Remove item">${icon('x')}</button>
       </div>
     `;
   }
 
-  // F2: Show sort option menu
   showSortMenu() {
-    // Remove any stale outside-click handler from a previous open/close cycle
-    if (this._sortMenuCloseHandler) {
-      document.removeEventListener('click', this._sortMenuCloseHandler);
-      this._sortMenuCloseHandler = null;
-    }
-
-    const existing = document.querySelector('.sort-menu');
-    if (existing) {
-      existing.remove();
-      return;
-    }
-
-    const currentSort = this.currentNote?.checklistSortOption || 'UNCHECKED_FIRST';
-    const options = [
-      { value: 'MANUAL', label: 'Manual (Drag & Drop)' },
-      { value: 'UNCHECKED_FIRST', label: 'Unchecked First' },
-      { value: 'UNCHECKED_FIRST_ALPHABETICAL', label: 'Unchecked First, A → Z' },
-      { value: 'CHECKED_FIRST', label: 'Checked First' },
-      { value: 'ALPHABETICAL_ASC', label: 'A → Z' },
-      { value: 'ALPHABETICAL_DESC', label: 'Z → A' },
-    ];
-
-    const menu = document.createElement('div');
-    menu.className = 'sort-menu';
-    menu.innerHTML = options
-      .map(
-        (opt) => `
-      <div class="sort-menu-item ${opt.value === currentSort ? 'active' : ''}" data-value="${opt.value}">
-        ${opt.value === currentSort ? '● ' : '○ '}${opt.label}
-      </div>
-    `,
-      )
-      .join('');
-
-    // Position below sort button
-    const rect = this.sortBtn.getBoundingClientRect();
-    menu.style.position = 'fixed';
-    menu.style.top = `${rect.bottom + 4}px`;
-    menu.style.right = `${window.innerWidth - rect.right}px`;
-
-    document.body.appendChild(menu);
-
-    // Click handler
-    menu.addEventListener('click', (e) => {
-      const item = e.target.closest('.sort-menu-item');
-      if (!item) return;
-
-      const value = item.dataset.value;
-      this.currentNote.checklistSortOption = value;
-      this.renderChecklist();
-      this.scheduleSave();
-      menu.remove();
-    });
-
-    // Close on outside click — store handler on the instance so it can be
-    // cleaned up if showSortMenu() is called again before it fires naturally.
-    const closeHandler = (e) => {
-      if (!menu.contains(e.target) && e.target !== this.sortBtn) {
-        menu.remove();
-        document.removeEventListener('click', closeHandler);
-        this._sortMenuCloseHandler = null;
-      }
-    };
-    this._sortMenuCloseHandler = closeHandler;
-    setTimeout(() => document.addEventListener('click', closeHandler), 0);
+    const current = this.currentNote.checklistSortOption || 'UNCHECKED_FIRST';
+    openMenu(
+      this.menuBtn,
+      SORT_OPTIONS.map(([value, label]) => ({
+        label,
+        on: value === current,
+        run: () => {
+          this.currentNote.checklistSortOption = value;
+          this.renderChecklist();
+          this.scheduleSave();
+        },
+      })),
+    );
   }
 
-  /** ⋮ overflow menu: share / copy-as-text / calendar / archive. Rebuilt on every open so the
-   *  archive label always reflects the current note's `archivedAt` — no cached button state. */
   showNoteMenu() {
-    if (this._noteMenuCloseHandler) {
-      document.removeEventListener('click', this._noteMenuCloseHandler);
-      this._noteMenuCloseHandler = null;
+    const note = this.currentNote;
+    if (!note) return;
+    openMenu(this.menuBtn, [
+      {
+        icon: 'pin',
+        label: note.isPinned ? 'Unpin' : 'Pin',
+        run: () => this._change('Not pinned', (id) => noteService.pinNotes([id], !note.isPinned)),
+      },
+      { icon: 'folder', label: 'Move to folder', run: () => this._showFolderMenu() },
+      ...(note.noteType === 'CHECKLIST' ? [{ icon: 'tune', label: 'Sort items', run: () => this.showSortMenu() }] : []),
+      { icon: 'copy', label: 'Copy as text', run: () => this._copyPlainText() },
+      { icon: 'img', label: 'Copy with images', run: () => this._shareNote() },
+      { icon: 'clock', label: 'Add to calendar', run: () => this._handleCalendar() },
+      { icon: 'note', label: 'Print', run: () => this.print() },
+      { icon: 'archive', label: 'Archive', run: () => this.handleArchive() },
+      null,
+      { icon: 'trash', label: 'Move to trash', bad: true, run: () => this.handleDelete() },
+    ]);
+  }
+
+  _showFolderMenu() {
+    pickFolder(this.menuBtn, this.currentNote.folderName ?? null, (name) =>
+      this._change('Not moved', (id) => noteService.moveNotes([id], name)),
+    );
+  }
+
+  /** Änderung, die im Backend an der gespeicherten Notiz passiert. true, wenn sie durch ist. */
+  async _change(title, run) {
+    try {
+      if (!(await this.flush({ force: true }))) return false;
+      await run(this.currentNote.id);
+      await this.refresh();
+      return true;
+    } catch (error) {
+      console.error(`${title}:`, error);
+      await dialogService.error({ title, message: error.message || String(error) });
+      return false;
     }
-
-    const existing = document.querySelector('.note-actions-menu');
-    if (existing) {
-      existing.remove();
-      return;
-    }
-
-    const archived = !!this.currentNote?.archivedAt;
-
-    const menu = document.createElement('div');
-    menu.className = 'sort-menu note-actions-menu';
-    menu.innerHTML = `
-      <div class="sort-menu-item" data-action="share">Copy with images</div>
-      <div class="sort-menu-item" data-action="copy-text">Copy as text</div>
-      <div class="sort-menu-item" data-action="calendar">Add to calendar</div>
-      <div class="sort-menu-item" data-action="print">Print</div>
-      <div class="sort-menu-separator"></div>
-      <div class="sort-menu-item" data-action="archive">${archived ? 'Unarchive' : 'Archive'}</div>
-    `;
-
-    const rect = this.menuBtn.getBoundingClientRect();
-    menu.style.position = 'fixed';
-    menu.style.top = `${rect.bottom + 4}px`;
-    menu.style.right = `${window.innerWidth - rect.right}px`;
-    document.body.appendChild(menu);
-
-    menu.addEventListener('click', (e) => {
-      const item = e.target.closest('.sort-menu-item');
-      if (!item) return;
-      menu.remove();
-      if (this._noteMenuCloseHandler) {
-        document.removeEventListener('click', this._noteMenuCloseHandler);
-        this._noteMenuCloseHandler = null;
-      }
-
-      switch (item.dataset.action) {
-        case 'share':
-          this._shareNote();
-          break;
-        case 'copy-text':
-          this._copyPlainText();
-          break;
-        case 'calendar':
-          this._handleCalendar();
-          break;
-        case 'print':
-          this.print();
-          break;
-        case 'archive':
-          this.handleArchiveToggle();
-          break;
-      }
-    });
-
-    const closeHandler = (e) => {
-      if (!menu.contains(e.target) && e.target !== this.menuBtn) {
-        menu.remove();
-        document.removeEventListener('click', closeHandler);
-        this._noteMenuCloseHandler = null;
-      }
-    };
-    this._noteMenuCloseHandler = closeHandler;
-    setTimeout(() => document.addEventListener('click', closeHandler), 0);
   }
 
   /** "Add to calendar" — moved out of the header into the ⋮ menu, behavior unchanged. */
@@ -1180,14 +1093,14 @@ export class NoteEditor {
     if (!this.currentNote) return;
     const payload = buildCalendarPayload(this.currentNote);
     if (!payload) {
-      await dialogService.error({ message: 'Note is empty' });
+      await dialogService.error({ message: 'This note is empty.' });
       return;
     }
     try {
       await exportToCalendar(payload.title, payload.description);
     } catch (error) {
       console.error('Failed to export to calendar:', error);
-      await dialogService.error({ title: 'Calendar', message: error.message || String(error) });
+      await dialogService.error({ title: 'Not added to the calendar', message: error.message || String(error) });
     }
   }
 
@@ -1212,11 +1125,14 @@ export class NoteEditor {
     return dataUrls;
   }
 
-  /** Briefly shows a status message, then reverts to "Saved" — there's no reusable toast
-   *  component (UpdateToast is wired to the updater, dialogService is modal-only). */
-  _flashSyncStatus(text) {
-    this.updateSyncStatus(text);
-    setTimeout(() => this.updateSyncStatus('Saved'), 1500);
+  /** Kurze Meldung in der Zeile unter dem Titel. */
+  _flash(text) {
+    clearTimeout(this._flashTimer);
+    this.metaEl.textContent = text;
+    this._flashTimer = setTimeout(() => {
+      this._flashTimer = null;
+      this._updateMeta();
+    }, 1500);
   }
 
   /** ⋮ → Copy with images: rich clipboard (`text/html` with images inline at their position in
@@ -1226,16 +1142,16 @@ export class NoteEditor {
     if (!note) return;
     const md = noteToMarkdown(note);
     if (!md.trim()) {
-      await dialogService.error({ message: 'Note is empty' });
+      await dialogService.error({ message: 'This note is empty.' });
       return;
     }
     try {
       const dataUrls = await this._resolveShareDataUrls(collectAssetNames(md));
       await writeHtml(markdownToShareHtml(md, dataUrls), noteToPlainText(note));
-      this._flashSyncStatus('Copied');
+      this._flash('Copied');
     } catch (error) {
       console.error('Failed to copy note with images:', error);
-      await dialogService.error({ title: 'Copy with Images', message: error.message || String(error) });
+      await dialogService.error({ title: 'Not copied', message: error.message || String(error) });
     }
   }
 
@@ -1247,20 +1163,21 @@ export class NoteEditor {
     if (!note) return;
     const md = noteToMarkdown(note);
     if (!md.trim()) {
-      await dialogService.error({ message: 'Note is empty' });
+      await dialogService.error({ message: 'This note is empty.' });
       return;
     }
     const root = document.getElementById('print-root');
     try {
       const dataUrls = await this._resolveShareDataUrls(collectAssetNames(md));
       root.innerHTML = DOMPurify.sanitize(markdownToShareHtml(md, dataUrls));
+      strikeDone(root);
       await Promise.all([...root.querySelectorAll('img')].map((img) => img.decode().catch(() => {})));
       window.addEventListener('afterprint', () => root.replaceChildren(), { once: true });
       window.print();
     } catch (error) {
       root.replaceChildren();
       console.error('Failed to print note:', error);
-      await dialogService.error({ title: 'Print', message: error.message || String(error) });
+      await dialogService.error({ title: 'Not printed', message: error.message || String(error) });
     }
   }
 
@@ -1270,25 +1187,26 @@ export class NoteEditor {
     if (!note) return;
     const text = noteToPlainText(note);
     if (!text.trim()) {
-      await dialogService.error({ message: 'Note is empty' });
+      await dialogService.error({ message: 'This note is empty.' });
       return;
     }
     try {
       await writeText(text);
-      this._flashSyncStatus('Copied');
+      this._flash('Copied');
     } catch (error) {
       console.error('Failed to copy note as text:', error);
-      await dialogService.error({ title: 'Share', message: error.message || String(error) });
+      await dialogService.error({ title: 'Not copied', message: error.message || String(error) });
     }
   }
 
   loadNote(note) {
-    this._conflictDismissed = false;
+    const same = this.currentNote?.id === note.id;
     // Ungespeichertes der vorigen Notiz sichern, auch ohne laufenden Timer: Autosave aus, leerer
     // Eintrag, oder das letzte Speichern ist fehlgeschlagen.
     clearTimeout(this.saveTimeout);
     this.saveTimeout = null;
-    if (this.currentNote && this._isDirty) this.saveNoteImmediate(this.currentNote);
+    if (!same && this._isBlankNew()) noteService.discardUnsaved();
+    else if (this.currentNote && this._isDirty) this.saveNoteImmediate(this.currentNote);
 
     // Reset previous state completely
     if (this.editorView) {
@@ -1298,141 +1216,225 @@ export class NoteEditor {
     this.editorDiv.innerHTML = '';
     // Dieselbe Checkliste neu geladen (Sync von einem anderen Gerät, Konflikt gelöst): Zeilen,
     // Fokus und Scrollposition behalten, renderChecklist gleicht nur an.
-    const sameChecklist =
-      this.currentNote?.id === note.id && this.currentNote.noteType === 'CHECKLIST' && note.noteType === 'CHECKLIST';
-    if (!sameChecklist) {
+    const readOnly = isReadOnly(note);
+    if (!same || readOnly !== this.readOnly) {
       this.checklistContainer.innerHTML = '';
-      this.checklistContainer.scrollTop = 0;
+      this.previewDiv.innerHTML = '';
     }
-
-    // Reset scroll positions before loading new content
-    this.editorDiv.scrollTop = 0;
-    this.previewDiv.scrollTop = 0;
 
     // Reset undo stack for the new note
     this._undoStack.clear();
     this._assetDataUrls.clear();
     this._warmingAssets.clear();
-    if (this._undoPushTimer) {
-      clearTimeout(this._undoPushTimer);
-      this._undoPushTimer = null;
-    }
-    if (this._localUpdateTimer) {
-      clearTimeout(this._localUpdateTimer);
-      this._localUpdateTimer = null;
-    }
+    this._stopTimers();
 
     this.currentNote = { ...note };
     this._isDirty = false;
-    this.titleInput.value = note.title;
+    this._saveError = null;
+    this._deleted = false;
+    // Eine neue Notiz ist leer, da gibt es nichts anzusehen
+    const preview = same && !this.readOnly ? this.showPreview : this.defaultOpenMode === 'preview' && !!note.content;
+    this.showPreview = note.noteType !== 'CHECKLIST' && (readOnly || preview);
+    this.readOnly = readOnly;
 
     // Show container, hide placeholder
     this.container.classList.remove('hidden');
+    this.container.classList.toggle('read-only', readOnly);
     this.placeholderDiv.classList.add('hidden');
+    this.titleInput.value = note.title;
 
-    this.showPreview = false;
-    this.previewToggleBtn.classList.remove('active');
+    this._updateColor();
+    this._updateView();
+    this._updateMeta();
+    this._updateNotice();
+    this._fitTextareas([this.titleInput]);
+    if (!same) this.container.scrollTop = 0;
 
     if (note.noteType === 'CHECKLIST') {
-      // Show checklist, hide editor
-      this.editorDiv.classList.add('hidden');
-      this.previewDiv.classList.add('hidden');
-      this.previewToggleBtn.classList.add('hidden');
-      this.checklistContainer.classList.remove('hidden');
-      this.sortBtn.classList.remove('hidden'); // F2: Show sort button
-      this.addItemHeaderBtn.classList.remove('hidden');
-      this.mdToolbar?.classList.add('hidden');
       this._fixPreF04Orders();
       this.renderChecklist();
       // Push initial snapshot so the first undo restores the loaded state
       this._pushSnapshot();
-    } else {
-      // Show editor (preview OFF by default)
-      this.checklistContainer.classList.add('hidden');
-      this.editorDiv.classList.remove('hidden');
-      this.previewToggleBtn.classList.remove('hidden');
-      this.sortBtn.classList.add('hidden'); // F2: Hide sort button for text notes
-      this.addItemHeaderBtn.classList.add('hidden');
-      this.mdToolbar?.classList.remove('hidden');
-      this.initEditor();
-
-      // Preview hidden by default; enable if default_open_mode is "preview" (existing notes only)
-      if (this.defaultOpenMode === 'preview' && note.content) {
-        this.togglePreview();
-      } else {
-        this.previewDiv.classList.add('hidden');
-        this.editorDiv.style.width = '100%';
-      }
+      return;
     }
-
-    this._updateUndoButton();
-    this._updateColorBtn();
-    this.updateSyncStatus('Saved');
+    if (!readOnly) this.initEditor();
+    if (this.showPreview) this.updatePreview();
   }
 
-  focusContent() {
-    if (!this.currentNote) return;
-    if (this.currentNote.noteType === 'CHECKLIST') {
-      this.addChecklistItem();
-    } else {
-      this.editorView?.focus();
-    }
+  focusTitle() {
+    this.titleInput.focus();
   }
 
   clear() {
+    if (this._isNew()) noteService.discardUnsaved();
     this.currentNote = null;
     this._isDirty = false;
     this._undoStack.clear();
-    if (this._undoPushTimer) {
-      clearTimeout(this._undoPushTimer);
-      this._undoPushTimer = null;
-    }
-    if (this._localUpdateTimer) {
-      clearTimeout(this._localUpdateTimer);
-      this._localUpdateTimer = null;
-    }
+    this._stopTimers();
     this.container.classList.add('hidden');
     this.placeholderDiv.classList.remove('hidden');
-    this.mdToolbar?.classList.add('hidden');
-    if (this.undoBtn) this.undoBtn.disabled = true;
-    this._updateColorBtn();
 
     if (this.editorView) {
       this.editorView.destroy();
       this.editorView = null;
     }
+    this.onCloseCallback?.();
   }
 
-  /** Farbe aus der Liste gesetzt: sonst schriebe das nächste Speichern die alte zurück. */
-  applyListColor(ids, color) {
-    if (!ids.includes(this.currentNote?.id)) return;
-    this.currentNote.color = color;
-    this._updateColorBtn();
+  _stopTimers() {
+    clearTimeout(this._undoPushTimer);
+    clearTimeout(this._localUpdateTimer);
+    clearTimeout(this._previewTimer);
+    clearTimeout(this._flashTimer);
+    this._undoPushTimer = this._localUpdateTimer = this._flashTimer = null;
   }
 
-  /** Setzt den Color-Button-Zustand basierend auf der aktuellen Notizfarbe. */
-  _updateColorBtn() {
-    if (!this.colorBtn) return;
-    const color = this.currentNote?.color;
-    const colorPair = getColorPair(color);
-    if (color) {
-      this.colorBtn.style.setProperty('--btn-color', color);
-      this.colorBtn.classList.add('has-color');
-      this.colorBtn.title = `Note color: ${color}`;
+  /** Noch nie gespeichert: das Backend kennt die Notiz nicht. */
+  _isNew() {
+    return !!this.currentNote && noteService.unsavedId === this.currentNote.id;
+  }
+
+  /** Neu und nichts eingetragen: wird beim Verlassen verworfen statt gespeichert. */
+  _isBlankNew() {
+    if (!this._isNew()) return false;
+    const { title, content, checklistItems, color } = this.currentNote;
+    return !color && !title.trim() && !content?.trim() && !checklistItems?.some((item) => item.text.trim());
+  }
+
+  _updateColor() {
+    const { className, style } = tint(this.currentNote?.color);
+    this.container.classList.toggle('has-color', className !== '');
+    this.container.style.cssText = style;
+  }
+
+  _updateMeta() {
+    const note = this.currentNote;
+    if (!note || this._flashTimer) return;
+    let late = '';
+    if (this._isDirty && this.hasEmptyChecklistItems()) late = 'Not saved yet, one item is still empty';
+    else if (this._isDirty && !this.autosave) late = 'Not saved yet';
+    this.metaEl.textContent = late || noteStats(note, this._isDirty ? Date.now() : editedAt(note));
+    this.metaEl.classList.toggle('late', late !== '');
+  }
+
+  /**
+   * Was eine Entscheidung braucht, steht über dem Titel. Der Hinweis nimmt nie den Fokus: Wer beim
+   * Erscheinen weitertippt, darf damit nichts auswählen (#12).
+   */
+  _updateNotice() {
+    let kind = '';
+    if (this._saveError) kind = 'failed';
+    else if (this._deleted) kind = 'deleted';
+    else if (this.currentNote?.syncStatus === 'CONFLICT') kind = 'conflict';
+    const state = `${kind} ${this._saveError ?? ''}`;
+    if (state === this._notice) return;
+    this._notice = state;
+
+    const before = this.noticeEl.offsetHeight;
+    if (kind) {
+      const [title, text, choices] = NOTICES[kind];
+      const buttons = choices.map(
+        ([choice, label], i) =>
+          `<button type="button" class="${i ? 'btn-secondary' : 'btn-primary'}" data-choice="${choice}">${label}</button>`,
+      );
+      this.noticeEl.innerHTML = `<div class="hint">${icon('warn', 19)}<div><strong>${title}</strong><p></p><div class="hint-actions">${buttons.join('')}</div></div></div>`;
+      this.noticeEl.querySelector('p').textContent = [this._saveError, text].filter(Boolean).join(' ');
     } else {
-      this.colorBtn.style.removeProperty('--btn-color');
-      this.colorBtn.classList.remove('has-color');
-      this.colorBtn.title = 'Note color';
+      this.noticeEl.replaceChildren();
     }
-    if (colorPair) {
-      this.container.style.setProperty('--nc-l', colorPair.light);
-      this.container.style.setProperty('--nc-d', colorPair.dark);
-      this.container.classList.add('has-color');
-    } else {
-      this.container.style.removeProperty('--nc-l');
-      this.container.style.removeProperty('--nc-d');
-      this.container.classList.remove('has-color');
+    // Weiter unten gelesen oder geschrieben: der Text bleibt stehen
+    if (this.container.scrollTop > 0) this.container.scrollTop += this.noticeEl.offsetHeight - before;
+  }
+
+  /** Knopf im Hinweis über dem Titel. */
+  async _decide(choice) {
+    const { id } = this.currentNote;
+    const enable = (on) => {
+      for (const button of this.noticeEl.querySelectorAll('button')) button.disabled = !on;
+    };
+    enable(false);
+    try {
+      if (choice === 'retry') {
+        this._markDirty();
+        await this.flush();
+      } else if (choice === 'compare') {
+        const server = await getServerVersion(id);
+        if (this.currentNote?.id !== id) return;
+        const picked = await dialogService.compareVersions(this.currentNote, server);
+        if (picked && this.currentNote?.id === id) await this._decide(picked);
+      } else if (choice === 'discard') {
+        // Liegt schon im Papierkorb, oder es gibt sie nur noch hier im Editor
+        this.clear();
+      } else if (choice === 'use_server') {
+        // Verworfen: sonst sicherte der Editor den eigenen Text über die Server-Fassung.
+        const dirty = this._isDirty;
+        this._isDirty = false;
+        clearTimeout(this.saveTimeout);
+        try {
+          await noteService.resolveConflict(id, choice);
+        } catch (error) {
+          if (dirty && this.currentNote?.id === id) this.scheduleSave();
+          throw error;
+        }
+        await this.refresh();
+      } else {
+        // Der eigene Text zählt, auch der noch nicht gespeicherte
+        if (choice === 'keep') this._markDirty();
+        if (!(await this.flush())) return;
+        if (choice === 'keep') await noteService.restoreNote(id);
+        else await noteService.resolveConflict(id, choice);
+        await this.refresh();
+      }
+    } catch (error) {
+      console.error(`Decision "${choice}" failed:`, error);
+      await dialogService.error({ title: 'That did not work', message: error.message || String(error) });
+    } finally {
+      enable(true);
     }
+  }
+
+  /**
+   * Übernimmt den gespeicherten Stand der offenen Notiz, nach einem Sync oder einer Aktion in der
+   * Liste. Neu geladen wird nur bei anderem Inhalt, und nie über ungespeicherten Text.
+   */
+  async refresh() {
+    if (!this.currentNote || this._isNew()) return;
+    const open = this.currentNote;
+    const stored = await noteService.getNote(open.id).catch(() => null);
+    if (this.currentNote?.id !== open.id) return;
+    // Beim Lesen gespeichert (save tauscht das Objekt): noch einmal, sonst käme der alte Stand zurück
+    if (this.currentNote !== open) {
+      await this.refresh();
+      return;
+    }
+
+    if (!stored && this.readOnly) {
+      this.clear();
+      return;
+    }
+    if (!this.readOnly && (!stored || (stored.trashedAt && this._heldInTrash(stored)))) {
+      this._deleted = true;
+      this._updateNotice();
+      return;
+    }
+    this._deleted = false;
+    if (!this._isDirty && (isReadOnly(stored) !== this.readOnly || !sameContent(this.currentNote, stored))) {
+      this.loadNote(stored);
+      return;
+    }
+    const { syncStatus, folderName, isPinned, color, updatedAt, contentUpdatedAt } = stored;
+    Object.assign(this.currentNote, { syncStatus, folderName, isPinned });
+    // Die Inhaltszeit ist die Basis, gegen die save_note fremde Änderungen erkennt: mit
+    // ungespeichertem Text bleibt sie stehen.
+    if (!this._isDirty) Object.assign(this.currentNote, { color, updatedAt, contentUpdatedAt });
+    this._updateColor();
+    this._updateMeta();
+    this._updateNotice();
+  }
+
+  /** Vom Sync in den Papierkorb gelegt, während hier jemand schreibt: fragen statt umschalten. */
+  _heldInTrash(stored) {
+    return stored.syncStatus === 'DELETED_ON_SERVER' || this._isDirty || this._deleted;
   }
 
   // ── Undo helpers ────────────────────────────────────────────────────────────
@@ -1476,7 +1478,7 @@ export class NoteEditor {
 
   /** Perform one undo step. */
   _handleUndo() {
-    if (!this.currentNote) return;
+    if (!this.currentNote || this.readOnly) return;
 
     // Text notes: delegate entirely to CodeMirror's built-in undo
     if (this.currentNote.noteType !== 'CHECKLIST') {
@@ -1499,6 +1501,7 @@ export class NoteEditor {
     // Restore title
     this.currentNote.title = snapshot.title;
     this.titleInput.value = snapshot.title;
+    this._fitTextareas([this.titleInput]);
 
     // Restore checklist items (deep replace)
     if (snapshot.checklistItems !== null) {
@@ -1510,66 +1513,23 @@ export class NoteEditor {
     this._updateUndoButton();
   }
 
-  /** Enable/disable the undo button based on stack state + editor type. */
+  /** Checklisten zeigen den Knopf, sobald es etwas rückgängig zu machen gibt, Texte beim Bearbeiten. */
   _updateUndoButton() {
-    if (!this.undoBtn) return;
-    if (!this.currentNote) {
-      this.undoBtn.disabled = true;
-      return;
-    }
-    if (this.currentNote.noteType === 'CHECKLIST') {
-      this.undoBtn.disabled = !this._undoStack.canUndo;
-    } else {
-      // For text notes we always leave it enabled once a note is loaded
-      // (CodeMirror manages its own history; querying it is not trivial)
-      this.undoBtn.disabled = false;
-    }
+    const list = this.currentNote?.noteType === 'CHECKLIST';
+    this.undoBtn.hidden = this.readOnly || (list ? !this._undoStack.canUndo : this.showPreview);
   }
 
   // ── /Undo helpers ───────────────────────────────────────────────────────────
-
-  /**
-   * Called after a sync refresh when the server version of the currently open note
-   * is newer than what the editor holds.  Reloads silently if there are no unsaved
-   * changes; shows a conflict dialog otherwise.
-   */
-  /** Echter Server-Konflikt (Backend hat SyncStatus=CONFLICT gesetzt). */
-  async handleServerConflict() {
-    // Nicht über einen offenen Dialog legen (dieser hier, Passphrase): der nächste Sync fragt wieder.
-    if (!this.currentNote || dialogService.isOpen || this._conflictDismissed) return;
-    const id = this.currentNote.id;
-    // „Keep mine" hat den Fokus: wer beim Erscheinen weitertippt und Enter drückt, behält
-    // seinen Text. Vorher war „Load Server Version" der Standard und verwarf ihn (#12).
-    const resolution = await dialogService.confirmConflictResolve({ isDeleted: false });
-    if (this.currentNote?.id !== id) return;
-    // Abgebrochen: Konflikt bleibt stehen (Autosave hält ihn, lädt nichts hoch), lösbar über das
-    // Badge in der Notizliste. Nicht bei jedem Sync erneut fragen, erst nach neuem Laden.
-    if (resolution === null) {
-      this._conflictDismissed = true;
-      return;
-    }
-    if (this.saveTimeout) {
-      clearTimeout(this.saveTimeout);
-      this.saveTimeout = null;
-    }
-    if (resolution === 'keep_mine' && this._isDirty) await this.save();
-    // Verworfen: sonst sicherte loadNote den eigenen Text über die Server-Fassung.
-    if (resolution === 'use_server') this._isDirty = false;
-    await noteService.resolveConflict(id, resolution);
-    // notes enthält NoteMetadata (kein deviceId) — volles Note-Objekt holen.
-    const resolved = await noteService.getNote(id);
-    if (resolved) this.loadNote(resolved);
-  }
 
   /** Fire-and-forget save for a specific note snapshot (used to flush pending saves). */
   saveNoteImmediate(noteToSave) {
     noteService.saveNote(this._sanitizeForSave(noteToSave)).catch((err) => {
       console.error('[NoteEditor] Background save failed:', err);
-      // Only update the status indicator if the user is still viewing the same note.
-      // If the note was switched before the response arrived, do NOT clobber the new
-      // note's status with an error that belongs to the previous one.
+      // If the note was switched before the response arrived, do NOT show an error that belongs to
+      // the previous one.
       if (this.currentNote?.id === noteToSave.id) {
-        this.updateSyncStatus('Save error');
+        this._saveError = errorText(err);
+        this._updateNotice();
       }
     });
   }
@@ -1584,18 +1544,10 @@ export class NoteEditor {
       return;
     }
     this._markDirty();
-
-    if (!this.autosave) {
-      return;
-    }
+    this._updateMeta();
 
     // F3: Checklist-Schutz – nicht speichern wenn ein Eintrag gerade leer ist
-    if (this.currentNote.noteType === 'CHECKLIST' && this.hasEmptyChecklistItems()) {
-      this.updateSyncStatus('Unsaved (empty item)');
-      return;
-    }
-
-    this.updateSyncStatus('Saving...');
+    if (!this.autosave || this._isBlankNew() || this.hasEmptyChecklistItems()) return;
 
     if (this.saveTimeout) {
       clearTimeout(this.saveTimeout);
@@ -1634,10 +1586,7 @@ export class NoteEditor {
       return;
     }
     // Ohne Änderung nichts schreiben: `save_note` stempelt immer `updatedAt` und lädt hoch (Android #124).
-    if (!this._isDirty) {
-      this.updateSyncStatus('Saved');
-      return;
-    }
+    if (!this._isDirty) return;
     const edits = this._edits;
     const noteToSave = this._sanitizeForSave(this.currentNote);
 
@@ -1654,86 +1603,79 @@ export class NoteEditor {
         const { updatedAt, contentUpdatedAt, syncStatus } = updatedNote;
         this.currentNote = { ...this.currentNote, updatedAt, contentUpdatedAt, syncStatus };
         // Währenddessen weitergetippt: bleibt dirty, der nächste Autosave speichert es.
-        if (edits === this._edits) {
-          this._isDirty = false;
-          this.updateSyncStatus('Saved');
-        }
+        if (edits === this._edits) this._isDirty = false;
+        this._saveError = null;
+        // Anderswo endgültig gelöscht und hier weitergeschrieben: das Speichern hat sie neu angelegt
+        if (!updatedNote.trashedAt) this._deleted = false;
       }
     } catch (error) {
       console.error('Failed to save note:', error);
-      if (this.currentNote?.id === noteToSave.id) {
-        this.updateSyncStatus('Save error');
-      }
+      if (this.currentNote?.id === noteToSave.id) this._saveError = errorText(error);
     }
+    this._updateMeta();
+    this._updateNotice();
+  }
+
+  /**
+   * Speichert jetzt, was noch offen ist. false: das ging nicht, der Hinweis über dem Titel sagt warum.
+   * `force` legt auch eine leere neue Notiz an, für Aktionen, die im Backend arbeiten.
+   */
+  async flush({ force = false } = {}) {
+    clearTimeout(this.saveTimeout);
+    this.saveTimeout = null;
+    if (force && this._isNew()) this._isDirty = true;
+    else if (this._isBlankNew()) this._isDirty = false;
+    // Mehrmals, falls während des Speicherns weitergetippt wurde
+    while (this._isDirty) {
+      await this.save();
+      if (this._saveError) return false;
+    }
+    return true;
+  }
+
+  /** Zurück zur Liste. false: Die Notiz ließ sich nicht speichern und bleibt offen. */
+  async close() {
+    if (!(await this.flush())) return false;
+    if (this.currentNote) this.clear();
+    return true;
   }
 
   async handleDelete() {
-    if (!this.currentNote) {
+    if (!this.currentNote) return;
+    if (this._isBlankNew()) {
+      this.clear();
       return;
     }
-
     // F4: Server-Deletion-Warnungsdialog (gemeinsame Komponente mit F6)
-    const confirmed = await dialogService.confirmDeletion(1);
+    if (!(await dialogService.confirmDeletion(1))) return;
+    await this._remove('Not moved to the trash', (id) => noteService.deleteNote(id));
+  }
 
-    if (!confirmed) {
-      return;
-    }
+  handleArchive() {
+    return this._remove('Not archived', (id) => noteService.archiveNotes([id], true));
+  }
 
+  /** Wie _change, danach ist die Notiz aus der Liste und der Editor leer. */
+  async _remove(title, run) {
     try {
-      await noteService.deleteNote(this.currentNote.id);
+      if (!(await this.flush({ force: true }))) return;
+      await run(this.currentNote.id);
       this.clear();
-
-      if (this.onDeleteCallback) {
-        this.onDeleteCallback();
-      }
     } catch (error) {
-      console.error('Failed to delete note:', error);
-      await dialogService.error({
-        title: 'Move to Trash Failed',
-        message: 'Failed to move note to trash. Please check your connection and try again.',
-      });
+      console.error(`${title}:`, error);
+      await dialogService.error({ title, message: error.message || String(error) });
     }
   }
 
-  async handleArchiveToggle() {
-    if (!this.currentNote) {
-      return;
-    }
-
-    // Flush a pending autosave/dirty edit first so archive_notes doesn't overwrite it
-    // with the last-persisted state (mirrors Android's toggleArchive() flush-before-toggle).
-    if (this.saveTimeout) {
-      clearTimeout(this.saveTimeout);
-      this.saveTimeout = null;
-    }
-    if (this._isDirty) {
-      await this.save();
-    }
-
-    const archived = !this.currentNote.archivedAt;
-
-    try {
-      await noteService.archiveNotes([this.currentNote.id], archived);
-      this.clear();
-
-      if (this.onDeleteCallback) {
-        this.onDeleteCallback();
-      }
-    } catch (error) {
-      console.error('Failed to archive note:', error);
-      await dialogService.error({
-        title: 'Archive Failed',
-        message: 'Failed to update the note. Please check your connection and try again.',
-      });
-    }
-  }
-
-  updateSyncStatus(text) {
-    this.syncStatus.textContent = text;
-  }
-
-  isDirty() {
-    return this._isDirty;
+  /** Zurück aus Papierkorb oder Archiv: die Notiz bleibt offen, die Liste zeigt wieder alle. */
+  async handleRestore() {
+    const { trashedAt } = this.currentNote;
+    const restored = await this._change('Not restored', (id) =>
+      trashedAt ? noteService.restoreNote(id) : noteService.archiveNotes([id], false),
+    );
+    if (!restored) return;
+    noteService.setTrashMode(false);
+    noteService.setArchiveMode(false);
   }
 
   setAutosave(enabled) {
@@ -1752,56 +1694,26 @@ export class NoteEditor {
     this.defaultImageSizePercent = percent || 50;
   }
 
-  onDelete(callback) {
-    this.onDeleteCallback = callback;
+  /** Die Notiz wurde geschlossen: gelöscht, archiviert oder das Ziel gewechselt. */
+  onClose(callback) {
+    this.onCloseCallback = callback;
   }
-
-  // ── v0.3.1: Textarea & Scroll Gradient Helpers ──────────────────────────────
 
   /**
    * Textfelder an ihren Inhalt anpassen: erst alle Höhen lesen, dann alle schreiben (ein Layout statt
-   * eines pro Zeile). Das kurze 'auto' verkleinert die Liste, dabei kappt der Browser die
-   * Scrollpositionen: die werden zurückgesetzt, sonst springt die Liste beim Tippen.
+   * eines pro Zeile). Das kurze 'auto' verkleinert die Notiz, dabei kappt der Browser die
+   * Scrollposition: die wird zurückgesetzt, sonst springt die Ansicht beim Tippen.
    */
   _fitTextareas(textareas) {
     if (textareas.length === 0) return;
-    const scrollers = [this.checklistContainer, ...textareas.map((t) => t.parentElement)];
-    const tops = scrollers.map((el) => el.scrollTop);
+    const top = this.container.scrollTop;
     for (const t of textareas) t.style.height = 'auto';
     const heights = textareas.map((t) => t.scrollHeight);
     textareas.forEach((t, i) => {
       t.style.height = `${heights[i]}px`;
     });
-    scrollers.forEach((el, i) => {
-      el.scrollTop = tops[i];
-    });
-    for (const t of textareas) this.updateScrollGradients(t.parentElement);
+    this.container.scrollTop = top;
   }
-
-  /**
-   * Update gradient visibility based on scroll position of a .checklist-item-scroll container.
-   * - Top gradient: visible when scrolled down (content above hidden)
-   * - Bottom gradient: visible when more content below
-   */
-  updateScrollGradients(scrollContainer) {
-    const wrapper = scrollContainer.closest('.checklist-item-text-wrapper');
-    if (!wrapper) return;
-
-    const topGradient = wrapper.querySelector('.checklist-gradient-top');
-    const bottomGradient = wrapper.querySelector('.checklist-gradient-bottom');
-    if (!topGradient || !bottomGradient) return;
-
-    const { scrollTop, scrollHeight, clientHeight } = scrollContainer;
-    const hasOverflow = scrollHeight > clientHeight + 1;
-
-    // Top: visible when user has scrolled down
-    topGradient.classList.toggle('visible', scrollTop > 0 && hasOverflow);
-
-    // Bottom: visible when more content exists below current view
-    bottomGradient.classList.toggle('visible', hasOverflow && scrollTop + clientHeight < scrollHeight - 1);
-  }
-
-  // ── /v0.3.1 Helpers ─────────────────────────────────────────────────────────
 
   escapeHtml(text) {
     const div = document.createElement('div');

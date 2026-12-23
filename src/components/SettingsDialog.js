@@ -1,13 +1,25 @@
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { dialogService } from '../services/DialogService.js';
+import noteService from '../services/noteService.js';
 import * as tauri from '../services/tauri.js';
-import { describeEncryption, encryptionWarning } from '../utils/encryption.js';
+import { describeEncryption, showEncryption } from '../utils/encryption.js';
+import { errorText, redirectHint } from '../utils/errorText.js';
+import { menuIsOpen } from '../utils/menu.js';
+import { isNarrow } from '../utils/narrow.js';
+import { NOTE_COLORS, tint } from '../utils/noteColors.js';
 import { MODE_BY_ID, THEME_IDS, THEMES } from '../utils/themes.js';
+import { ago } from '../utils/time.js';
+import { changelogHtml } from './ChangelogDialog.js';
 
-/**
- * Settings Dialog Component
- */
 const FONT_SCALE = { system: 1, small: 0.85, normal: 1, large: 1.15, xlarge: 1.3 };
+
+const COMPRESSION_HINTS = {
+  compressed: 'WebP, at most 1920 px wide. Removes the location from photos.',
+  lossless: 'WebP without loss of quality, at most 1920 px wide. Larger files. Removes the location from photos.',
+  original: 'Keeps the file as it is. Largest files. Photos keep their location.',
+};
+
+const APPLY_HINT = 'Changes apply once the server answers';
 
 const ACTIVITY_OP_LABELS = {
   CREATE: 'Created',
@@ -25,467 +37,575 @@ const ACTIVITY_OP_LABELS = {
   SYNC_BLOCKED: 'Sync paused',
   SYNC_UNBLOCKED: 'Sync resumed',
   DECRYPT_FAIL: "Couldn't decrypt",
+  ENCRYPTION_ON: 'Encryption turned on',
+  ENCRYPTION_OFF: 'Encryption turned off',
 };
 
+const NO_TARGET = { url: '', username: '', password: '', folder: 'notes' };
+const targetArgs = ({ url, username, password, folder }) => [url, username, password, folder];
+const withoutSlash = (url) => url.replace(/\/+$/, '');
+
+/** Welche Themes „System" zeigt: [dunkel, hell]. */
+const systemThemes = () =>
+  document.documentElement.dataset.desktop === 'kde' ? ['breeze-dark', 'breeze-light'] : ['dark', 'light'];
+
+/**
+ * Einstellungen im Fenster: Kategorien in der Seitenleiste, die Seite an der Stelle der Notiz.
+ *
+ * Alles mit `data-setting` in index.html gilt sofort. Server, Ordner und Offline-Modus gehören nicht
+ * dazu: Sie werden nur in `_connect` und `_toggleOffline` gespeichert, und dort nur sie.
+ */
 export class SettingsDialog {
   constructor() {
-    this.dialog = document.getElementById('settings-dialog');
+    this.root = document.getElementById('main-container');
+    this.nav = document.getElementById('settings-nav');
+    this.page = document.getElementById('settings');
+    this.pageBackBtn = document.getElementById('settings-page-back-btn');
     this.themeGrid = document.getElementById('theme-grid');
-    this.autosaveCheckbox = document.getElementById('autosave-checkbox');
-    this.trayCheckbox = document.getElementById('tray-checkbox');
-    this.autostartCheckbox = document.getElementById('autostart-checkbox');
-    this.deviceIdInput = document.getElementById('device-id');
-    this.syncFolderInput = document.getElementById('sync-folder-input');
+    this.compressionHint = document.getElementById('image-compression-hint');
+    this.markdownFolder = document.getElementById('markdown-folder');
+    this.deviceId = document.getElementById('device-id');
+    this.appVersionEl = document.getElementById('app-version');
+
+    this.connectionForm = document.getElementById('connection-form');
+    this.connectionFields = document.getElementById('connection-fields');
     this.offlineCheckbox = document.getElementById('offline-mode-checkbox');
     this.serverUrlInput = document.getElementById('settings-server-url');
     this.serverUsernameInput = document.getElementById('settings-username');
     this.serverPasswordInput = document.getElementById('settings-password');
-    this.markdownExportCheckbox = document.getElementById('markdown-export-checkbox');
-    this.advancedDetails = document.getElementById('sync-folder-advanced');
+    this.syncFolderInput = document.getElementById('sync-folder-input');
     this.connectionStatus = document.getElementById('connection-status');
-    this.testConnBtn = document.getElementById('test-connection-btn');
+    this.connectionHint = document.getElementById('connection-hint');
+    this.connectBtn = document.getElementById('connect-btn');
+
     this.encryptionGroup = document.getElementById('encryption-group');
-    this.encryptionStatus = document.getElementById('encryption-status');
-    this.encryptionBtn = document.getElementById('encryption-btn');
-    this.homeView = document.getElementById('settings-home');
-    this.backBtn = document.getElementById('settings-back-btn');
-    this.updatesCard = document.getElementById('updates-card');
-    this.headerTitle = this.dialog.querySelector('.settings-dialog-header h2');
-    this.saveBtn = document.getElementById('save-settings-btn');
-    this.cancelBtn = document.getElementById('cancel-settings-btn');
-    this.appVersionEl = document.getElementById('app-version');
-    this.viewChangelogBtn = document.getElementById('view-changelog-btn');
-    this.githubLink = document.getElementById('github-link');
-    this.updatesSection = document.getElementById('updates-section');
-    this.updateNotificationsCheckbox = document.getElementById('update-notifications-checkbox');
-    this.checkUpdatesBtn = document.getElementById('check-updates-btn');
-    this.updateStatus = document.getElementById('update-status');
-    this.installUpdateBtn = document.getElementById('install-update-btn');
-    this.defaultOpenModeSelect = document.getElementById('default-open-mode-select');
-    this.imageCompressionSelect = document.getElementById('image-compression-select');
-    this.defaultImageSizeSelect = document.getElementById('default-image-size-select');
-    this.fontSizeChips = document.getElementById('font-size-chips');
+    this.encryptionState = document.getElementById('encryption-state');
+    this.encryptionView = {
+      text: document.getElementById('encryption-text'),
+      progress: document.getElementById('encryption-progress'),
+      button: document.getElementById('encryption-btn'),
+      cancel: document.getElementById('encryption-cancel-btn'),
+    };
+
     this.activityLogList = document.getElementById('activity-log-list');
     this.activityLogEmpty = document.getElementById('activity-log-empty');
     this.activityLogClearBtn = document.getElementById('activity-log-clear-btn');
-    this.activityLogStatus = document.getElementById('activity-log-status');
-    this.onSaveCallback = null;
+    this.changelog = document.getElementById('changelog');
+
+    this.updatesSection = document.getElementById('updates-section');
+    this.checkUpdatesBtn = document.getElementById('check-updates-btn');
+    this.installUpdateBtn = document.getElementById('install-update-btn');
+    this.updateStatus = document.getElementById('update-status');
+    this.updateHint = document.getElementById('update-hint');
+
+    this.onChangeCallback = null;
     this.onReconnectCallback = null;
-    this.onViewChangelogCallback = null;
     this.onEncryptionActionCallback = null;
-    this.originalTheme = null;
-    this._originalFontSize = null;
-    this._currentFontSize = 'system';
-    this._currentTheme = null;
-    this._platform = null;
+
+    this._section = 'appearance';
+    this._stored = NO_TARGET; // das gespeicherte Ziel, nie das getippte
+    this._offline = true;
+    this._syncError = null;
+    this._encryption = null; // zuletzt gelesen, siehe `e2eeStatus`
+    this.connecting = false;
+    this._problem = null; // was dem Verbinden im Weg steht, bis zur nächsten Eingabe: [Überschrift, Text]
+    this._saving = Promise.resolve();
     this._pendingUpdateVersion = null;
-    this._appVersion = null;
+    this._currentTheme = null;
     this._mql = window.matchMedia('(prefers-color-scheme: dark)');
-    this._mqlListener = () => {
-      if (this._currentTheme === 'system') {
-        this.applyTheme('system');
-      }
-    };
-    this._mql.addEventListener('change', this._mqlListener);
 
     this.init();
   }
 
   init() {
-    this.saveBtn.addEventListener('click', () => this.handleSave());
-    this.cancelBtn.addEventListener('click', () => this.handleCancel());
+    this._mql.addEventListener('change', () => {
+      if (this._currentTheme === 'system') this.applyTheme('system');
+    });
+    document.getElementById('settings-back-btn').addEventListener('click', () => this.hide());
+    this.nav.addEventListener('click', (e) => {
+      const item = e.target.closest('[data-section]');
+      if (item) this._openPage(item.dataset.section);
+    });
+    this.pageBackBtn.addEventListener('click', () => this._closePage());
 
-    this.backBtn.addEventListener('click', () => this._showHome());
-    this.homeView.addEventListener('click', (e) => {
-      const card = e.target.closest('.settings-nav-card');
-      if (card) this._showSection(card.dataset.section);
+    this.page.addEventListener('click', (e) => {
+      const choice = e.target.closest('[data-setting] [data-value]');
+      if (choice?.matches('button')) this._set(choice.parentElement.dataset.setting, choice.dataset.value);
+      const link = e.target.closest('a[href]');
+      if (!link) return;
+      e.preventDefault(); // sonst lädt die WebView die Seite anstelle der App
+      openUrl(link.href).catch((error) => console.error('Failed to open link:', error));
+    });
+    this.page.addEventListener('change', ({ target }) => {
+      if (!target.dataset.setting) return;
+      this._set(target.dataset.setting, target.type === 'checkbox' ? target.checked : target.value);
     });
 
-    this.renderThemeGrid();
-
-    // Font size chip handler - live preview
-    this.fontSizeChips.addEventListener('click', (e) => {
-      const chip = e.target.closest('.chip');
-      if (!chip) return;
-      const value = chip.dataset.value;
-      this._setActiveChip(value);
-      this.applyFontSize(value);
+    this.connectionForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      this._connect();
+    });
+    this.connectionForm.addEventListener('input', (e) => {
+      if (e.target === this.offlineCheckbox) return;
+      this._problem = null;
+      this._refreshState();
+    });
+    this.offlineCheckbox.addEventListener('change', () => this._toggleOffline());
+    // Wie in Android und webdav.rs: nur Buchstaben, Ziffern, Bindestrich und Unterstrich
+    this.syncFolderInput.addEventListener('input', () => {
+      const clean = this.syncFolderInput.value.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50);
+      if (clean !== this.syncFolderInput.value) this.syncFolderInput.value = clean;
     });
 
-    this.testConnBtn.addEventListener('click', () => this._testConnection());
+    this.activityLogClearBtn.addEventListener('click', () => this._clearActivityLog());
+    this.checkUpdatesBtn.addEventListener('click', () => this._checkUpdates());
+    this.installUpdateBtn.addEventListener('click', () => this._installUpdate());
 
-    this.activityLogClearBtn.addEventListener('click', () => this._handleClearActivityLog());
-
-    // Offline toggle: update status label live
-    this.offlineCheckbox.addEventListener('change', () => this._applyOfflineState());
-
-    // Image compression mode: update the subtitle live (Android parity text)
-    this.imageCompressionSelect.addEventListener('change', () =>
-      this._updateImageCompressionHint(this.imageCompressionSelect.value),
+    // Escape geht einen Schritt zurück: erst aus dem Textfeld, im schmalen Fenster dann von der Seite zu den
+    // Kategorien, zuletzt aus den Einstellungen. Vor allen anderen, sonst täte die Liste dahinter dasselbe
+    // noch einmal.
+    document.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key !== 'Escape' || !this.isOpen || menuIsOpen() || document.querySelector('dialog[open]')) return;
+        e.stopPropagation();
+        if (e.target.matches?.('input:not([type="checkbox"])')) e.target.blur();
+        else if (isNarrow() && this.root.classList.contains('show-page')) this._closePage();
+        else this.hide();
+      },
+      true,
     );
 
-    // Sync folder input sanitization (Android parity: only alphanumeric, dash, underscore)
-    this.syncFolderInput.addEventListener('input', () => {
-      const sanitized = this.syncFolderInput.value.replace(/[^a-zA-Z0-9_-]/g, '').substring(0, 50);
-      if (sanitized !== this.syncFolderInput.value) {
-        this.syncFolderInput.value = sanitized;
-      }
-    });
-
-    this.viewChangelogBtn?.addEventListener('click', () => this.onViewChangelogCallback?.());
-
-    // GitHub link handler
-    this.githubLink.addEventListener('click', async (e) => {
-      e.preventDefault();
-      try {
-        await openUrl('https://github.com/inventory69/simple-notes-desktop');
-      } catch (error) {
-        console.error('Failed to open link:', error);
-      }
-    });
-
-    // Update button handlers
-    this.checkUpdatesBtn.addEventListener('click', () => this._handleCheckUpdates());
-    this.installUpdateBtn.addEventListener('click', () => this._handleInstallUpdate());
-
-    // Plattform ermitteln — async, wird lange vor dem ersten settings-open fertig
     tauri
       .getPlatform()
       .then((platform) => {
-        this._platform = platform;
-        if (platform === 'windows') {
-          this.updatesCard.classList.remove('hidden');
-        }
+        this.updatesSection.hidden = platform !== 'windows';
       })
-      .catch((err) => {
-        // Update-Sektion bleibt hidden (sicherer Standardzustand)
-        console.error('Failed to detect platform:', err);
-      });
-
-    // Load app version on init
-    this.loadAppVersion();
+      .catch((error) => console.error('Failed to detect platform:', error));
+    tauri
+      .getAppVersion()
+      .then((version) => {
+        this.appVersionEl.textContent = version;
+      })
+      .catch((error) => console.error('Failed to load app version:', error));
   }
 
-  async _handleCheckUpdates() {
-    this.checkUpdatesBtn.disabled = true;
-    this.updateStatus.textContent = 'Checking…';
-    this.updateStatus.className = 'update-status';
-    this.installUpdateBtn.classList.add('hidden');
+  // ── Öffnen und schließen ───────────────────────────────────────────────────
 
-    let lastError;
-    for (let attempt = 0; attempt < 3; attempt++) {
+  get isOpen() {
+    return this.root.classList.contains('show-settings');
+  }
+
+  /** `section` öffnet gleich diese Seite, im schmalen Fenster stehen sonst erst die Kategorien da. */
+  async show(section) {
+    if (!this.isOpen) {
       try {
-        const newVersion = await tauri.checkForUpdates();
-        if (newVersion) {
-          this._pendingUpdateVersion = newVersion;
-          this.updateStatus.textContent = `Update available: v${newVersion}`;
-          this.updateStatus.className = 'update-status update-available';
-          this.installUpdateBtn.classList.remove('hidden');
-        } else {
-          this._pendingUpdateVersion = null;
-          const current = this._appVersion || this.appVersionEl.textContent || '';
-          this.updateStatus.textContent = `Up to date (${current})`;
-          this.updateStatus.className = 'update-status update-current';
-        }
-        this.checkUpdatesBtn.disabled = false;
-        return;
+        const [settings, creds, deviceId] = await Promise.all([
+          tauri.getSettings(),
+          tauri.getCredentials(),
+          tauri.getDeviceId(),
+        ]);
+        this._renderThemes();
+        this._fill(settings);
+        this.deviceId.textContent = deviceId;
+        this._stored = { ...NO_TARGET, ...creds, folder: settings.sync_folder || 'notes' };
+        this._offline = settings.offline_mode !== false;
+        this._fillTarget();
       } catch (error) {
-        lastError = error;
-        if (attempt < 2) {
-          this.updateStatus.textContent = `Checking… (retry ${attempt + 2}/3)`;
-          await new Promise((r) => setTimeout(r, 2000));
-        }
+        console.error('Failed to load settings:', error);
+        await dialogService.error({ title: 'Settings not loaded', message: error.message || String(error) });
+        return;
+      }
+      this._showUpdate();
+      this._refreshState();
+      this._refreshEncryption();
+      this.root.classList.add('show-settings');
+    }
+    this._showSection(section ?? this._section);
+    this._closePage();
+    if (section) this._openPage(section);
+  }
+
+  // Im breiten Fenster ist beides zu sehen: `show-page` ändert dort nichts, und der Fokus bleibt auf der
+  // Kategorie, weil der Zurück-Knopf der Seite nicht angezeigt wird.
+  _openPage(section) {
+    this._showSection(section);
+    this.root.classList.add('show-page');
+    this.pageBackBtn.focus();
+  }
+
+  _closePage() {
+    this.root.classList.remove('show-page');
+    this.nav.querySelector('[aria-current]').focus();
+  }
+
+  hide() {
+    if (!this.isOpen || this.root.inert) return;
+    this.root.classList.remove('show-settings');
+    document.getElementById('settings-btn').focus();
+  }
+
+  _showSection(section) {
+    this._section = section;
+    for (const item of this.nav.querySelectorAll('[data-section]')) {
+      if (item.dataset.section === section) item.setAttribute('aria-current', 'page');
+      else item.removeAttribute('aria-current');
+    }
+    for (const page of this.page.querySelectorAll('.settings-page')) page.hidden = page.dataset.section !== section;
+    this.page.scrollTop = 0;
+    if (section === 'activity') this._loadActivityLog();
+    if (section === 'news' && !this.changelog.hasChildNodes()) this.changelog.innerHTML = changelogHtml();
+  }
+
+  /** Nach jedem Sync: Verbindung, Verschlüsselung und Protokoll können sich geändert haben. */
+  refresh(syncError = null) {
+    this._syncError = syncError;
+    if (!this.isOpen) return;
+    this._refreshState();
+    this._refreshEncryption();
+    if (this._section === 'activity') this._loadActivityLog();
+  }
+
+  // ── Was sofort gilt ────────────────────────────────────────────────────────
+
+  _fill(settings) {
+    for (const control of this.page.querySelectorAll('[data-setting]')) {
+      this._mark(control, settings[control.dataset.setting]);
+    }
+    this.compressionHint.textContent = COMPRESSION_HINTS[settings.image_compression_mode];
+    this.markdownFolder.textContent = `${settings.sync_folder || 'notes'}-md`;
+  }
+
+  _mark(control, value) {
+    if (control.type === 'checkbox') control.checked = !!value;
+    else if (control.matches('select')) control.value = value;
+    else {
+      // „system" war einmal eine eigene Schriftgröße, gleich groß wie „normal"
+      const chosen = control.dataset.setting === 'font_size' && value === 'system' ? 'normal' : String(value);
+      for (const button of control.querySelectorAll('[data-value]')) {
+        button.setAttribute('aria-pressed', String(button.dataset.value === chosen));
       }
     }
-    this._pendingUpdateVersion = null;
-    this.updateStatus.textContent = `Error: ${lastError.message || lastError}`;
-    this.updateStatus.className = 'update-status update-error';
-    this.checkUpdatesBtn.disabled = false;
   }
 
-  async _handleInstallUpdate() {
-    this.installUpdateBtn.disabled = true;
-    this.installUpdateBtn.textContent = 'Installing…';
-    this.checkUpdatesBtn.disabled = true;
-    this.updateStatus.textContent = 'Downloading and installing update…';
-    this.updateStatus.className = 'update-status';
+  /**
+   * Speichert nur `patch`. Ausgangspunkt ist immer der gespeicherte Stand, nie das Formular: Was bei der
+   * Verbindung erst getippt ist, kommt so nicht mit. Nacheinander, sonst überschriebe eine die andere.
+   */
+  _save(patch) {
+    const run = async () => tauri.saveSettings({ ...(await tauri.getSettings()), ...patch });
+    this._saving = this._saving.then(run, run);
+    return this._saving;
+  }
 
+  async _set(key, choice) {
+    const value = key === 'default_image_size_percent' ? Number(choice) : choice;
+    if (key === 'theme') this.applyTheme(value);
+    if (key === 'font_size') this.applyFontSize(value);
+    if (key === 'image_compression_mode') this.compressionHint.textContent = COMPRESSION_HINTS[value];
+    this._mark(this.page.querySelector(`[data-setting="${key}"]`), value);
     try {
-      await tauri.installUpdate();
-      // App wird beendet — dieser Code sollte nicht erreicht werden
+      await this._save({ [key]: value });
     } catch (error) {
-      this.updateStatus.textContent = `${error.message || error}`;
-      this.updateStatus.className = 'update-status update-error';
-    } finally {
-      // Knöpfe immer freigeben — falls App nicht beendet wird (z. B. Update weggefallen)
-      this.installUpdateBtn.disabled = false;
-      this.installUpdateBtn.textContent = 'Install Update';
-      this.checkUpdatesBtn.disabled = false;
+      console.error('Failed to save settings:', error);
+      // Im Speicher des Backends steht der neue Wert trotzdem
+      await dialogService.error({
+        title: 'Setting not saved',
+        message: `${errorText(error)} The change applies until you close the app.`,
+      });
     }
-  }
-
-  /** Update-Status beim (Wieder-)Öffnen des Dialogs wiederherstellen */
-  _restoreUpdateState() {
-    if (this._pendingUpdateVersion) {
-      this.updateStatus.textContent = `Update available: v${this._pendingUpdateVersion}`;
-      this.updateStatus.className = 'update-status update-available';
-      this.installUpdateBtn.classList.remove('hidden');
-    } else {
-      this.updateStatus.textContent = '';
-      this.updateStatus.className = 'update-status hidden';
-      this.installUpdateBtn.classList.add('hidden');
-    }
-  }
-
-  async loadAppVersion() {
     try {
-      const version = await tauri.getAppVersion();
-      this._appVersion = `v${version}`;
-      this.appVersionEl.textContent = this._appVersion;
+      if (key === 'minimize_to_tray') await tauri.updateTraySetting(value);
+      // Nachholen, was es schon gibt: sonst bekämen nur künftig geänderte Notizen eine Datei
+      if (key === 'markdown_export' && value) await tauri.backfillMarkdown();
+      this.onChangeCallback?.(await tauri.getSettings());
     } catch (error) {
-      console.error('Failed to load app version:', error);
-      this.appVersionEl.textContent = 'Unknown';
+      console.error(`Failed to apply ${key}:`, error);
+      await dialogService.error({ message: error.message || String(error) });
     }
   }
 
-  _applyOfflineState() {
-    const offline = this.offlineCheckbox.checked;
-    for (const el of [
-      this.serverUrlInput,
-      this.serverUsernameInput,
-      this.serverPasswordInput,
-      this.syncFolderInput,
-      this.testConnBtn,
-      this.markdownExportCheckbox,
-    ]) {
-      if (el) el.disabled = offline;
-    }
-    if (offline) {
-      this.connectionStatus.textContent = 'Status: Offline';
-      return;
-    }
-    // Online-Modus: "Online" bedeutet nur den Modus, nicht Erreichbarkeit. Die echte
-    // Verbindung asynchron prüfen, damit der Status nicht "Online" lügt während der
-    // Server (z.B. in einem anderen Netzwerk) gar nicht erreichbar ist.
-    this.connectionStatus.textContent = 'Status: Online';
-    this._refreshConnectionStatus();
-  }
+  // ── Verbindung: gilt erst mit „Connect" ────────────────────────────────────
 
-  async _refreshConnectionStatus() {
-    try {
-      const connected = await tauri.isConnected();
-      if (this.offlineCheckbox.checked) return; // zwischenzeitlich auf Offline umgeschaltet
-      this.connectionStatus.textContent = connected ? 'Status: Online' : 'Status: Online (not connected)';
-    } catch (_e) {
-      /* Status unverändert lassen */
-    }
-  }
-
-  async _testConnection() {
-    const url = this.serverUrlInput.value.trim();
-    const username = this.serverUsernameInput.value.trim();
-    const password = this.serverPasswordInput.value;
-    if (!url || !username || !password) {
-      await dialogService.error({ title: 'Missing details', message: 'Enter server details first.' });
-      return;
-    }
-    const syncFolder = this.syncFolderInput.value.trim() || 'notes';
-    const prevStatus = this.connectionStatus.textContent;
-    this.testConnBtn.disabled = true;
-    this.connectionStatus.textContent = 'Status: Testing…';
-    try {
-      // test_connection has no side effects (unlike connect, which stores the client
-      // and uploads local notes) — so testing never silently changes the offline state.
-      const markdownExport = this.markdownExportCheckbox.checked;
-      const ok = await tauri.testConnection(url, username, password, syncFolder);
-      if (ok) {
-        this.connectionStatus.textContent = 'Status: Reachable';
-        let mirrorMsg = '';
-        if (markdownExport) {
-          try {
-            const mirrorExists = await tauri.mdMirrorExists(url, username, password, syncFolder);
-            mirrorMsg = mirrorExists
-              ? ' Markdown mirror already exists.'
-              : ' Markdown mirror will be created automatically.';
-          } catch (_e) {
-            /* informational only — ignore failures */
-          }
-        }
-        let state = null;
-        try {
-          state = await tauri.e2eeCheck(url, username, password, syncFolder);
-        } catch (_e) {
-          /* informational only, the sync checks again itself */
-        }
-        let message = mirrorMsg;
-        if (state?.blocked === 'e2ee_active') {
-          message =
-            ' This sync folder is end-to-end encrypted. This computer needs the passphrase or the recovery code once.';
-        } else if (state?.blocked) {
-          message = ` ${encryptionWarning(state).text}`;
-        } else if (state?.encrypted) {
-          message = ' This sync folder is end-to-end encrypted and this computer is set up for it.';
-        }
-        await dialogService.info({ title: 'Connection OK', message: `Server reachable.${message}` });
-      } else {
-        this.connectionStatus.textContent = prevStatus;
-        await dialogService.error({ title: 'Connection Failed', message: 'Could not connect to the server.' });
-      }
-    } catch (e) {
-      this.connectionStatus.textContent = prevStatus;
-      await dialogService.error({ title: 'Connection Failed', message: `Could not connect: ${e.message || e}` });
-    } finally {
-      this.testConnBtn.disabled = false;
-    }
-  }
-
-  /** Saved target, not what is being typed into the fields. */
-  async _refreshEncryption() {
-    let view = null;
-    try {
-      if (!this._previousOffline) view = describeEncryption(await tauri.e2eeStatus());
-    } catch (_e) {
-      /* informational only */
-    }
-    this.encryptionGroup.hidden = !view;
-    if (!view) return;
-    this.encryptionStatus.textContent = view.text;
-    this.encryptionBtn.hidden = !view.action;
-    this.encryptionBtn.textContent = view.label ?? '';
-    this.encryptionBtn.onclick = async () => {
-      await this.onEncryptionActionCallback?.(view.action);
-      await this._refreshEncryption();
+  _typedTarget() {
+    return {
+      url: withoutSlash(this.serverUrlInput.value.trim()),
+      username: this.serverUsernameInput.value.trim(),
+      password: this.serverPasswordInput.value,
+      folder: this.syncFolderInput.value.trim() || 'notes',
     };
   }
 
-  async show() {
-    // Load current settings
+  _fillTarget() {
+    this.serverUrlInput.value = this._stored.url;
+    this.serverUsernameInput.value = this._stored.username;
+    this.serverPasswordInput.value = this._stored.password;
+    this.syncFolderInput.value = this._stored.folder;
+    this.offlineCheckbox.checked = this._offline;
+    this.markdownFolder.textContent = `${this._stored.folder}-md`;
+    this._problem = null;
+  }
+
+  _showState(title, hint = '') {
+    this.connectionStatus.textContent = title;
+    this.connectionHint.textContent = hint;
+  }
+
+  async _refreshState() {
+    if (this.connecting) return;
+    if (this._problem) return this._showState(...this._problem);
+    const typed = targetArgs(this._typedTarget());
+    const stored = targetArgs({ ...this._stored, url: withoutSlash(this._stored.url) });
+    if (typed.some((value, i) => value !== stored[i])) {
+      this._showState('Not applied yet', 'Choose Connect to use this server');
+    } else if (this._offline) {
+      this._showState(
+        'Not connected',
+        this._stored.url ? 'Connect turns offline mode off' : 'Enter your server to sync your notes',
+      );
+    } else if (this._syncError?.startsWith('Sync paused')) {
+      this._showState('Sync is paused', 'See Encryption below'); // dort steht der Grund mit dem Knopf dazu
+    } else if (this._syncError) {
+      this._showState('The last sync failed', errorText(this._syncError));
+    } else {
+      const connected = await tauri.isConnected().catch(() => false);
+      if (!this.connecting) this._showState(connected ? 'Connected' : 'Not connected', APPLY_HINT);
+    }
+  }
+
+  /** Was vor dem ersten Request schon nicht gehen kann: [Feld, Text]. */
+  _missing({ url, username, password }) {
+    if (!url) return [this.serverUrlInput, 'Enter the address of your server.'];
+    if (!/^https?:\/\/./i.test(url)) {
+      return [this.serverUrlInput, 'The address has to start with http:// or https://.'];
+    }
+    if (!username) return [this.serverUsernameInput, 'Enter your username.'];
+    if (!password) return [this.serverPasswordInput, 'Enter your password.'];
+    return null;
+  }
+
+  async _connect() {
+    const target = this._typedTarget();
+    const missing = this._missing(target);
+    if (missing) {
+      this._problem = ['Not connected', missing[1]];
+      this._refreshState();
+      missing[0].focus();
+      return;
+    }
+    const { url, folder } = this._stored;
+    // Beim ersten Server gibt es noch nichts mitzunehmen
+    const server = url !== '' && withoutSlash(url) !== target.url;
+    const otherFolder = url !== '' && folder !== target.folder;
+    const switched = server || otherFolder;
+
+    this._setConnecting(true);
+    this._showState('Connecting…');
+    this._problem = null;
     try {
-      const settings = await tauri.getSettings();
-      const deviceId = await tauri.getDeviceId();
-
-      // What is stored, to put it back when switching the target fails
-      this._loadedSettings = settings;
-      // Store original theme for cancel
-      this.originalTheme = settings.theme;
-      // Store original font size for cancel
-      this._originalFontSize = settings.font_size || 'system';
-      // Store original values for change detection
-      this._previousSyncFolder = settings.sync_folder || 'notes';
-      this._previousOffline = settings.offline_mode !== false;
-
-      this.selectTheme(settings.theme);
-      this.autosaveCheckbox.checked = settings.autosave;
-      this.trayCheckbox.checked = settings.minimize_to_tray || false;
-      this.autostartCheckbox.checked = settings.autostart || false;
-      this.syncFolderInput.value = settings.sync_folder || '';
-      this.updateNotificationsCheckbox.checked = settings.update_notifications !== false;
-      this.defaultOpenModeSelect.value = settings.default_open_mode || 'edit';
-      this.imageCompressionSelect.value = settings.image_compression_mode || 'compressed';
-      this._updateImageCompressionHint(this.imageCompressionSelect.value);
-      this.defaultImageSizeSelect.value = settings.default_image_size_percent || 50;
-      this.deviceIdInput.value = deviceId;
-      this._setActiveChip(this._originalFontSize);
-      this.offlineCheckbox.checked = this._previousOffline;
-      this._previousMarkdownExport = settings.markdown_export || false;
-      this.markdownExportCheckbox.checked = this._previousMarkdownExport;
-      this.advancedDetails.open = false;
-      this._updateMarkdownSubtitle(this._previousMarkdownExport);
-
-      let creds = null;
-      try {
-        creds = await tauri.getCredentials();
-      } catch (_e) {
-        /* leave empty */
+      await tauri.testConnection(...targetArgs(target));
+      if (!switched) {
+        await this._adopt(target, () => this._openConnection(target));
+      } else if (!(await this._switchTarget(server && otherFolder ? 'both' : server ? 'server' : 'folder', target))) {
+        this._fillTarget(); // abgebrochen, es bleibt beim alten Ziel
+        return;
       }
-      this.serverUrlInput.value = creds?.url || '';
-      this.serverUsernameInput.value = creds?.username || '';
-      this.serverPasswordInput.value = creds?.password || '';
-      // Snapshot for change detection (reconnect when online creds are edited)
-      this._loadedCreds = {
-        url: creds?.url || '',
-        username: creds?.username || '',
-        password: creds?.password || '',
-      };
-
-      // Remote-target-change gate snapshots (Android parity): the last CONFIRMED server/folder,
-      // separate from what's currently typed in the fields. "Confirmed" means a connection was
-      // successfully established with these values, not just saved to the credentials store.
-      this._confirmedServerUrl = this._normalizeUrl(this._loadedCreds.url);
-      this._confirmedSyncFolder = this._previousSyncFolder;
-      this._hadConfirmedConnection = !this._previousOffline && this._loadedCreds.url !== '';
-
-      this._updateConnectionSubtitle(this._previousSyncFolder);
-      this._applyOfflineState();
-      this._refreshEncryption();
-
-      // Update-Status korrekt anzeigen (verhindert stale Zustand aus vorheriger Session)
-      this._restoreUpdateState();
-
-      this.dialog.classList.remove('hidden');
-      this._showHome();
+      this._stored = target;
+      this._offline = false;
+      this._syncError = null;
+      this._fillTarget();
+      await this.onReconnectCallback?.({ online: true, switched });
     } catch (error) {
-      console.error('Failed to load settings:', error);
+      console.error('Failed to connect:', error);
+      this._problem = ['Could not connect', `${errorText(error)}${redirectHint(error)} Nothing was changed.`];
+    } finally {
+      this._setConnecting(false);
+      this._refreshState();
+      this._refreshEncryption();
     }
   }
 
-  _showHome() {
-    this.homeView.classList.remove('hidden');
-    for (const s of this.dialog.querySelectorAll('.settings-section')) {
-      s.classList.add('hidden');
-    }
-    this.backBtn.classList.add('hidden');
-    if (this.headerTitle) this.headerTitle.textContent = 'Settings';
+  _setConnecting(connecting) {
+    this.connecting = connecting;
+    this.connectionFields.disabled = connecting;
+    // Ein gesperrter Knopf verliert den Fokus. Zurück nur, wenn ihn inzwischen nichts anderes hat
+    if (!connecting && document.activeElement === document.body) this.connectBtn.focus();
   }
 
-  _showSection(id) {
-    this.homeView.classList.add('hidden');
-    for (const s of this.dialog.querySelectorAll('.settings-section')) {
-      s.classList.toggle('hidden', s.dataset.section !== id);
+  async _openConnection(target) {
+    noteService.firstSyncPending = true; // endet mit 'notes-synced', so lange heißt die leere Liste „Syncing…"
+    try {
+      await tauri.connect(...targetArgs(target));
+    } catch (error) {
+      noteService.firstSyncPending = false;
+      throw error;
     }
-    this.backBtn.classList.remove('hidden');
-    const section = this.dialog.querySelector(`.settings-section[data-section="${id}"]`);
-    const title = section?.querySelector('h3')?.textContent;
-    if (this.headerTitle && title) this.headerTitle.textContent = title;
-    if (id === 'activity') this._loadActivityLog();
   }
+
+  async _storeTarget(target, offline) {
+    await this._save({ sync_folder: target.folder, offline_mode: offline });
+    const { url, username, password } = target;
+    if (url && username && password) await tauri.saveCredentials({ url, username, password });
+    else await tauri.clearCredentials();
+  }
+
+  /**
+   * Erst speichern, dann umstellen: Bricht ein Absturz das ab, geht es beim nächsten Start mit dem neuen
+   * Ziel weiter. Scheitert es, gilt wieder das alte.
+   */
+  async _adopt(target, run) {
+    try {
+      await this._storeTarget(target, false);
+      await run();
+    } catch (error) {
+      await this._storeTarget(this._stored, this._offline).catch((e) => console.error('Failed to restore:', e));
+      throw error;
+    }
+  }
+
+  /**
+   * Anderer Server oder Ordner als bisher. Erst alles fragen: Bis der Nutzer entschieden hat, ist nichts
+   * gespeichert.
+   * @returns {Promise<boolean>} false, wenn es beim alten Ziel bleibt
+   */
+  async _switchTarget(kind, target) {
+    const { at_risk, local_only } = await tauri.countUnsynced();
+    const choice = await dialogService.confirmRemoteTargetChange({ kind, atRisk: at_risk });
+    if (choice === null) return false;
+    const replace = choice === 'replace';
+    if (replace && local_only > 0) {
+      const one = local_only === 1;
+      const sure = await dialogService.confirm({
+        title: 'Delete notes that are only here?',
+        message: `${one ? '1 note exists only on this computer and was' : `${local_only} notes exist only on this computer and were`} never uploaded. Switching deletes ${one ? 'it' : 'them'} for good.`,
+        confirmText: 'Switch and delete',
+        danger: true,
+      });
+      if (!sure) return false;
+    }
+
+    const run = (secret = null) =>
+      this._adopt(target, async () => {
+        if (replace) {
+          await tauri.replaceWithNewTarget(...targetArgs(target), secret);
+        } else {
+          await tauri.migrateToNewTarget();
+          await this._openConnection(target);
+        }
+      });
+
+    // Ab hier darf niemand mehr schreiben, „nicht mitnehmen" verwürfe es
+    this.root.inert = true;
+    try {
+      // Noch einmal, die Antwort kann gedauert haben: „mitnehmen" setzt jede Notiz zurück, das darf erst
+      // passieren, wenn der Server da ist.
+      await tauri.testConnection(...targetArgs(target));
+      if (replace && (await tauri.e2eeCheck(...targetArgs(target))).blocked === 'e2ee_active') {
+        return await dialogService.confirmAsync({
+          title: 'Unlock sync folder',
+          message: 'The new sync folder is end-to-end encrypted. The notes on this computer are then replaced.',
+          confirmText: 'Unlock and switch',
+          secret: true,
+          submit: run,
+        });
+      }
+      await run();
+      return true;
+    } finally {
+      this.root.inert = false;
+    }
+  }
+
+  /** Der Schalter gilt sofort, immer für das gespeicherte Ziel. Getipptes bleibt stehen. */
+  async _toggleOffline() {
+    const offline = this.offlineCheckbox.checked;
+    if (!offline && !this._stored.url) {
+      this.offlineCheckbox.checked = true; // ohne Server gibt es kein „online"
+      this._problem = ['No server yet', 'Enter your server, then choose Connect'];
+      this._refreshState();
+      this.serverUrlInput.focus();
+      return;
+    }
+    this._problem = null;
+    try {
+      await this._save({ offline_mode: offline });
+      this._offline = offline;
+      this._syncError = null;
+      if (offline) await tauri.disconnect();
+      else this._showState('Connecting…');
+      await this.onReconnectCallback?.({ online: !offline, switched: false });
+    } catch (error) {
+      console.error('Failed to switch offline mode:', error);
+      await dialogService.error({ message: error.message || String(error) });
+    }
+    this.offlineCheckbox.checked = this._offline;
+    this._refreshState();
+    this._refreshEncryption();
+  }
+
+  /** Gespeichertes Ziel, nicht was gerade getippt wird. */
+  async _refreshEncryption() {
+    try {
+      this._encryption = await tauri.e2eeStatus();
+    } catch (_e) {
+      this._encryption = null; // nur zur Information
+    }
+    this._renderEncryption();
+  }
+
+  /** Fortschritt beim Ein- und Ausschalten, für jede Datei einmal. */
+  showMigration(migration) {
+    if (!this.isOpen || !this._encryption) return;
+    this._encryption = { ...this._encryption, migration };
+    if (migration.running && !migration.off && this._syncError) {
+      this._syncError = null; // galt dem letzten Versuch
+      this._refreshState();
+    }
+    this._renderEncryption();
+  }
+
+  _renderEncryption() {
+    const options = { offline: this._offline, syncError: this._syncError };
+    const view = this._encryption && describeEncryption(this._encryption, options);
+    this.encryptionGroup.hidden = !view;
+    if (!view) return;
+    this.encryptionState.textContent = view.state;
+    showEncryption(this.encryptionView, view, async (action) => {
+      await this.onEncryptionActionCallback?.(action);
+      await this._refreshEncryption();
+      this.encryptionGroup.scrollIntoView?.({ block: 'nearest' }); // mit dem Grund ist sie höher
+      // Der Knopf, zu dem der Dialog den Fokus zurückgab, kann inzwischen weg sein
+      const { cancel, button } = this.encryptionView;
+      if (document.activeElement === document.body) [cancel, button].find((b) => !b.hidden)?.focus();
+    });
+  }
+
+  // ── Protokoll ──────────────────────────────────────────────────────────────
 
   async _loadActivityLog() {
     try {
-      const entries = await tauri.listActivityLog();
-      this._renderActivityLog(entries);
+      this._renderActivityLog(await tauri.listActivityLog());
     } catch (error) {
       console.error('Failed to load activity log:', error);
     }
   }
 
   _renderActivityLog(entries) {
-    this.activityLogList.innerHTML = '';
-    this.activityLogEmpty.classList.toggle('hidden', entries.length > 0);
-    for (const entry of entries) {
-      this.activityLogList.appendChild(this._buildActivityRow(entry));
-    }
-  }
-
-  _buildActivityRow(entry) {
-    const row = document.createElement('div');
-    row.className = 'activity-log-row';
-
-    const time = document.createElement('span');
-    time.className = 'activity-log-row-time';
-    time.textContent = new Date(entry.ts).toLocaleString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-
-    const text = document.createElement('span');
-    text.className = 'activity-log-row-text';
-    text.textContent = this._describeActivityEntry(entry);
-
-    row.append(time, text);
-    return row;
+    this.activityLogEmpty.hidden = entries.length > 0;
+    this.activityLogClearBtn.hidden = entries.length === 0;
+    this.activityLogList.replaceChildren(
+      ...entries.map((entry) => {
+        const row = document.createElement('div');
+        row.className = 'settings-row';
+        const text = document.createElement('div');
+        text.textContent = this._describeActivityEntry(entry);
+        const time = document.createElement('time');
+        time.textContent = ago(entry.ts);
+        time.title = new Date(entry.ts).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'medium' });
+        row.append(text, time);
+        return row;
+      }),
+    );
   }
 
   /** Notiz existiert evtl. nicht mehr → Titel kommt aus dem Eintrag, kein Storage-Lookup. */
@@ -498,291 +618,103 @@ export class SettingsDialog {
     return subject ? `${label}: ${subject}${why}` : `${label}${why}`;
   }
 
-  async _handleClearActivityLog() {
+  async _clearActivityLog() {
     const confirmed = await dialogService.confirm({
-      title: 'Clear Activity Log',
-      message: 'Delete the local activity log? This only affects this device.',
-      confirmText: 'Clear',
-      cancelText: 'Cancel',
-      type: 'danger',
+      title: 'Clear activity log?',
+      message: 'This only affects this computer. Your notes stay as they are.',
+      confirmText: 'Clear log',
+      danger: true,
     });
     if (!confirmed) return;
     try {
       await tauri.clearActivityLog();
       this._renderActivityLog([]);
     } catch (error) {
-      await dialogService.error({ title: 'Clear Failed', message: error.message || String(error) });
+      await dialogService.error({ title: 'Log not cleared', message: error.message || String(error) });
     }
   }
 
-  hide() {
-    this.dialog.classList.add('hidden');
+  // ── Updates (nur Windows) ──────────────────────────────────────────────────
+
+  _showUpdate(title, hint = '') {
+    const version = this._pendingUpdateVersion;
+    this.updateStatus.textContent = title ?? (version ? `Version ${version} is available` : 'Look for a new version');
+    this.updateHint.textContent = hint;
+    this.installUpdateBtn.hidden = !version;
   }
 
-  handleCancel() {
-    if (this.originalTheme) {
-      this.selectTheme(this.originalTheme);
-    }
-    // Restore original font size
-    if (this._originalFontSize) {
-      this.applyFontSize(this._originalFontSize);
-    }
-    this.hide();
-  }
-
-  _normalizeUrl(u) {
-    return (u || '').trim().replace(/\/+$/, '');
-  }
-
-  /**
-   * A server change only counts if a real URL swap happened while already connected.
-   * Empty→filled (first-time setup) and filled→empty (server removed) are NOT changes —
-   * both are handled by the existing silent connect/disconnect path (Android parity).
-   */
-  _isServerReallyChanged(oldUrl, newUrl) {
-    const o = this._normalizeUrl(oldUrl);
-    const n = this._normalizeUrl(newUrl);
-    if (!o && n) return false;
-    if (o && !n) return false;
-    return o !== n;
-  }
-
-  _revertTargetFields() {
-    this.serverUrlInput.value = this._confirmedServerUrl;
-    this.serverUsernameInput.value = this._loadedCreds.username;
-    this.serverPasswordInput.value = this._loadedCreds.password;
-    this.syncFolderInput.value = this._confirmedSyncFolder;
-  }
-
-  _setSaveBusy(busy) {
-    this.saveBtn.disabled = busy;
-    this.cancelBtn.disabled = busy;
-    this.saveBtn.textContent = busy ? 'Switching…' : 'Save';
-  }
-
-  _updateConnectionSubtitle(folder) {
-    const el = document.getElementById('connection-folder-subtitle');
-    if (el) el.textContent = folder ? `Folder: ${folder}` : '';
-  }
-
-  _updateMarkdownSubtitle(enabled) {
-    const el = document.getElementById('markdown-nav-sublabel');
-    if (el) el.textContent = enabled ? 'Auto-Sync: On' : 'Auto-Sync: Off';
-  }
-
-  _updateImageCompressionHint(mode) {
-    const el = document.getElementById('image-compression-hint');
-    if (!el) return;
-    const hints = {
-      compressed: 'WebP, resized to max. 1920px. Smaller files; strips EXIF/GPS location data.',
-      lossless: 'WebP without quality loss, resized to max. 1920px. Larger files; strips EXIF/GPS data.',
-      original: 'Keeps the file as-is, unresized. Largest files; keeps EXIF/GPS location data.',
-    };
-    el.textContent = hints[mode] || hints.compressed;
-  }
-
-  async _persist(settings, creds) {
-    await tauri.saveSettings(settings);
-    // Update tray runtime state immediately (no restart needed)
-    await tauri.updateTraySetting(settings.minimize_to_tray);
-    if (creds.url && creds.username && creds.password) await tauri.saveCredentials(creds);
-  }
-
-  async _finishSave(settings) {
-    // false → true transition: backfill the mirror for all existing notes (only matters
-    // online — offline mode never syncs).
-    if (!settings.offline_mode && settings.markdown_export && !this._previousMarkdownExport) {
-      await tauri.backfillMarkdown();
-    }
-    this.applyTheme(settings.theme);
-    if (this.onReconnectCallback) await this.onReconnectCallback();
-    this._updateConnectionSubtitle(settings.sync_folder);
-    this._updateMarkdownSubtitle(settings.markdown_export);
-    if (this.onSaveCallback) this.onSaveCallback(settings);
-    this.hide();
-  }
-
-  /**
-   * The server or the folder of a working connection changed. Ask everything first: until the user
-   * has decided, nothing is stored.
-   * @returns {Promise<boolean>} false if the old target stays
-   */
-  async _switchTarget(kind, settings, creds) {
-    const target = [creds.url, creds.username, creds.password, settings.sync_folder];
-    const { at_risk, local_only } = await tauri.countUnsynced();
-    const choice = await dialogService.confirmRemoteTargetChange({ kind, atRisk: at_risk });
-    if (choice === null) return false;
-    const replace = choice === 'replace';
-    if (replace && local_only > 0) {
-      const ok = await dialogService.confirm({
-        title: 'Delete local-only notes?',
-        type: 'danger',
-        confirmText: 'Switch & Delete',
-        cancelText: 'Cancel',
-        message: `${local_only} note(s) exist only on this device and were never uploaded. They will be permanently deleted when switching to the new target.`,
-      });
-      if (!ok) return false;
-    }
-
-    const run = async (secret = null) => {
-      // Stored first: a switch interrupted by a crash then continues with the new target.
-      await this._persist(settings, creds);
+  async _checkUpdates() {
+    this.checkUpdatesBtn.disabled = true;
+    this._pendingUpdateVersion = null;
+    this._showUpdate('Checking…');
+    // GitHub antwortet manchmal erst beim zweiten Mal
+    for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        if (replace) {
-          await tauri.replaceWithNewTarget(...target, secret);
-        } else {
-          await tauri.migrateToNewTarget();
-          if (!(await tauri.connect(...target))) throw new Error('Could not connect to the new target.');
-        }
-      } catch (e) {
-        await this._persist(this._loadedSettings, this._loadedCreds);
-        throw e;
+        this._pendingUpdateVersion = await tauri.checkForUpdates();
+        if (this._pendingUpdateVersion) this._showUpdate(undefined, 'The app closes for a moment while it installs.');
+        else this._showUpdate('Up to date', `Version ${this.appVersionEl.textContent}`);
+        break;
+      } catch (error) {
+        if (attempt === 3) this._showUpdate('Could not check for updates', error.message || String(error));
+        else await new Promise((r) => setTimeout(r, 2000));
       }
-    };
-
-    this._setSaveBusy(true);
-    try {
-      // Throws if the server can't be reached. Without this, "take along" had already reset every note.
-      await tauri.testConnection(...target);
-      if (replace && (await tauri.e2eeCheck(...target)).blocked === 'e2ee_active') {
-        return await dialogService.confirmAsync({
-          title: 'Unlock sync folder',
-          message:
-            'The new sync folder is end-to-end encrypted. Enter its passphrase or recovery code. The notes on this computer are then replaced.',
-          confirmText: 'Unlock & Switch',
-          secret: 'Passphrase or recovery code',
-          submit: run,
-        });
-      }
-      await run();
-      return true;
-    } catch (e) {
-      await dialogService.error({ title: 'Switch Failed', message: `${e.message || e}` });
-      return false;
-    } finally {
-      this._setSaveBusy(false);
     }
+    this.checkUpdatesBtn.disabled = false;
   }
 
-  async handleSave() {
+  async _installUpdate() {
+    this.installUpdateBtn.disabled = true;
+    this.checkUpdatesBtn.disabled = true;
+    this._showUpdate('Installing…');
     try {
-      const offline = this.offlineCheckbox.checked;
-      const syncFolderValue = this.syncFolderInput.value.trim();
-      const settings = {
-        theme: this._currentTheme,
-        autosave: this.autosaveCheckbox.checked,
-        minimize_to_tray: this.trayCheckbox.checked,
-        autostart: this.autostartCheckbox.checked,
-        sync_folder: syncFolderValue || 'notes',
-        update_notifications: this.updateNotificationsCheckbox.checked,
-        default_open_mode: this.defaultOpenModeSelect.value,
-        font_size: this._currentFontSize,
-        offline_mode: offline,
-        markdown_export: this.markdownExportCheckbox.checked,
-        image_compression_mode: this.imageCompressionSelect.value,
-        default_image_size_percent: Number(this.defaultImageSizeSelect.value),
-      };
-
-      const url = this.serverUrlInput.value.trim();
-      const username = this.serverUsernameInput.value.trim();
-      const password = this.serverPasswordInput.value;
-      const creds = { url, username, password };
-
-      // Gate: server and/or folder actually changed on an already-confirmed connection. Going
-      // offline never needs it, nor does first-time setup, a credential-only edit or offline→online
-      // with the same target: none of these move notes between different remote destinations.
-      const serverChanged = !offline && this._isServerReallyChanged(this._confirmedServerUrl, url);
-      const folderChanged =
-        !offline && this._hadConfirmedConnection && settings.sync_folder !== this._confirmedSyncFolder;
-      if (serverChanged || folderChanged) {
-        const kind = serverChanged && folderChanged ? 'both' : serverChanged ? 'server' : 'folder';
-        if (!(await this._switchTarget(kind, settings, creds))) {
-          this._revertTargetFields();
-          return; // stay open, nothing changed
-        }
-      } else {
-        await this._persist(settings, creds);
-        if (offline && !this._previousOffline) await tauri.disconnect();
-        if (!offline && url && username && password) {
-          const ok = await tauri.connect(url, username, password, settings.sync_folder);
-          if (!ok) {
-            await dialogService.error({
-              title: 'Connection Failed',
-              message: 'Could not connect. Saved offline; check server details.',
-            });
-          }
-        }
-      }
-      await this._finishSave(settings);
+      await tauri.installUpdate();
+      // Die App wird beendet, hierhin kommt es normalerweise nicht
     } catch (error) {
-      console.error('Failed to save settings:', error);
-      await dialogService.error({
-        title: 'Settings Error',
-        message: 'Failed to save settings. Please try again.',
-      });
+      this._showUpdate('The update could not be installed', error.message || String(error));
+    } finally {
+      this.installUpdateBtn.disabled = false;
+      this.checkUpdatesBtn.disabled = false;
     }
   }
 
-  renderThemeGrid() {
-    this.themeGrid.innerHTML = '';
-    for (const t of THEMES) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'theme-card';
-      btn.dataset.themeId = t.id;
-      btn.setAttribute('aria-pressed', 'false');
-      const dots = t.swatch.map((c) => `<i style="background:${c}"></i>`).join('');
-      btn.innerHTML = `<span class="theme-swatch">${dots}</span><span class="theme-name">${t.label}</span>`;
-      btn.addEventListener('click', () => this.selectTheme(t.id));
-      this.themeGrid.appendChild(btn);
-    }
-  }
+  // ── Aussehen ───────────────────────────────────────────────────────────────
 
-  selectTheme(id) {
-    this.applyTheme(id);
-    for (const card of this.themeGrid.querySelectorAll('.theme-card')) {
-      card.setAttribute('aria-pressed', String(card.dataset.themeId === id));
-    }
+  /** Jede Vorschau trägt data-theme und data-mode ihres Themes und rechnet damit in dessen Farben. */
+  _renderThemes() {
+    const [red, green] = [NOTE_COLORS[0], NOTE_COLORS[3]].map(
+      ({ light }) => `<i class="has-color" style="${tint(light).style}"></i>`,
+    );
+    const colors = (id) => `data-theme="${id}" data-mode="${MODE_BY_ID[id]}"`;
+    this.themeGrid.innerHTML = THEMES.map(({ id, label }) => {
+      const [list, note] = id === 'system' ? systemThemes() : [id, id];
+      return `<button type="button" class="theme" data-value="${id}">
+          <span class="theme-preview" aria-hidden="true">
+            <span ${colors(list)}>${red}<i></i>${green}</span>
+            <span ${colors(note)}><span>Aa<u></u></span></span>
+          </span>${label}</button>`;
+    }).join('');
   }
 
   applyTheme(theme) {
     this._currentTheme = theme;
-    const root = document.documentElement;
-    const kde = root.getAttribute('data-desktop') === 'kde';
-
     let effective = theme;
-    if (theme === 'system') {
-      const dark = this._mql.matches;
-      effective = kde ? (dark ? 'breeze-dark' : 'breeze-light') : dark ? 'dark' : 'light';
-    } else if (!THEME_IDS.has(theme)) {
-      effective = 'light';
-    }
+    if (theme === 'system') effective = systemThemes()[this._mql.matches ? 0 : 1];
+    else if (!THEME_IDS.has(theme)) effective = 'light';
 
-    if (effective === 'light') {
-      root.removeAttribute('data-theme');
-    } else {
-      root.setAttribute('data-theme', effective);
-    }
-    root.setAttribute('data-mode', MODE_BY_ID[effective] || 'light');
+    const root = document.documentElement;
+    root.setAttribute('data-theme', effective);
+    root.setAttribute('data-mode', MODE_BY_ID[effective]);
   }
 
   applyFontSize(value) {
-    this._currentFontSize = value in FONT_SCALE ? value : 'system';
-    document.documentElement.style.setProperty('--font-scale', FONT_SCALE[this._currentFontSize]);
-  }
-
-  _setActiveChip(value) {
-    this._currentFontSize = value in FONT_SCALE ? value : 'system';
-    for (const chip of this.fontSizeChips.querySelectorAll('.chip')) {
-      chip.classList.toggle('active', chip.dataset.value === this._currentFontSize);
-    }
+    document.documentElement.style.setProperty('--font-scale', FONT_SCALE[value] ?? 1);
   }
 
   async loadAndApplyTheme() {
     try {
       const settings = await tauri.getSettings();
       this.applyTheme(settings.theme);
-      this.applyFontSize(settings.font_size || 'system');
+      this.applyFontSize(settings.font_size);
       return settings;
     } catch (error) {
       console.error('Failed to load theme:', error);
@@ -791,16 +723,14 @@ export class SettingsDialog {
     }
   }
 
-  onSave(callback) {
-    this.onSaveCallback = callback;
+  /** Nach jeder Änderung, mit allen Einstellungen. */
+  onChange(callback) {
+    this.onChangeCallback = callback;
   }
 
+  /** `{ online, switched }`, `switched` nach einem Wechsel von Server oder Ordner. */
   onReconnect(callback) {
     this.onReconnectCallback = callback;
-  }
-
-  onViewChangelog(callback) {
-    this.onViewChangelogCallback = callback;
   }
 
   onEncryptionAction(callback) {

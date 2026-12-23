@@ -2,13 +2,22 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
 import { ChangelogDialog } from './components/ChangelogDialog.js';
 import { NoteEditor } from './components/NoteEditor.js';
-import { NotesList } from './components/NotesList.js';
+import { NotesList, needsDecision } from './components/NotesList.js';
 import { SettingsDialog } from './components/SettingsDialog.js';
 import { UpdateToast } from './components/UpdateToast.js';
 import { dialogService } from './services/DialogService.js';
 import noteService from './services/noteService.js';
 import * as tauri from './services/tauri.js';
-import { encryptionWarning } from './utils/encryption.js';
+import { encryptionWarning, questionText, showEncryption, startError } from './utils/encryption.js';
+import { errorText } from './utils/errorText.js';
+import { createFolder } from './utils/folderMenu.js';
+import { fillIcons, icon } from './utils/icons.js';
+import { closeMenu, menuIsOpen, noPageMenu, onMenuKey, openMenu, openPop } from './utils/menu.js';
+import { isNarrow } from './utils/narrow.js';
+import { ago } from './utils/time.js';
+
+const LAST_SYNC_KEY = 'lastSyncAt';
+const LOCAL_FOLDERS_KEY = 'localFoldersChecked';
 
 /**
  * Main Application
@@ -25,26 +34,35 @@ export class App {
     this.mainContainer = document.getElementById('main-container');
     this.newNoteBtn = document.getElementById('new-note-btn');
     this.newChecklistBtn = document.getElementById('new-checklist-btn');
+    this.addBtn = document.getElementById('add-btn');
     this.syncBtn = document.getElementById('sync-btn');
+    this.syncIcon = document.getElementById('sync-icon');
+    this.syncLabel = document.getElementById('sync-label');
     this.syncBlockedBanner = document.getElementById('sync-blocked-banner');
+    this.syncBlockedTitle = document.getElementById('sync-blocked-title');
     this.syncBlockedText = document.getElementById('sync-blocked-text');
+    this.syncBlockedProgress = document.getElementById('sync-blocked-progress');
     this.syncBlockedBtn = document.getElementById('sync-blocked-btn');
-    this.selectModeBtn = document.getElementById('select-mode-btn');
+    this.localFoldersHint = document.getElementById('local-folders-hint');
     this.settingsBtn = document.getElementById('settings-btn');
+    this.noteBackBtn = document.getElementById('note-back-btn');
 
     // F6: Batch Actions
+    this.listHeader = document.getElementById('list-header');
     this.batchActionsBar = document.getElementById('batch-actions');
     this.batchDeleteBtn = document.getElementById('batch-delete-btn');
     this.batchCancelBtn = document.getElementById('batch-cancel-btn');
     this.batchPinBtn = document.getElementById('batch-pin-btn');
-    this.batchUnpinBtn = document.getElementById('batch-unpin-btn');
     this.batchColorBtn = document.getElementById('batch-color-btn');
     this.batchMoveBtn = document.getElementById('batch-move-btn');
     this.batchArchiveBtn = document.getElementById('batch-archive-btn');
-    this.newFolderBtn = document.getElementById('new-folder-btn');
     this.trashViewBtn = document.getElementById('trash-view-btn');
     this.archiveViewBtn = document.getElementById('archive-view-btn');
-    this.selectionCount = this.batchActionsBar?.querySelector('.selection-count');
+    this.selectionCount = this.batchActionsBar.querySelector('.selection-count');
+
+    // Stand der Synchronisation für die Fußzeile, der Zeitpunkt überlebt einen Neustart
+    this.online = false;
+    this.syncState = { busy: false, error: null, paused: false, at: Number(localStorage.getItem(LAST_SYNC_KEY)) || 0 };
 
     this.init();
   }
@@ -64,40 +82,23 @@ export class App {
 
     // Load theme
     const settings = await this.settingsDialog.loadAndApplyTheme();
-    if (settings) {
-      this.noteEditor.setAutosave(settings.autosave);
-      this.noteEditor.setDefaultOpenMode(settings.default_open_mode);
-      this.noteEditor.setImageCompressionMode(settings.image_compression_mode);
-      this.noteEditor.setDefaultImageSizePercent(settings.default_image_size_percent);
-    }
+    if (settings) this._applySettings(settings);
 
     // 'notes-synced' zuerst registrieren (lokale IPC, quasi sofort) — läuft damit
     // garantiert vor dem Hintergrund-Connect weiter unten, der das Event irgendwann
     // emittieren kann.
-    listen('notes-synced', async () => {
-      noteService.firstSyncPending = false;
+    listen('notes-synced', async ({ payload: error }) => {
+      this._syncFinished(error);
       this.refreshSyncBlocked();
       await noteService.reload();
-      const openNote = this.noteEditor.currentNote;
-      if (!openNote) return;
-      const updated = noteService.notes.find((n) => n.id === openNote.id);
-      if (!updated) return;
-      // Backend CONFLICT ist das autoritative Signal für „anderes Gerät hat editiert".
-      // updatedAt-Vergleich allein liefert False-Positives: eigener Autosave bumpt den Timestamp.
-      if (updated.syncStatus === 'CONFLICT') {
-        await this.noteEditor.handleServerConflict();
-      } else if (!this.noteEditor.isDirty() && updated.updatedAt > openNote.updatedAt) {
-        // Konfliktfreies Update von einem anderen Gerät, keine lokalen ungespeicherten Edits.
-        // noteService.notes enthält NoteMetadata (kein deviceId) — volles Note-Objekt holen.
-        const fullNote = await noteService.getNote(updated.id);
-        // Inzwischen gewechselt, weitergetippt oder gespeichert: Editor in Ruhe lassen.
-        if (this.noteEditor.currentNote === openNote && !this.noteEditor.isDirty()) this.noteEditor.loadNote(fullNote);
-      }
+      await this.noteEditor.refresh();
     });
+    listen('save-now', ({ payload: quitting }) => this.saveNow(quitting));
+    listen('e2ee-progress', ({ payload }) => this.showMigration(payload));
 
     // Lokalen Online/Offline-Status prüfen und Haupt-UI SOFORT zeigen — local_store-Reads
     // sind unmittelbar, kein Netzwerk. Der eigentliche Server-Connect (Netzwerk-Roundtrip,
-    // bis zu 30s Timeout) läuft dahinter im Hintergrund weiter (siehe _backgroundConnect).
+    // bis zu 30s Timeout) läuft dahinter im Hintergrund weiter (siehe reconnect).
     await this.checkAutoConnect();
 
     // Post-Update "What's new"-Teaser (alle Plattformen, kein Netzwerk) — unabhängig vom
@@ -152,7 +153,7 @@ export class App {
 
     document.addEventListener('mousemove', (e) => {
       if (!dragging) return;
-      const w = Math.max(150, Math.min(520, startWidth + e.clientX - startX));
+      const w = Math.max(240, Math.min(520, startWidth + e.clientX - startX));
       root.style.setProperty('--sidebar-width', `${w}px`);
     });
 
@@ -226,63 +227,56 @@ export class App {
 
   setupEventListeners() {
     // Notes list selection
-    this.notesList.onSelect((note) => this.noteEditor.loadNote(note));
+    this.notesList.onSelect((id) => this.openNote(id));
+    // Aktionen in der Liste ändern auch die offene Notiz: vorher sichern, nachher übernehmen
+    this.notesList.beforeChange = () =>
+      this.noteEditor.flush({ force: this.notesList.selectedIds.has(this.noteEditor.currentNote?.id) });
+    this.notesList.afterChange = async () => {
+      const { readOnly } = this.noteEditor;
+      await this.noteEditor.refresh();
+      // In den Papierkorb oder ins Archiv gelegt: schließen, wie über das Menü der Notiz
+      if (!readOnly && this.noteEditor.readOnly) this.noteEditor.clear();
+    };
 
     // F6: Notes list selection mode changes
     this.notesList.onSelectionChange((state) => {
-      if (state.selectionMode) {
-        this.batchActionsBar.style.display = 'flex';
-        this.selectionCount.textContent = `${state.count} selected`;
-        this.selectModeBtn.classList.add('active');
-      } else {
-        this.batchActionsBar.style.display = 'none';
-        this.selectModeBtn.classList.remove('active');
-      }
+      this.batchActionsBar.hidden = !state.selectionMode;
+      this.listHeader.hidden = state.selectionMode;
+      this.selectionCount.textContent = state.count > 0 ? `${state.count} selected` : 'Select notes';
     });
 
     // Note editor delete
-    this.noteEditor.onDelete(() => this.notesList.refresh());
+    this.noteEditor.onClose(() => this.notesList.clearSelection());
 
-    // Settings save callback
-    this.settingsDialog.onSave((settings) => {
-      this.noteEditor.setAutosave(settings.autosave);
-      this.noteEditor.setDefaultOpenMode(settings.default_open_mode);
-      this.noteEditor.setImageCompressionMode(settings.image_compression_mode);
-      this.noteEditor.setDefaultImageSizePercent(settings.default_image_size_percent);
-    });
-
-    // Settings "View changelog" callback
-    this.settingsDialog.onViewChangelog(() => this.changelogDialog.showFull());
-
+    this.settingsDialog.onChange((settings) => this._applySettings(settings));
+    this.changelogDialog.onViewAll(() => this.openSettings('news'));
     this.settingsDialog.onEncryptionAction((action) => this.handleEncryption(action));
-
-    // Settings reconnect callback (offline toggle or sync folder changed)
-    this.settingsDialog.onReconnect(async () => {
-      try {
-        const s = await tauri.getSettings();
-        this._setOnline(s.offline_mode === false);
-      } catch (_e) {
-        /* keep current state */
-      }
-      await this.handleConnected();
+    this.settingsDialog.onReconnect(async ({ online, switched }) => {
+      this.syncState.error = null;
+      this._setOnline(online);
+      // Anderes Ziel: Die offene Notiz gibt es dort vielleicht nicht. Sonst bleibt alles, wie es ist.
+      if (switched) await this.handleConnected();
+      else await this.refreshSyncBlocked();
+      this.checkLocalFolders();
+      if (online) await this.handleSync();
     });
 
     // Toolbar buttons
-    this.newNoteBtn.addEventListener('click', () => this.handleNewNote());
-    this.newChecklistBtn.addEventListener('click', () => this.handleNewChecklist());
-    this.syncBtn.addEventListener('click', () => this.handleSync());
-    this.selectModeBtn.addEventListener('click', () => {
-      if (this.notesList.selectionMode) {
-        this.notesList.exitSelectionMode();
-      } else {
-        this.notesList.enterSelectionMode();
-      }
-    });
-    this.settingsBtn.addEventListener('click', () => {
-      // Speichern der Einstellungen leert den Editor (handleConnected).
-      if (this.noteEditor.isDirty()) this.noteEditor.save();
-      this.settingsDialog.show();
-    });
+    this.newNoteBtn.addEventListener('click', () => this.handleNew('TEXT'));
+    this.newChecklistBtn.addEventListener('click', () => this.handleNew('CHECKLIST'));
+    this.addBtn.addEventListener('click', () =>
+      openMenu(this.addBtn, [
+        { icon: 'note', label: 'New note', run: () => this.handleNew('TEXT') },
+        { icon: 'boxon', label: 'New checklist', run: () => this.handleNew('CHECKLIST') },
+        { icon: 'folder', label: 'New folder', run: () => this.handleNewFolder() },
+      ]),
+    );
+    this.syncBtn.addEventListener('click', () => this.showSyncState());
+    this.settingsBtn.addEventListener('click', () => this.openSettings());
+    this.noteBackBtn.addEventListener('click', () => this.closeNote());
+    window.addEventListener('blur', () => this.windowLeft());
+    document.getElementById('local-folders-sync').addEventListener('click', () => this.syncLocalFolders());
+    document.getElementById('local-folders-dismiss').addEventListener('click', () => this._localFoldersDone());
 
     // F6: Batch action buttons
     this.batchDeleteBtn?.addEventListener('click', () => {
@@ -292,26 +286,17 @@ export class App {
       this.notesList.exitSelectionMode();
     });
     this.batchPinBtn?.addEventListener('click', () => {
-      this.notesList.pinSelected(true);
-    });
-    this.batchUnpinBtn?.addEventListener('click', () => {
-      this.notesList.pinSelected(false);
+      this.notesList.pinSelected();
     });
     this.batchColorBtn?.addEventListener('click', () => {
-      this.notesList.colorSelected((ids, color) => this.noteEditor.applyListColor(ids, color));
+      this.notesList.colorSelected();
     });
     this.batchMoveBtn?.addEventListener('click', () => {
       this.notesList.moveSelected();
     });
     this.batchArchiveBtn?.addEventListener('click', () => {
-      const ids = this.notesList.getSelectedIds();
-      const notes = noteService.getNotes().filter((n) => ids.includes(n.id));
-      const allArchived = notes.length > 0 && notes.every((n) => !!n.archivedAt);
-      this.notesList.archiveSelected(!allArchived);
+      this.notesList.archiveSelected();
     });
-
-    // New folder button
-    this.newFolderBtn?.addEventListener('click', () => this.handleNewFolder());
 
     // Trash view button
     this.trashViewBtn?.addEventListener('click', async () => {
@@ -335,45 +320,51 @@ export class App {
 
     // Keep trash/archive button active state in sync with mode (handles Escape / back button exits)
     noteService.subscribe(() => {
-      this.trashViewBtn?.classList.toggle('active', noteService.isTrashMode());
-      this.archiveViewBtn?.classList.toggle('active', noteService.isArchiveMode());
+      this.trashViewBtn?.setAttribute('aria-pressed', String(noteService.isTrashMode()));
+      this.archiveViewBtn?.setAttribute('aria-pressed', String(noteService.isArchiveMode()));
+      this.renderSyncState();
+      if (!this.localFoldersHint.hidden) this.checkLocalFolders(); // über das Menü eines Ordners geändert
     });
+    setInterval(() => {
+      this.renderSyncState();
+      this.reconnect();
+    }, 60000);
+
+    document.addEventListener('keydown', onMenuKey);
+    document.addEventListener('contextmenu', noPageMenu);
 
     // F1: Global keyboard shortcuts
     document.addEventListener('keydown', (e) => {
-      // Only handle when main container is visible (connected)
-      if (this.mainContainer.classList.contains('hidden')) return;
-
-      // Don't intercept when typing in dialogs
-      if (e.target.closest('.dialog:not(.hidden)')) return;
+      // Nicht vor dem ersten Anzeigen, hinter einem Dialog oder während das Ziel wechselt (inert)
+      if (this.mainContainer.classList.contains('hidden') || this.mainContainer.inert || dialogService.isOpen) return;
 
       // Ctrl+N → New Note
       if (e.ctrlKey && !e.shiftKey && e.key === 'n') {
         e.preventDefault();
-        this.handleNewNote();
+        this.settingsDialog.hide();
+        this.handleNew('TEXT');
         return;
       }
 
       // Ctrl+Shift+N → New Checklist
       if (e.ctrlKey && e.shiftKey && e.key === 'N') {
         e.preventDefault();
-        this.handleNewChecklist();
+        this.settingsDialog.hide();
+        this.handleNew('CHECKLIST');
         return;
       }
 
       // Ctrl+S → Force save current note
       if (e.ctrlKey && e.key === 's') {
         e.preventDefault();
-        if (this.noteEditor.currentNote) {
-          this.noteEditor.save();
-        }
+        this.noteEditor.flush();
         return;
       }
 
       // Ctrl+P → Print the open note (instead of the WebView printing the whole app UI)
       if (e.ctrlKey && e.key === 'p') {
         e.preventDefault();
-        if (this.noteEditor.currentNote) {
+        if (this.noteEditor.currentNote && !this.settingsDialog.isOpen) {
           this.noteEditor.print();
         }
         return;
@@ -382,26 +373,131 @@ export class App {
       // Ctrl+F → Focus search input
       if (e.ctrlKey && e.key === 'f') {
         e.preventDefault();
-        document.getElementById('search-input')?.focus();
+        this.settingsDialog.hide();
+        this.focusSearch();
         return;
       }
 
-      // Escape → Clear search / deselect
-      if (e.key === 'Escape' && !e.target.closest('.dialog')) {
-        const searchInput = document.getElementById('search-input');
-        if (document.activeElement === searchInput && searchInput.value) {
-          searchInput.value = '';
-          searchInput.dispatchEvent(new Event('input'));
-        }
-        return;
-      }
+      // Escape im schmalen Fenster: erst aus dem Text, dann zurück zur Liste. Was der Texteditor selbst
+      // braucht (Vorschläge schließen), hat er schon verhindert.
+      if (e.key !== 'Escape' || e.defaultPrevented || !isNarrow() || !this.noteEditor.currentNote) return;
+      if (menuIsOpen() || document.querySelector('dialog[open]')) return;
+      if (e.target.matches?.('textarea, [contenteditable="true"]')) e.target.blur();
+      else this.closeNote();
     });
+  }
+
+  _applySettings(settings) {
+    this.noteEditor.setAutosave(settings.autosave);
+    this.noteEditor.setDefaultOpenMode(settings.default_open_mode);
+    this.noteEditor.setImageCompressionMode(settings.image_compression_mode);
+    this.noteEditor.setDefaultImageSizePercent(settings.default_image_size_percent);
+  }
+
+  openSettings(section) {
+    this.noteEditor.flush(); // ein Wechsel des Servers leert den Editor
+    return this.settingsDialog.show(section);
   }
 
   _setOnline(online) {
     this.online = online;
-    document.documentElement.classList.toggle('is-offline', !online);
-    if (this.syncBtn) this.syncBtn.style.display = online ? '' : 'none';
+    this.renderSyncState();
+  }
+
+  /** `error`: Text vom Backend, null nach einem vollständigen Lauf. */
+  _syncFinished(error) {
+    this.syncState.busy = false;
+    this.syncState.error = error ?? null;
+    if (!error) {
+      this.syncState.at = Date.now();
+      localStorage.setItem(LAST_SYNC_KEY, String(this.syncState.at));
+    }
+    if (noteService.firstSyncPending) {
+      noteService.firstSyncPending = false;
+      noteService.notify(); // sonst steht in der leeren Liste weiter „Syncing…"
+    }
+    this._renderEncryption();
+    this.settingsDialog.refresh(this.syncState.error);
+  }
+
+  /** Was gerade gilt, das Wichtigste zuerst: [Symbol, Text in der Fußzeile, Überschrift, Erklärung]. */
+  _describeSync() {
+    const { busy, error, paused, at } = this.syncState;
+    const open = noteService.getNotes().filter(needsDecision).length;
+    const last = at ? `Last synced ${ago(at)}.` : 'Not synced yet on this computer.';
+    if (!this.online) return ['cloudoff', 'Offline mode', 'Offline mode is on', 'Your notes stay on this computer.'];
+    if (this.migration) {
+      const { progress, short, title: heading, text } = this.migration;
+      return [progress ? 'sync' : 'cloudwarn', short, heading, progress ? `${progress}. ${text}` : text];
+    }
+    if (busy) return ['sync', 'Syncing…', 'Syncing…', last];
+    if (paused) {
+      return [
+        'cloudwarn',
+        'Sync paused',
+        'Sync is paused',
+        'Your notes are saved on this computer. They sync again once the question about encryption is answered.',
+      ];
+    }
+    if (error) return ['cloudwarn', 'Sync failed', 'The last sync failed', `${errorText(error)} ${last}`];
+    if (open > 0) {
+      const notes = open === 1 ? '1 note' : `${open} notes`;
+      return [
+        'cloudwarn',
+        `${notes} to check`,
+        `${notes} ${open === 1 ? 'needs' : 'need'} a decision`,
+        `The others are synced. ${last}`,
+      ];
+    }
+    const local = this._localFolders().length;
+    const text = local ? `${last} ${local === 1 ? '1 folder stays' : `${local} folders stay`} on this computer.` : last;
+    return ['cloud', at ? `Synced ${ago(at)}` : 'Not synced yet', at ? 'Everything is synced' : 'Not synced yet', text];
+  }
+
+  renderSyncState() {
+    const [name, label, title, text] = this._describeSync();
+    if (this._syncIconName !== name) this.syncIcon.innerHTML = icon(name, 20);
+    this._syncIconName = name;
+    // Nur bei neuem Text anfassen, sonst liest ein Screenreader ihn jedes Mal vor. Den Zähler liest er nie.
+    this.syncLabel.setAttribute('aria-live', this.migration?.total ? 'off' : 'polite');
+    if (this.syncLabel.textContent !== label) this.syncLabel.textContent = label;
+    if (this.migration && this._syncBox?.isConnected) this._fillSyncBox(title, text);
+  }
+
+  _fillSyncBox(title, text) {
+    this._syncBox.querySelector('strong').textContent = title;
+    this._syncBox.querySelector('p').textContent = text;
+  }
+
+  showSyncState() {
+    const [, , title, text] = this._describeSync();
+    const { busy, paused, error } = this.syncState;
+    const box = document.createElement('div');
+    box.className = 'sync-state';
+    box.innerHTML = '<strong></strong><p></p><button type="button" class="btn-primary"></button>';
+    this._syncBox = box;
+    this._fillSyncBox(title, text);
+    const button = box.querySelector('button');
+    const conflict = !busy && !error && noteService.getNotes().find(needsDecision);
+    const [label, run] = !this.online
+      ? ['Connect a server', () => this.openSettings('connection')]
+      : this.migration
+        ? ['Open settings', () => this.openSettings('connection')]
+        : conflict
+          ? ['Decide now', () => this._showNote(conflict.id)]
+          : ['Sync now', () => this.handleSync()];
+    button.textContent = label;
+    button.hidden = !this.migration && (busy || paused);
+    button.addEventListener('click', () => {
+      closeMenu();
+      run();
+    });
+    openPop(this.syncBtn, [box], { label: title });
+  }
+
+  _showNote(id) {
+    this.settingsDialog.hide();
+    this.notesList.selectNote(id);
   }
 
   async checkAutoConnect() {
@@ -412,68 +508,293 @@ export class App {
       /* defaults below */
     }
 
-    // Sync button visibility tracks the offline_mode SETTING, not whether the
-    // connection currently succeeds — otherwise a momentarily-unreachable server
-    // at startup hides the button even though the user is in online mode.
+    // Follows the offline_mode SETTING, not whether the connection currently succeeds:
+    // a momentarily unreachable server is a failed sync, not offline mode.
     const online = !!settings && settings.offline_mode === false;
     this._setOnline(online);
+    noteService.firstSyncPending = online;
 
     // Lokale Notizen sofort laden & UI zeigen — muss NICHT auf den Server-Connect warten,
     // local_store ist die sofortige Quelle der Wahrheit (local-first seit v0.9.0).
     await this.handleConnected();
 
-    // Online mode: best-effort connect with saved credentials, als Fire-and-Forget im
-    // Hintergrund. Fehlerbehandlung bleibt wie zuvor rein informativ (console.log),
-    // kein blockierender Dialog — die UI ist zu diesem Zeitpunkt bereits sichtbar.
-    if (online) this._backgroundConnect(settings);
+    // Nicht awaiten, die UI ist schon sichtbar. Fehler stehen in der Fußzeile.
+    this.reconnect();
   }
 
-  // Netzwerk-Connect + ggf. Hintergrund-Sync, entkoppelt von der UI-Anzeige (checkAutoConnect
-  // wartet NICHT auf dieses Promise). Fehler werden nur geloggt, kein Dialog — ein
-  // Verbindungsfehlschlag beim Start bedeutet nur, dass Sync noch nicht live ist; der
-  // Sync-Button bleibt sichtbar und ein manueller/periodischer Sync kann es später erneut
-  // versuchen.
-  async _backgroundConnect(settings) {
+  /**
+   * Ohne Verbindung synchronisiert das Backend im Hintergrund nicht. Läuft beim Start und dann jede Minute,
+   * falls der Server da noch nicht erreichbar war (Autostart vor dem WLAN).
+   */
+  async reconnect() {
+    // Während in den Einstellungen verbunden wird, sind die gespeicherten Daten vielleicht erst halb die neuen
+    if (!this.online || this.syncState.busy || this.settingsDialog.connecting) return;
     try {
-      const credentials = await tauri.getCredentials();
-      if (credentials) {
-        await tauri.connect(credentials.url, credentials.username, credentials.password, settings.sync_folder || null);
-      }
+      await this._ensureConnected();
     } catch (error) {
-      console.log('Auto-connect failed:', error);
+      console.log('Not connected:', error);
+      // Inzwischen von anderer Stelle verbunden: dann gilt deren Ergebnis
+      if (this.online && !(await tauri.isConnected())) this._syncFinished(error.message || String(error));
     }
   }
 
   // Banner from the state the last sync stored, so it also shows after a restart without server.
   async refreshSyncBlocked() {
-    let warning = null;
     try {
-      warning = this.online ? encryptionWarning(await tauri.e2eeStatus()) : null;
+      this._encryption = this.online ? await tauri.e2eeStatus() : null;
     } catch (_e) {
-      /* keep hidden */
+      this._encryption = null; // keep hidden
     }
-    this.syncBlockedBanner.hidden = !warning;
-    if (!warning) return;
-    this.syncBlockedText.textContent = warning.text;
-    this.syncBlockedBtn.hidden = !warning.action;
-    this.syncBlockedBtn.textContent = warning.label ?? '';
-    this.syncBlockedBtn.onclick = () => this.handleEncryption(warning.action);
+    this._renderEncryption();
   }
 
-  /** Button in the banner and in the settings. `action`: see encryptionWarning. */
+  /** Stand beim Ein- und Ausschalten der Verschlüsselung, für jede Datei einmal. `null`: Es ist vorbei. */
+  showMigration(migration) {
+    // Solange der Dialog noch wartet, sähe es dahinter schon angefangen oder angehalten aus
+    if (this._starting) return;
+    // Beim Einschalten galt der Fehler dem letzten Versuch. Beim Ausschalten kommt er immer vom Sync selbst.
+    const { off } = migration ?? this._encryption?.migration ?? {};
+    if (!off && (!migration || migration.running)) this.syncState.error = null;
+    if (!migration) {
+      this.settingsDialog.refresh();
+      this.refreshSyncBlocked();
+      return;
+    }
+    this._encryption = { ...this._encryption, migration };
+    this._renderEncryption();
+    this.settingsDialog.showMigration(migration);
+  }
+
+  _renderEncryption() {
+    const warning = this.online && this._encryption ? encryptionWarning(this._encryption, this.syncState.error) : null;
+    // Nach einem Halt beim Ausschalten läuft der normale Sync weiter, den zeigt die Fußzeile
+    const { migration } = this._encryption ?? {};
+    this.migration = migration && (migration.running || !migration.off) ? warning : null;
+    this.syncState.paused = !!warning?.paused;
+    this.renderSyncState();
+    this.syncBlockedBanner.hidden = !warning;
+    if (!warning) return;
+    const view = {
+      title: this.syncBlockedTitle,
+      text: this.syncBlockedText,
+      progress: this.syncBlockedProgress,
+      button: this.syncBlockedBtn,
+    };
+    showEncryption(view, warning, (action) => this.handleEncryption(action));
+  }
+
+  /**
+   * Bis v0.17.0 konnte ein Ordner von selbst auf „nur auf diesem Gerät" springen: beim Start im Offline-Modus
+   * und beim ersten Verbinden. Ob es Absicht war, weiß nur der Nutzer, darum einmal fragen. Erst sinnvoll mit
+   * einem Server. Ohne solche Ordner ist die Frage erledigt: neue bleiben nur noch auf Wunsch hier.
+   */
+  checkLocalFolders() {
+    if (localStorage.getItem(LOCAL_FOLDERS_KEY)) return;
+    const names = this._localFolders();
+    if (names.length === 0) {
+      this._localFoldersDone();
+      return;
+    }
+    const one = names.length === 1;
+    const listed = names.slice(0, 3).map((name) => `“${name}”`);
+    if (names.length > 3) listed.push(`${names.length - 3} more`);
+    const last = listed.pop();
+    document.getElementById('local-folders-title').textContent = one
+      ? '1 folder is not synced'
+      : `${names.length} folders are not synced`;
+    document.getElementById('local-folders-text').textContent =
+      `${listed.length ? `${listed.join(', ')} and ` : ''}${last} ${one ? 'stays' : 'stay'} on this computer. ` +
+      'Earlier versions could switch this on by mistake. You can also change it in the menu of a folder.';
+    document.getElementById('local-folders-sync').textContent = one ? 'Sync this folder' : 'Sync all of them';
+    this.localFoldersHint.hidden = !this.online;
+  }
+
+  _localFolders() {
+    return noteService
+      .getFolders()
+      .filter((folder) => folder.localOnly)
+      .map((folder) => folder.name);
+  }
+
+  _localFoldersDone() {
+    localStorage.setItem(LOCAL_FOLDERS_KEY, '1');
+    this.localFoldersHint.hidden = true;
+  }
+
+  async syncLocalFolders() {
+    this.localFoldersHint.hidden = true;
+    try {
+      for (const name of this._localFolders()) await noteService.setFolderLocalOnly(name, false);
+      this._localFoldersDone();
+      await this.handleSync();
+    } catch (error) {
+      console.error('Failed to sync folders:', error);
+      await dialogService.error({ title: 'Folder not changed', message: error.message || String(error) });
+      this.checkLocalFolders();
+    }
+  }
+
+  /** Button in the banner and in the settings. `action`: see describeEncryption. */
   async handleEncryption(action) {
-    const done = action === 'unlock' ? await this._unlock() : await this._leaveEncryption();
-    if (done) await this.handleSync();
+    const { migration } = this._encryption ?? {};
+    if (action === 'turn_on') {
+      await this._turnOnEncryption();
+    } else if (action === 'turn_off') {
+      await this._turnOffEncryption();
+    } else if (action === 'retry_off') {
+      await this._retryTurningOff();
+    } else if (action === 'cancel' && migration?.off) {
+      await tauri.cancelEncryption(); // ohne Rückfrage, dabei geht nichts verloren
+    } else if (action === 'continue') {
+      await this._continueEncryption();
+    } else if (action === 'replace') {
+      const question = questionText({ ask: 'replace_leftover', text: migration.error });
+      if (await dialogService.confirm(question)) {
+        await this._continueEncryption(() => tauri.continueEncryption(true));
+      }
+    } else {
+      const run = { unlock: '_unlock', leave: '_leaveEncryption', cancel: '_cancelEncryption' }[action];
+      if (await this[run]()) await this.handleSync();
+    }
     await this.refreshSyncBlocked();
+  }
+
+  /** Vor dem Ein- und Ausschalten: kein offener Konflikt, und der Server antwortet. Sonst sagt ein Dialog, was fehlt. */
+  async _readyTo(what) {
+    const conflicts = noteService.getNotes().filter((note) => note.syncStatus === 'CONFLICT');
+    if (conflicts.length === 0) return this._reachServer();
+    const notes = conflicts.length === 1 ? '1 note was' : `${conflicts.length} notes were`;
+    const show = await dialogService.confirm({
+      title: 'Resolve the conflicts first',
+      message: `${notes} changed on two devices. Decide which version to keep, then ${what}.`,
+      confirmText: 'Show note',
+    });
+    if (show) this._showNote(conflicts[0].id);
+    return false;
+  }
+
+  /** Bis zur letzten Antwort ist nichts passiert. Danach kopiert das Backend im Hintergrund. */
+  async _turnOnEncryption() {
+    if (!(await this._readyTo('turn on encryption'))) return;
+
+    const secrets = await dialogService.newPassphrase(async (passphrase) => ({
+      passphrase,
+      code: await tauri.createRecoveryCode(),
+    }));
+    if (!secrets) return;
+    const start = async (confirmed) => {
+      this._starting = true;
+      try {
+        return await tauri.startEncryption(secrets.passphrase, secrets.code, confirmed);
+      } catch (error) {
+        // Ein anderes Gerät war schneller: Der Sync merkt sich die Sperre, dann gibt es „Unlock"
+        if (String(error).startsWith('Sync paused')) this.handleSync();
+        throw new Error(startError(error));
+      } finally {
+        this._starting = false;
+      }
+    };
+    let answer;
+    do {
+      if (!(await dialogService.showRecoveryCode(secrets.code))) return;
+      answer = await dialogService.typeRecoveryCode(secrets.code, () => start({}));
+    } while (answer === 'back');
+    await this._answerQuestions(answer, start);
+  }
+
+  /** Der Dialog wartet auf Sync und Prüfung. Danach schreibt das Backend im Hintergrund alles zurück. */
+  async _turnOffEncryption() {
+    if (!(await this._readyTo('turn off encryption'))) return;
+    await dialogService.confirmAsync({
+      title: 'Turn off encryption?',
+      message: [
+        'Your notes, folders and images will be stored readable on the server again. The encrypted copy is deleted once everything is written and checked.',
+        'Your other devices stop syncing until you confirm there that encryption was turned off. The passphrase and the recovery code no longer apply.',
+        'If this is interrupted, encryption stays on. Readable files written so far stay on the server.',
+      ].join('\n\n'),
+      confirmText: 'Turn off',
+      danger: true,
+      submit: async () => {
+        this._starting = true;
+        try {
+          await tauri.turnOffEncryption();
+        } catch (error) {
+          throw new Error(startError(error));
+        } finally {
+          this._starting = false;
+        }
+      },
+    });
+  }
+
+  /** „Try again" nach einem Halt. Woran es diesmal liegt, steht danach im Stand vom Backend. */
+  async _retryTurningOff() {
+    if (!(await this._readyTo('turn off encryption'))) return;
+    this.showMigration({ ...this._encryption.migration, running: true, phase: 'SOURCE', error: null });
+    try {
+      await tauri.turnOffEncryption();
+    } catch (error) {
+      console.error('Encryption is still on:', error);
+    }
+  }
+
+  async _cancelEncryption() {
+    const cancel = 'Keep going';
+    const answer = await dialogService.confirmAsync({
+      title: 'Cancel encryption?',
+      message:
+        'The unfinished encrypted copy is deleted from the server. Your notes stay on this computer and readable on the server. The passphrase and the recovery code no longer apply.',
+      confirmText: 'Cancel encryption',
+      danger: true,
+      cancel,
+      submit: () => tauri.cancelEncryption({}),
+    });
+    return this._answerQuestions(answer, tauri.cancelEncryption, cancel);
+  }
+
+  /**
+   * Fragt, bis das Backend nichts mehr wissen will. Nach jedem Ja derselbe Befehl mit allen Antworten.
+   * @returns {Promise<boolean>} false: abgebrochen
+   */
+  async _answerQuestions(answer, run, cancel) {
+    let confirmed = {};
+    let question = answer;
+    while (question.ask) {
+      const { sync_folder } = await tauri.getSettings();
+      confirmed = { ...confirmed, [question.ask]: true };
+      question = await dialogService.confirmAsync({
+        ...questionText(question, sync_folder || 'notes'),
+        cancel,
+        submit: () => run(confirmed),
+      });
+    }
+    return question;
+  }
+
+  /** `run` endet erst mit dem Auftrag. Dass etwas passiert, soll gleich zu sehen sein. */
+  async _continueEncryption(run) {
+    const { migration } = this._encryption ?? {};
+    if (migration) this.showMigration({ ...migration, running: true, done: 0, total: 0, error: null, ask: null });
+    await this.handleSync(run);
+  }
+
+  async _reachServer() {
+    try {
+      await this._ensureConnected();
+      return true;
+    } catch (error) {
+      await dialogService.error({ title: 'Server not reachable', message: error.message || String(error) });
+      return false;
+    }
   }
 
   _unlock() {
     return dialogService.confirmAsync({
       title: 'Unlock sync folder',
       message:
-        'Enter the passphrase or the recovery code. Changes made on this computer and on your other devices are merged. If the same note was changed on both sides, you decide.',
+        'Changes made on this computer and on your other devices are merged. If the same note was changed on both sides, you decide.',
       confirmText: 'Unlock',
-      secret: 'Passphrase or recovery code',
+      secret: true,
       submit: (secret) => this._switchEncryption(() => tauri.joinEncryption(secret)),
     });
   }
@@ -491,10 +812,10 @@ export class App {
       ? ' Encrypted notes are still on the server, so the file was probably deleted by mistake. Restore it to keep the encryption.'
       : '';
     return dialogService.confirmAsync({
-      title: 'Was encryption turned off on another device?',
+      title: 'Was encryption turned off?',
       message: `If yes, your notes, folders and images will be stored readable on the server again. If not, cancel and check the server. Syncing then stays paused and nothing on the server is changed.${warning}`,
-      confirmText: 'Yes, sync without encryption',
-      type: 'danger',
+      confirmText: 'Sync without encryption',
+      danger: true,
       submit: () => this._switchEncryption(() => tauri.leaveEncryption()),
     });
   }
@@ -503,38 +824,29 @@ export class App {
   // and reloaded after, otherwise the editor would write its old text over a merged one.
   async _switchEncryption(run) {
     await this._ensureConnected();
-    await this.noteEditor.save();
-    if (this.noteEditor.isDirty()) throw new Error('The open note could not be saved. Try again.');
+    if (!(await this.noteEditor.flush())) throw new Error('The open note could not be saved. Try again.');
     await run();
     await noteService.reload();
-    const open = this.noteEditor.currentNote;
-    const note = open && (await noteService.getNote(open.id).catch(() => null));
-    if (note && note.updatedAt !== open.updatedAt) this.noteEditor.loadNote(note);
+    await this.noteEditor.refresh();
   }
 
   async handleConnected() {
     this.refreshSyncBlocked();
     // Clear editor and selection state before loading new folder
     this.noteEditor.clear();
-    this.notesList.clearSelection();
     noteService.setCurrentFolder(null);
 
     // Show main container
     this.splash?.classList.add('hidden');
     this.mainContainer.classList.remove('hidden');
 
-    // Load notes and folders in parallel
-    if (this.online) noteService.firstSyncPending = true;
     try {
       await noteService.reload();
-      if (noteService.notes.length > 0) noteService.firstSyncPending = false;
+      this.checkLocalFolders();
     } catch (error) {
       noteService.firstSyncPending = false;
       console.error('Failed to load notes:', error);
-      await dialogService.error({
-        title: 'Load Failed',
-        message: 'Failed to load notes from server',
-      });
+      await dialogService.error({ title: 'Notes not loaded', message: error.message || String(error) });
     }
   }
 
@@ -542,98 +854,101 @@ export class App {
     try {
       if (noteService.getFolders().length === 0) {
         const confirmed = await dialogService.confirm({
-          title: 'Compatibility Notice',
-          message:
-            'Notes moved into folders will not be visible in older versions of the Android app. Folder support requires Android app version 2.7.0 or later.\n\nContinue?',
+          title: 'Do you use the Android app?',
+          message: 'Notes in folders only show up there from version 2.7.0 on.',
+          confirmText: 'Continue',
         });
         if (!confirmed) return;
       }
-      const result = await dialogService.promptFolderName({ title: 'New Folder', showLocalOnly: true });
-      if (!result) return;
-      await noteService.createFolder(result.name, null, result.localOnly);
+      await createFolder();
     } catch (error) {
       console.error('Failed to create folder:', error);
-      await dialogService.error({
-        title: 'Creation Failed',
-        message: 'Failed to create folder',
-      });
+      await dialogService.error({ title: 'Folder not created', message: error.message || String(error) });
     }
   }
 
-  async handleNewNote() {
-    try {
-      const title = await dialogService.prompt({
-        title: 'New Note',
-        message: 'Title of the new note:',
-        placeholder: 'Enter note title',
-      });
-      if (!title) return;
+  /** Öffnet eine Notiz aus der Liste. false: die offene ließ sich nicht speichern und bleibt stehen. */
+  async openNote(id) {
+    const { currentNote, readOnly } = this.noteEditor;
+    // Schon offen: neu geladen ginge der noch nicht gespeicherte Text verloren
+    if (currentNote?.id === id && !readOnly) return true;
+    const note = await noteService.getNote(id);
+    // Erst jetzt, direkt vor dem Laden: auch was beim Lesen getippt wurde, ist gesichert
+    if (!(await this.noteEditor.flush())) return false;
+    // Inzwischen eine andere angeklickt
+    if (this.notesList.selectedId !== id) return true;
+    this.noteEditor.loadNote(note);
+    this.noteBackBtn.focus(); // nur im schmalen Fenster zu sehen, dort ist die Karte mit dem Fokus jetzt weg
+    return true;
+  }
 
-      const note = await noteService.createNote(title, 'TEXT');
-      // Place note in the currently viewed folder if inside one
-      if (noteService.getCurrentFolder()) {
-        note.folderName = noteService.getCurrentFolder();
-      }
-      await noteService.saveNote(note);
+  /** Die App endet gleich: das Backend wartet auf die Antwort. `quitting` ist false bei einem Update. */
+  async saveNow(quitting) {
+    const saved = await this.noteEditor.flush();
+    await tauri.noteSaved(saved);
+    if (saved || !quitting || dialogService.isOpen) return;
+    const anyway = await dialogService.confirm({
+      title: 'This note could not be saved',
+      message: 'If you quit now, your latest changes are lost.',
+      confirmText: 'Quit anyway',
+      danger: true,
+    });
+    if (anyway) await tauri.quit();
+  }
+
+  /** Fokus weg, etwa an das Startmenü: Windows beendet die App beim Abmelden, ohne dass sie noch speichern kann. */
+  windowLeft() {
+    if (this.noteEditor.autosave) this.noteEditor.flush();
+  }
+
+  /** Schmales Fenster: von der Notiz zurück zur Liste. */
+  async closeNote() {
+    const { id } = this.noteEditor.currentNote;
+    if (!(await this.noteEditor.close())) return;
+    // Eine leere neue Notiz gibt es danach nicht mehr
+    if (!this.notesList.focusNote(id)) this.addBtn.focus();
+  }
+
+  async focusSearch() {
+    // Im schmalen Fenster liegt die Notiz vor der Suche
+    if (isNarrow() && !(await this.noteEditor.close())) return;
+    document.getElementById('search-input').focus();
+  }
+
+  /** Neue Notizen landen nie im Papierkorb oder Archiv. Gespeichert wird erst, was einen Inhalt hat. */
+  async handleNew(type) {
+    try {
+      if (!(await this.noteEditor.flush())) return;
+      noteService.setTrashMode(false);
+      noteService.setArchiveMode(false);
+      this.notesList.clearSearch();
+      const note = await noteService.createNote('', type);
       await this.notesList.selectNote(note.id);
-      this.noteEditor.focusContent();
+      this.noteEditor.focusTitle();
     } catch (error) {
       console.error('Failed to create note:', error);
-      await dialogService.error({
-        title: 'Creation Failed',
-        message: 'Failed to create note',
-      });
+      await dialogService.error({ title: 'Note not created', message: error.message || String(error) });
     }
   }
 
-  async handleNewChecklist() {
+  // Das Ergebnis steht in der Fußzeile. Die offene Notiz und die Liste aktualisiert der Listener für
+  // 'notes-synced', den das Backend nach jedem Lauf auslöst.
+  async handleSync(run = () => noteService.sync()) {
+    this.syncState.busy = true;
+    this.renderSyncState();
     try {
-      const title = await dialogService.prompt({
-        title: 'New Checklist',
-        message: 'Title of the new checklist:',
-        placeholder: 'Enter checklist title',
-      });
-      if (!title) return;
-
-      const note = await noteService.createNote(title, 'CHECKLIST');
-      if (noteService.getCurrentFolder()) {
-        note.folderName = noteService.getCurrentFolder();
-      }
-      await noteService.saveNote(note);
-      await this.notesList.selectNote(note.id);
-      this.noteEditor.focusContent();
-    } catch (error) {
-      console.error('Failed to create checklist:', error);
-      await dialogService.error({
-        title: 'Creation Failed',
-        message: 'Failed to create checklist',
-      });
-    }
-  }
-
-  async handleSync() {
-    try {
-      this.syncBtn.disabled = true;
-      this.syncBtn.classList.add('spinning');
-      this._flashSync(null);
-
-      // Online mode but the client was dropped (e.g. server down at startup):
-      // reconnect first, so a success flash actually means the server was reached.
+      // Online mode but the client was dropped (e.g. server down at startup): reconnect first,
+      // so a success really means the server was reached.
       if (this.online) await this._ensureConnected();
-
-      await noteService.sync();
-      this.syncBtn.disabled = false;
-      this.syncBtn.classList.remove('spinning');
-
-      // Die offene Notiz wird zentral vom globalen 'notes-synced'-Listener aktualisiert
-      // (Backend emittiert das Event nach jedem Sync). Hier nichts Eigenes nötig.
-
-      this._flashSync(true, 'Notes synchronized');
+      const outcome = await run();
+      // Es läuft schon einer. Fertig ist er mit 'notes-synced', und das kann auch schon da gewesen sein.
+      if (outcome === 'busy') return;
+      if (outcome === 'offline' && this.online) throw new Error('Not connected to server');
+      this.syncState.busy = false;
+      this.renderSyncState();
     } catch (error) {
       console.error('Sync failed:', error);
-      this.syncBtn.disabled = false;
-      this.syncBtn.classList.remove('spinning');
-      this._flashSync(false, error.message || error || 'Could not synchronize notes');
+      this._syncFinished(error.message || String(error));
     }
   }
 
@@ -653,33 +968,13 @@ export class App {
     const ok = await tauri.connect(creds.url, creds.username, creds.password, syncFolder);
     if (!ok) throw new Error('Could not reach server');
   }
-
-  // Inline sync feedback on the button (badge + tooltip) instead of a modal dialog.
-  _flashSync(ok, message) {
-    clearTimeout(this._syncFlashTimer);
-    this.syncBtn.classList.remove('sync-ok', 'sync-err');
-    if (ok === null) {
-      this.syncBtn.title = 'Sync';
-      return;
-    }
-    // Restart the badge animation if the class was just removed.
-    void this.syncBtn.offsetWidth;
-    this.syncBtn.classList.add(ok ? 'sync-ok' : 'sync-err');
-    this.syncBtn.title = message;
-    this._syncFlashTimer = setTimeout(
-      () => {
-        this.syncBtn.classList.remove('sync-ok', 'sync-err');
-        this.syncBtn.title = 'Sync';
-      },
-      ok ? 2500 : 6000,
-    );
-  }
 }
 
 // Initialize app when DOM is ready
 window.addEventListener('DOMContentLoaded', () => {
   // Fenster wurde mit visible: false erstellt — jetzt zeigen, wo der Splash schon im DOM ist
   // (kein weißer Frame vor dem ersten Paint mehr).
+  fillIcons();
   tauri.showMainWindow();
   new App();
 });

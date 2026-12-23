@@ -42,7 +42,10 @@
     ],
     "linux": {
       "appimage": {
-        "bundleMediaFramework": false
+        "bundleMediaFramework": false,
+        "files": {
+          "/usr/bin/xdg-open": "appimage/xdg-open"
+        }
       },
       "deb": {
         "section": "utils",
@@ -55,6 +58,7 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
         "startMenuFolder": "Simple Notes Desktop"
       }
     }

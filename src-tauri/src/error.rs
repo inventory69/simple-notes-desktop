@@ -19,6 +19,10 @@ pub enum AppError {
     #[error("Note not found: {0}")]
     NoteNotFound(String),
 
+    /// Konflikt, aber die andere Fassung gibt es inzwischen nicht mehr.
+    #[error("This note is no longer on the server. Keep your version to upload it again.")]
+    GoneFromServer,
+
     /// Parsing-Fehler (JSON, YAML, etc.)
     #[error("Parse error: {0}")]
     ParseError(String),
@@ -30,6 +34,15 @@ pub enum AppError {
     /// Ungültige Credentials
     #[error("Invalid credentials")]
     InvalidCredentials,
+
+    /// Der Server leitet auf einen anderen Host oder Port um, die Anmeldung geht dorthin nicht mit. Genannt
+    /// wird die Adresse, die in die Einstellungen gehört.
+    #[error("The server redirects to {0}.")]
+    Redirected(String),
+
+    /// Ebenso, aber zu etwas anderem als dem Sync-Ordner, etwa einer Anmeldeseite.
+    #[error("The server redirects to a different page, {0}.")]
+    RedirectedToPage(String),
 
     /// Netzwerk-Fehler
     #[error("Network error: {0}")]
@@ -54,6 +67,10 @@ pub enum AppError {
     #[error("Sync paused: this sync folder uses a newer encryption format. Update Simple Notes Desktop to sync. Until then, nothing on the server is changed and your notes stay on this computer.")]
     E2eeNewerVersion,
 
+    /// Dieses Gerät schaltet die Verschlüsselung gerade ein ([`crate::e2ee_migration`]).
+    #[error("Sync paused: this computer is still encrypting this sync folder. To change the server, the username or the sync folder, cancel that first. Your notes stay on this computer.")]
+    E2eeMigrating,
+
     #[error("Wrong passphrase or recovery code.")]
     E2eeWrongSecret,
 
@@ -66,6 +83,47 @@ pub enum AppError {
 
     #[error("The encryption file is back on the server, so this sync folder is still encrypted. Nothing was changed.")]
     E2eeStillOn,
+
+    // Einschalten ([`crate::e2ee_migration`]). `{0}` nennt die Betroffenen in Anführungszeichen.
+    #[error("This sync folder already has an encryption file.")]
+    E2eeAlreadyOn,
+
+    /// `{sync_folder}-e2ee/` oder `-e2ee-assets/` ohne Marker. Löschen nur nach Rückfrage.
+    #[error("There is already an encrypted folder on the server. It may be left over from before, or another device is turning on encryption right now.")]
+    E2eeLeftover,
+
+    #[error("Resolve the conflicts in these notes first: {0}.")]
+    E2eeConflicts(String),
+
+    #[error("These files on the server can't be read: {0}.")]
+    E2eeSourceUnreadable(String),
+
+    #[error("These notes show images that are neither on this computer nor on the server: {0}.")]
+    E2eeImagesMissing(String),
+
+    /// Marker oder Ordner des Auftrags sind weg. Neu beginnen ist gefahrlos, hier ist nichts umgestellt.
+    #[error("The encrypted folder on the server was removed or replaced. Cancel, then turn on encryption again.")]
+    E2eeTargetGone,
+
+    #[error("Encryption is being turned on for another server, username or sync folder. Enter that one again to continue or to cancel.")]
+    E2eeOtherTarget,
+
+    #[error("The encrypted copy is complete and other devices may already use it. It can't be cancelled any more.")]
+    E2eeCancelTooLate,
+
+    // Ausschalten
+    #[error("These notes are not uploaded yet: {0}. Sync first, then try again.")]
+    E2eeNotUploaded(String),
+
+    #[error("Another device keeps changing notes. Try again in a moment.")]
+    E2eeBusy,
+
+    #[error("Encryption is being turned off. Wait until that is done, or cancel it first.")]
+    E2eeTurningOff,
+
+    /// Der Auftrag ist unlesbar, und auf dem Server liegt eine unfertige Kopie. Löschen nur nach Rückfrage.
+    #[error("There is an unfinished encrypted copy on the server. It may be from this computer, or another device is turning on encryption right now.")]
+    E2eeUnproven,
 
     #[error("A folder named \"{0}\" already exists. Upper and lower case count as the same name.")]
     FolderExists(String),
@@ -95,6 +153,7 @@ impl AppError {
             Self::E2eeBlocked => Some("e2ee_active"),
             Self::E2eeMarkerGone => Some("e2ee_marker_gone"),
             Self::E2eeNewerVersion => Some("e2ee_newer_version"),
+            Self::E2eeMigrating => Some("e2ee_migrating"),
             _ => None,
         }
     }

@@ -42,7 +42,8 @@ pub fn is_dot_segment(name: &str) -> bool {
 /// Validiert einen Ordnernamen (Port von `FolderNameValidator.kt`)
 pub fn validate_folder_name(name: &str) -> bool {
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
+    // Einheiten wie in Kotlin und JS, sonst wäre ein langer Name mit Umlauten nur hier ungültig.
+    if trimmed.is_empty() || trimmed.encode_utf16().count() > 64 {
         return false;
     }
     if is_dot_segment(trimmed) {
@@ -123,6 +124,13 @@ pub fn parse_folders_json(text: &str) -> Vec<FolderMeta> {
     result
 }
 
+/// Wie [`parse_folders_json`], aber `None`, sobald dort etwas unter den Tisch fiele.
+pub fn parse_folders_strict(text: &str) -> Option<Vec<FolderMeta>> {
+    let items: Vec<Value> = serde_json::from_str(text).ok()?;
+    let folders = parse_folders_json(text);
+    (folders.len() == items.len()).then_some(folders)
+}
+
 /// LWW-Merge zweier `FolderMeta`-Listen (case-insensitiver Schlüssel).
 /// Höhere `updatedAt` gewinnt; bei Gleichstand gewinnt Tombstone über Lebender.
 /// Insertion-Order der local-Liste bleibt erhalten (neue remote-Einträge hinten).
@@ -162,6 +170,7 @@ mod tests {
         assert!(validate_folder_name("My Project"));
         assert!(validate_folder_name("notes-2024"));
         assert!(validate_folder_name(&"a".repeat(64)));
+        assert!(validate_folder_name(&"ä".repeat(64)));
     }
 
     #[test]
@@ -179,6 +188,7 @@ mod tests {
     #[test]
     fn test_validate_too_long() {
         assert!(!validate_folder_name(&"a".repeat(65)));
+        assert!(!validate_folder_name(&"ä".repeat(65)));
     }
 
     #[test]

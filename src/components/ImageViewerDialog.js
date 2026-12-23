@@ -5,8 +5,9 @@ const MAX_SCALE = 5;
 const DOUBLE_TAP_SCALE = 2.5;
 
 /**
- * Fullscreen image viewer: click backdrop or Esc closes, double-click toggles 1x/2.5x,
+ * Fullscreen image viewer: click backdrop, the button or Esc closes, double-click toggles 1x/2.5x,
  * wheel zooms 1x-5x, drag pans (clamped) while scale > 1. Port of Android `ImageViewerDialog.kt`.
+ * <dialog> brings Esc, the focus and the top layer.
  */
 class ImageViewerDialog {
   constructor() {
@@ -19,13 +20,20 @@ class ImageViewerDialog {
 
   _ensureOverlay() {
     if (this.overlay) return;
-    this.overlay = document.getElementById('image-viewer-overlay');
+    this.overlay = document.getElementById('image-viewer');
     this.img = this.overlay.querySelector('#image-viewer-img');
 
     this.overlay.addEventListener('click', (e) => {
-      if (e.target === this.overlay) this.hide();
+      if (e.target === this.overlay) this.overlay.close();
     });
-    this.overlay.addEventListener('dblclick', () => {
+    this.overlay.querySelector('#image-viewer-close').addEventListener('click', () => this.overlay.close());
+    this.overlay.addEventListener('close', () => {
+      this.img.src = '';
+    });
+    // Escape und Kürzel gehören dem Bild, nicht der Liste dahinter
+    this.overlay.addEventListener('keydown', (e) => e.stopPropagation());
+    this.overlay.addEventListener('dblclick', (e) => {
+      if (e.target !== this.img) return;
       if (this.scale > MIN_SCALE) {
         this._setTransform(MIN_SCALE, 0, 0);
       } else {
@@ -49,9 +57,6 @@ class ImageViewerDialog {
     window.addEventListener('mouseup', () => {
       this._dragging = false;
     });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && this.isVisible()) this.hide();
-    });
   }
 
   _setTransform(scale, offsetX, offsetY) {
@@ -64,20 +69,12 @@ class ImageViewerDialog {
     this.img.style.transform = `translate(${this.offsetX}px, ${this.offsetY}px) scale(${this.scale})`;
   }
 
-  show(assetName) {
+  show(assetName, alt = '') {
     this._ensureOverlay();
     this.img.src = assetUrl(assetName);
+    this.img.alt = alt;
+    this.overlay.showModal();
     this._setTransform(MIN_SCALE, 0, 0);
-    this.overlay.classList.remove('hidden');
-  }
-
-  isVisible() {
-    return this.overlay != null && !this.overlay.classList.contains('hidden');
-  }
-
-  hide() {
-    this.overlay?.classList.add('hidden');
-    if (this.img) this.img.src = '';
   }
 }
 

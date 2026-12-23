@@ -122,13 +122,11 @@ Alle Abhängigkeiten werden automatisch durch den Package Manager aufgelöst.
 
 ---
 
-## Warum kein AppImage?
+## AppImage
 
-AppImage ist auf vielen Systemen (besonders Arch Linux) problematisch wegen `linuxdeploy` Inkompatibilität mit dem `strip`-Tool. Die DEB/RPM Pakete sind:
-- ✅ Kleiner (~4 MB statt 96 MB)
-- ✅ Saubere Dependency-Auflösung
-- ✅ Native Integration in den Package Manager
-- ✅ Einfacher zu warten
+`pnpm build` baut es mit, `pnpm build -- --no-appimage` lässt es weg. Zum Weitergeben muss es unter Ubuntu 22.04 gebaut sein wie in der CI, sonst startet es auf älteren Systemen nicht. Wo es geht, sind DEB und RPM die bessere Wahl: Sie sind rund 7 MB groß statt 87 MB und nutzen die Bibliotheken des Systems.
+
+`src-tauri/appimage/xdg-open` liegt im AppImage vor dem echten `xdg-open`, damit Browser und Kalender nicht die Bibliotheken des AppImage laden.
 
 ---
 
@@ -149,12 +147,12 @@ git push origin v0.1.0
 ```
 
 Dies startet automatisch:
-1. Build für alle Plattformen (Linux, macOS Intel/ARM, Windows)
+1. Build für Linux und Windows
 2. Erstellt einen Release-Draft mit allen Artifacts
 
 ### Workflow-Features
 
-- **Multi-Platform:** Baut für Linux, macOS (Intel + Apple Silicon), Windows
+- **Multi-Platform:** Baut für Linux (DEB, RPM, AppImage) und Windows (MSI, EXE)
 - **Caching:** pnpm store und Rust target werden gecached
 - **Auto-Release:** Bei Tags wird automatisch ein Release-Draft erstellt
 - **Artifact-Upload:** Bei manuellen Runs werden Artifacts 7 Tage gespeichert
@@ -165,17 +163,7 @@ Dies startet automatisch:
 
 ### Linux: AppImage startet nicht
 
-```bash
-# fuse2 installieren
-sudo pacman -S fuse2  # Arch
-sudo apt install libfuse2  # Debian/Ubuntu
-```
-
-### macOS: "App ist beschädigt"
-
-```bash
-xattr -cr "Simple Notes Desktop.app"
-```
+Es braucht `fusermount` aus dem Paket `fuse3`. Ohne FUSE startet es mit `--appimage-extract-and-run`.
 
 ### Windows: WebView2 fehlt
 
@@ -185,15 +173,11 @@ Lade den [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge
 
 ## Versionierung
 
-Die Version muss an **drei Stellen** konsistent sein:
-
-1. `package.json` → `"version": "0.1.0"`
-2. `src-tauri/tauri.conf.json` → `"version": "0.1.0"`
-3. `src-tauri/Cargo.toml` → `version = "0.1.0"`
+Die Version steht in fünf Dateien, `pnpm bump <Version>` ändert sie überall.
 
 Bei einem Release:
 ```bash
-# Version überall ändern, dann:
+pnpm bump 0.2.0
 git add -A
 git commit -m "chore: bump version to 0.2.0"
 git tag v0.2.0
