@@ -58,11 +58,13 @@ pub enum SyncOutcome {
 
 /// Ein Lauf: erst die Verschlüsselung ein- oder ausschalten, falls das ansteht, dann der normale Sync. Der holt
 /// gleich nach, was währenddessen getippt wurde. `replace_leftover` wie in
-/// [`crate::e2ee_migration::Confirmed`].
+/// [`crate::e2ee_migration::Confirmed`]. Diese Antwort wartet auf einen laufenden Sync, sonst ginge sie verloren.
 pub async fn run(app: &AppHandle<impl Runtime>, replace_leftover: bool) -> Result<SyncOutcome> {
     let lock = app.state::<crate::SyncLockState>();
-    let Ok(_guard) = lock.0.try_lock() else {
-        return Ok(SyncOutcome::Busy);
+    let _guard = match lock.0.try_lock() {
+        Ok(guard) => guard,
+        Err(_) if replace_leftover => lock.0.lock().await,
+        Err(_) => return Ok(SyncOutcome::Busy),
     };
     let Some(client) = online_client(app) else {
         return Ok(SyncOutcome::Offline);

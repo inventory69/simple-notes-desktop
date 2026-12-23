@@ -6416,7 +6416,16 @@ async fn every_question_names_the_answer_that_goes_with_it() {
     let halted = a.e2ee_status().migration.unwrap();
     assert_eq!(halted.error, Some(AppError::E2eeLeftover.to_string()));
     assert!(!halted.running && halted.phase == Some(Phase::Prepared));
-    let result = crate::continue_encryption(true, a.handle()).await;
+    // Läuft gerade ein Sync, wartet die Antwort auf ihn. Ohne Antwort ist nichts verloren.
+    let lock = a.app.state::<SyncLockState>();
+    let running_sync = lock.0.lock().await;
+    let result = crate::continue_encryption(false, a.handle()).await;
+    assert_eq!(result.unwrap(), SyncOutcome::Busy);
+    let end = async {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(running_sync);
+    };
+    let (result, ()) = tokio::join!(crate::continue_encryption(true, a.handle()), end);
     assert_eq!(result.unwrap(), SyncOutcome::Done);
     assert!(a.e2ee_status().encrypted);
     assert_eq!(a.e2ee_status().migration, None);
