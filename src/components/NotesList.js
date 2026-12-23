@@ -333,7 +333,7 @@ export class NotesList {
   async _onClick(e) {
     const hit = (selector) => e.target.closest(selector);
 
-    const link = hit('.note-item-preview a');
+    const link = hit('.note-item a');
     if (link?.href) {
       e.preventDefault();
       e.stopPropagation();

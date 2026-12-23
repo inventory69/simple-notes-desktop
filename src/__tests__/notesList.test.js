@@ -175,6 +175,17 @@ describe('NotesList', () => {
     expect(list.selectedId).toBeNull();
   });
 
+  it('opens a link externally that stands in for the title', () => {
+    openUrl.mockClear();
+    noteService.updateNoteLocally({ id: 'a', title: '', content: 'https://example.com/' });
+    const link = item('a').querySelector('.note-item-title a');
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+    link.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(true);
+    expect(openUrl).toHaveBeenCalledWith('https://example.com/');
+    expect(list.selectedId).toBeNull();
+  });
+
   it('opens notes from the trash, restores them and returns to the normal list', async () => {
     listNotes.mockResolvedValue(noteService.notes);
     noteService.trashedNotes = [note('t', 1000, { trashedAt: Date.now() })];

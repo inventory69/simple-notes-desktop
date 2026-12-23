@@ -577,6 +577,7 @@ body {
   text-decoration: line-through;
 }
 
+.note-item-title a,
 .preview-line a {
   color: inherit;
 }
