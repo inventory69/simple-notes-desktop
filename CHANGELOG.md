@@ -90,6 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A file that cannot be read is kept as `.broken`, and saving a note to a full disk shows an error and is tried again
 - Cancelling a change of server or sync folder no longer stores the new target ([da02ce1](https://github.com/inventory69/simple-notes-desktop/commit/da02ce10d5766cbb504b1cd06d79b0f206a6c12b))
   - Nothing is changed until the server has been reached; if the switch fails, the old settings are put back
+- The warning before switching to another server or sync folder also counts notes with an open conflict ([f28f663](https://github.com/inventory69/simple-notes-desktop/commit/f28f66314f697a7440a6dfba0ba3e5661bb1a015))
 - Turning on Markdown export or taking notes along to a new server no longer overwrites the other version of a note with an open conflict ([d3879de](https://github.com/inventory69/simple-notes-desktop/commit/d3879de14fbe7ca7648cd3988c5cd4114c767f50))
   - After a change of server, a folder that could not be listed is no longer marked as local-only for good
 - Editing a note again soon after its upload no longer ends in a conflict on Nextcloud ([a958d0b](https://github.com/inventory69/simple-notes-desktop/commit/a958d0b6ce9d99929d9ea55a3caf2566a3963fdd))
