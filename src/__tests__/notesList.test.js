@@ -222,6 +222,8 @@ describe('NotesList', () => {
   });
 
   it('opens the menu of a folder with the menu key', () => {
+    // Nur unter Linux, Windows öffnet das Menü selbst. jsdom nennt sonst das System, auf dem der Test läuft
+    const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Linux');
     HTMLElement.prototype.showPopover ??= () => {};
     noteService.folders = [{ name: 'Work' }];
     noteService.notify();
@@ -231,5 +233,6 @@ describe('NotesList', () => {
       document.querySelector('.folder-card').dispatchEvent(new KeyboardEvent('keydown', { ...init, bubbles: true }));
       expect(document.getElementById('menu')?.textContent).toContain('Rename');
     }
+    userAgent.mockRestore();
   });
 });
