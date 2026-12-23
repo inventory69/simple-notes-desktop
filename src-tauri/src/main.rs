@@ -13,10 +13,6 @@ fn main() {
             "WEBKIT_DISABLE_DMABUF_RENDERER",
             // Fix for compositing issues on Wayland
             "WEBKIT_DISABLE_COMPOSITING_MODE",
-            // Disable WebKit network/renderer sandbox — required on some immutable distros
-            // (Fedora Silverblue, NixOS) where the AppImage sandbox conflicts with the
-            // container runtime and causes EGL_BAD_PARAMETER at startup.
-            "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS",
             // Prevent GStreamer VA-API probe from touching EGL before WebKit is ready
             "GST_VAAPI_ALL_DRIVERS",
         ] {
