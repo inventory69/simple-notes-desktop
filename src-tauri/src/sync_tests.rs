@@ -251,7 +251,9 @@ impl Server {
     async fn start() -> Self {
         let dav = FakeDav(Arc::default());
         dav.0.lock().unwrap().dirs.insert("/".to_string());
-        let http = MockServer::start().await;
+        // Nicht `MockServer::start()`: Das verwendet Server früherer Tests wieder, und deren Hintergrund-Sync
+        // käme hier noch an.
+        let http = MockServer::builder().start().await;
         let (is_lost, effect) = (dav.clone(), dav.clone());
         // Sieht jede Anfrage genau einmal und als Erstes, deshalb zählt sie auch.
         Mock::given(move |req: &Request| {
