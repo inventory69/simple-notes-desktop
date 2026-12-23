@@ -274,6 +274,7 @@ export class App {
     this.syncBtn.addEventListener('click', () => this.showSyncState());
     this.settingsBtn.addEventListener('click', () => this.openSettings());
     this.noteBackBtn.addEventListener('click', () => this.closeNote());
+    window.addEventListener('blur', () => this.windowLeft());
     document.getElementById('local-folders-sync').addEventListener('click', () => this.syncLocalFolders());
     document.getElementById('local-folders-dismiss').addEventListener('click', () => this._localFoldersDone());
 
@@ -893,6 +894,11 @@ export class App {
       danger: true,
     });
     if (anyway) await tauri.quit();
+  }
+
+  /** Fokus weg, etwa an das Startmenü: Windows beendet die App beim Abmelden, ohne dass sie noch speichern kann. */
+  windowLeft() {
+    if (this.noteEditor.autosave) this.noteEditor.flush();
   }
 
   /** Schmales Fenster: von der Notiz zurück zur Liste. */

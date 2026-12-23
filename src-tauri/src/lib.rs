@@ -1501,6 +1501,24 @@ fn request_quit(app: &AppHandle) {
     });
 }
 
+/// Abmelden und Herunterfahren: Das System schickt SIGTERM, manchmal zugleich SIGHUP. Gefragt wird nicht,
+/// die Sitzung endet so oder so.
+#[cfg(unix)]
+fn quit_on_signal(app: AppHandle) {
+    use tokio::signal::unix::{signal, SignalKind};
+    tauri::async_runtime::spawn(async move {
+        let (Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        tokio::select! { _ = term.recv() => {}, _ = hup.recv() => {} }
+        save_open_note(&app, false).await;
+        app.exit(0);
+    });
+}
+
 /// Antwort auf `save-now`.
 #[tauri::command]
 fn note_saved(saved: bool, reply: State<'_, SaveReply>) {
@@ -1741,6 +1759,9 @@ pub fn run() {
                 }
             }
 
+            #[cfg(unix)]
+            quit_on_signal(app.handle().clone());
+
             // Tray-Menü aufbauen
             let show_item = MenuItemBuilder::with_id("show", "Show Window").build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
@@ -1858,6 +1879,8 @@ pub fn run() {
 
                 api.prevent_close();
                 if minimize {
+                    // Versteckt endet die App oft erst mit der Sitzung, ohne Autosave wäre dann alles weg
+                    let _ = app.emit("save-now", false);
                     let _ = window.hide();
                 } else {
                     request_quit(app);

@@ -48,6 +48,15 @@ describe('saving before the app ends', () => {
     expect(tauri.noteSaved).toHaveBeenCalledWith(false);
     expect(dialogService.isOpen).toBe(false);
   });
+
+  it.each([
+    [true, 1],
+    [false, 0],
+  ])('saves when the window loses the focus, autosave %s', (autosave, saves) => {
+    app.noteEditor.autosave = autosave;
+    app.windowLeft();
+    expect(app.noteEditor.flush).toHaveBeenCalledTimes(saves);
+  });
 });
 
 describe('menu of the WebView', () => {
