@@ -42,7 +42,10 @@
     ],
     "linux": {
       "appimage": {
-        "bundleMediaFramework": false
+        "bundleMediaFramework": false,
+        "files": {
+          "/usr/bin/xdg-open": "appimage/xdg-open"
+        }
       },
       "deb": {
         "section": "utils",
