@@ -112,7 +112,7 @@ jobs:
             printf '| Windows | `.msi` / `.exe` | Installer |\n'
             printf '| Linux (Debian/Ubuntu) | `.deb` | apt install |\n'
             printf '| Linux (Fedora/RHEL) | `.rpm` | dnf install |\n'
-            printf '| Linux (All) | `.AppImage` | Portable, needs libfuse2 |\n'
+            printf '| Linux (All) | `.AppImage` | Portable, needs fuse3 |\n'
             printf '| Arch Linux | AUR | `yay -S simple-notes-desktop-bin` |\n\n'
             printf "## What's New in v${VERSION}\n\n"
             echo "${CHANGELOG_SECTION}"
