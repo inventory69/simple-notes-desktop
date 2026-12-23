@@ -121,6 +121,13 @@ pub fn open(key: &[u8], context: &str, sealed: &[u8]) -> Result<Vec<u8>, CryptoE
         .map_err(|_| error(format!("decryption failed for {context}")))
 }
 
+/// Beginnt `bytes` wie ein Container dieser Version? Leer oder mitten im Kopf zu Ende zählt auch, eine
+/// andere Version nicht.
+pub fn starts_like_ours(bytes: &[u8]) -> bool {
+    let head = [MAGIC, &[VERSION]].concat();
+    bytes.starts_with(&head) || head.starts_with(bytes)
+}
+
 /// KEK aus Passphrase oder kanonischem Recovery-Code: NFC, UTF-8, PBKDF2-HMAC-SHA256.
 pub fn kek(secret: &str, salt: &[u8], iterations: u32) -> [u8; KEY_BYTES] {
     let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(secret);

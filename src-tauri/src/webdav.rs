@@ -737,15 +737,17 @@ impl WebDavClient {
     ///
     /// Löscht die alte `.md`-Datei wenn der Titel geändert wurde (nur wenn der Spiegel aktiv ist).
     ///
+    /// `body` kommt aus [`Self::note_body`].
     /// `if_match` = der gecachte Server-ETag, auf dem diese Änderung aufsetzt. Gibt der Server
     /// eine fremde Fassung zurück, kommt `AppError::PreconditionFailed`. Rückgabe ist der ETag
-    /// der PUT-Antwort (`None`, wenn der Server keinen schickt).
+    /// der PUT-Antwort (`None`, wenn der Server keinen schickt) und, ob auch der Spiegel ankam.
     pub async fn save_note(
         &self,
         note: &Note,
+        body: Vec<u8>,
         write_markdown: bool,
         if_match: Option<&str>,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, Result<()>)> {
         let folder = note.folder_name.as_deref();
         // Der Spiegel wäre der Klartext neben dem verschlüsselten Ordner.
         let write_markdown = write_markdown && !self.encrypted();
@@ -771,25 +773,99 @@ impl WebDavClient {
             }
         }
 
-        let etag = self.save_json(note, if_match).await?;
-        if write_markdown {
-            self.save_markdown(note).await?;
-        }
-        Ok(etag)
+        let etag = self.save_json(note, body, if_match).await?;
+        let mirror = match write_markdown {
+            true => self.save_markdown(note).await,
+            false => Ok(()),
+        };
+        Ok((etag, mirror))
     }
 
-    async fn save_json(&self, note: &Note, if_match: Option<&str>) -> Result<Option<String>> {
+    /// Was von `note` auf den Server geht. Verschlüsselt ist es jedes Mal etwas anderes.
+    pub fn note_body(&self, note: &Note) -> Result<Vec<u8>> {
+        let json =
+            serde_json::to_string_pretty(note).map_err(|e| AppError::ParseError(e.to_string()))?;
+        self.seal(&crypto::note_context(&note.id), json.into_bytes())
+    }
+
+    /// Der ETag von `file`, wenn dort nur ein Anfang von `sent` liegt oder alles davon: Reißt die
+    /// Verbindung ab, lässt hacdias/webdav bis v6.0.0 liegen, was ankam. `None` = nicht bewiesen.
+    pub async fn etag_if_sent(&self, file: &NoteFile, sent: &[u8]) -> Result<Option<String>> {
+        let url = self.note_json_url(file.folder.as_deref(), &file.id);
+        self.etag_if(&url, |found| sent.starts_with(found)).await
+    }
+
+    /// Dasselbe für ein Bild, von dem hier die richtige Fassung liegt und dort eine kürzere.
+    /// Verschlüsselt fehlt der Vergleich, dafür ist unser Format immer genau gleich viel länger.
+    pub async fn etag_if_cut_asset(&self, name: &str, bytes: &[u8]) -> Result<Option<String>> {
+        let whole = self.sealed_len(bytes.len());
+        self.etag_if(&self.asset_url(name), |found| {
+            (found.len() as u64) < whole
+                && match self.encrypted() {
+                    true => crypto::starts_like_ours(found),
+                    false => bytes.starts_with(found),
+                }
+        })
+        .await
+    }
+
+    /// So groß ist eine Datei mit `plain` Bytes Inhalt auf dem Server.
+    pub fn sealed_len(&self, plain: usize) -> u64 {
+        let more = if self.encrypted() {
+            crypto::MIN_SEALED_BYTES
+        } else {
+            0
+        };
+        (plain + more) as u64
+    }
+
+    /// ETag der Datei, wenn sie vollständig gelesen ist und `proof` für ihre rohen Bytes gilt. Die Länge
+    /// muss zu der im Listing passen: Ein verkürzter Download beweist nichts, und eine Datei, die gerade
+    /// wächst, gehört jemandem.
+    async fn etag_if(&self, url: &str, proof: impl Fn(&[u8]) -> bool) -> Result<Option<String>> {
+        let listed = match self.propfind_text(url, "0").await {
+            Ok(text) => text,
+            Err(AppError::FolderNotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let etag = ETAG_PATTERN
+            .captures(&listed)
+            .map(|c| c[1].trim().to_string());
+        let size = LENGTH_PATTERN
+            .captures(&listed)
+            .and_then(|c| c[1].parse().ok());
+        let (Some(etag), Some(size)) = (etag.filter(|e| !e.is_empty()), size) else {
+            return Ok(None);
+        };
+        let started = Instant::now();
+        let request = self
+            .client
+            .get(url)
+            .header("Authorization", &self.auth_header)
+            .timeout(self.time_for(size));
+        let response = request.send().await.map_err(network)?;
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => return Ok(None),
+            status => return Err(AppError::WebDav(format!("GET failed: {status}"))),
+        }
+        let found = self.read_body(response, started).await?;
+        Ok((found.len() == size && proof(&found)).then_some(etag))
+    }
+
+    async fn save_json(
+        &self,
+        note: &Note,
+        body: Vec<u8>,
+        if_match: Option<&str>,
+    ) -> Result<Option<String>> {
         let url = self.note_json_url(note.folder_name.as_deref(), &note.id);
 
         #[cfg(debug_assertions)]
         eprintln!("[WebDAV] PUT JSON: {}", url);
 
-        let json_content =
-            serde_json::to_string_pretty(note).map_err(|e| AppError::ParseError(e.to_string()))?;
-        let body = self.seal(&crypto::note_context(&note.id), json_content.into_bytes())?;
-
-        // `If-Match` ist nur die zweite Reihe — der empfohlene Server (hacdias/webdav) wertet
-        // Write-Preconditions gar nicht aus und antwortet mit 201. Der eigentliche Schutz ist
+        // `If-Match` ist nur die zweite Reihe — hacdias/webdav wertet Write-Preconditions erst ab
+        // v6 aus, ältere antworten mit 201. Der eigentliche Schutz ist
         // der ETag-Vergleich vor dem Upload (sync_engine::is_stale_against_server).
         let mut precondition = if_match
             .map(str::trim)
@@ -1185,11 +1261,22 @@ impl WebDavClient {
 
     /// Lädt ein Asset hoch. Assets sind immutable (content-addressed) — ein PUT auf einen
     /// bereits vorhandenen Namen überschreibt lediglich mit identischen Bytes.
-    pub async fn put_asset(&self, name: &str, bytes: &[u8], mime: &str) -> Result<()> {
+    /// `replaces`: Statt einer kaputten Datei mit diesem ETag, siehe [`Self::etag_if_cut_asset`].
+    pub async fn put_asset(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        mime: &str,
+        replaces: Option<&str>,
+    ) -> Result<()> {
         let url = self.asset_url(name);
-        let response = self
-            .client
-            .put(&url)
+        let mut request = self.client.put(&url);
+        // ponytail: Wer `If-Match` immer ablehnt (Nutstore), behält das kaputte Bild. Erst lösen, wenn es
+        // dort vorkommt.
+        if let Some(etag) = replaces {
+            request = request.header("If-Match", to_if_match_value(etag));
+        }
+        let response = request
             .header("Authorization", &self.auth_header)
             .header("Content-Type", mime)
             .timeout(self.time_for(bytes.len()))
@@ -1229,20 +1316,21 @@ impl WebDavClient {
     }
 
     /// Listet alle Assets auf dem Server mit ihrer Änderungszeit (Unix ms, `None` falls
-    /// `getlastmodified` fehlt oder nicht parsbar ist — solche Assets sweept die GC nie).
+    /// `getlastmodified` fehlt oder nicht parsbar ist — solche Assets sweept die GC nie). Dazu ihre
+    /// Größe, soweit der Server sie nennt.
     /// Best-effort: Server-/Verzeichnis-Fehler liefern eine leere Liste statt eines Err
     /// (Asset-Sync ist ein optionaler Zusatzschritt, kein sync-kritischer Pfad).
-    pub async fn list_server_assets(&self) -> Result<Vec<(String, Option<i64>)>> {
+    pub async fn list_server_assets(&self) -> Result<ServerAssets> {
         let url = self.assets_dir_url();
         let text = match self.propfind_text(&url, "1").await {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("[assets] PROPFIND {} fehlgeschlagen: {}", url, e);
-                return Ok(Vec::new());
+                return Ok(Default::default());
             }
         };
 
-        Ok(parse_server_assets(&text))
+        Ok((parse_server_assets(&text), parse_asset_sizes(&text)))
     }
 
     // ── Interner PROPFIND-Helfer ─────────────────────────────────────────────────
@@ -1851,26 +1939,39 @@ fn parse_note_etags(text: &str) -> HashMap<String, String> {
     result
 }
 
+/// Namen mit Änderungszeit, und Größen nach Namen.
+type ServerAssets = (Vec<(String, Option<i64>)>, HashMap<String, u64>);
+
 /// Parst die Response-Blöcke einer PROPFIND-Antwort auf `{sync_folder}-assets/` in
 /// (Dateiname, mtime-in-ms) Paare. Reine Funktion, unabhängig von `WebDavClient` testbar.
 fn parse_server_assets(text: &str) -> Vec<(String, Option<i64>)> {
-    let mut result = Vec::new();
-    for block_cap in RESPONSE_BLOCK_PATTERN.captures_iter(text) {
-        let block = &block_cap[1];
-        let Some(href_cap) = HREF_PATTERN.captures(block) else {
-            continue;
-        };
-        let href = href_cap[1].trim();
-        if is_collection(block, href) {
-            continue; // das Verzeichnis selbst
-        }
-        let decoded = decode_href(href);
-        let Some(name) = decoded.rsplit('/').next().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        result.push((name.to_string(), last_modified(block)));
-    }
-    result
+    asset_blocks(text)
+        .map(|(name, block)| (name, last_modified(block)))
+        .collect()
+}
+
+fn parse_asset_sizes(text: &str) -> HashMap<String, u64> {
+    let sizes = asset_blocks(text).filter_map(|(name, block)| {
+        let size = LENGTH_PATTERN.captures(block)?;
+        Some((name, size[1].parse().ok()?))
+    });
+    sizes.collect()
+}
+
+/// Name und Response-Block je Datei.
+fn asset_blocks(text: &str) -> impl Iterator<Item = (String, &str)> {
+    RESPONSE_BLOCK_PATTERN
+        .captures_iter(text)
+        .filter_map(|found| {
+            let block = found.get(1)?.as_str();
+            let href = HREF_PATTERN.captures(block)?.get(1)?.as_str().trim();
+            if is_collection(block, href) {
+                return None; // das Verzeichnis selbst
+            }
+            let decoded = decode_href(href);
+            let name = decoded.rsplit('/').next().filter(|s| !s.is_empty())?;
+            Some((name.to_string(), block))
+        })
 }
 
 fn sanitize_filename(title: &str, id: &str) -> String {
@@ -3372,14 +3473,15 @@ mod tests {
         let client = impatient(&server.uri());
         let large = vec![7; 2 * MIN_BYTES_PER_SEC as usize];
         client
-            .put_asset("a.png", &large, "image/png")
+            .put_asset("a.png", &large, "image/png", None)
             .await
             .unwrap();
         // Ein kleines Bild und eine Notiz warten nicht länger als bisher.
-        let small = client.put_asset("a.png", b"small", "image/png").await;
+        let small = client.put_asset("a.png", b"small", "image/png", None).await;
         assert!(matches!(small, Err(AppError::NetworkError(_))));
         let note = Note::new("Note".to_string(), "dev".to_string());
-        assert!(client.save_note(&note, false, None).await.is_err());
+        let body = client.note_body(&note).unwrap();
+        assert!(client.save_note(&note, body, false, None).await.is_err());
         // Beim Kopieren in den verschlüsselten Ordner gilt dasselbe.
         let strict = client.with_key(vec![7; 32]).strict().unwrap();
         let file = File::Asset("a.png".to_string());

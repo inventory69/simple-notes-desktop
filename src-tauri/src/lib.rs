@@ -36,7 +36,7 @@ use tauri::{
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use uuid::Uuid;
-use webdav::{etags_match, NoteFile, WebDavClient};
+use webdav::{NoteFile, WebDavClient};
 
 pub(crate) const TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -1084,12 +1084,12 @@ async fn fetch_server_version(
     // Direktpfad: frisch prüfen, fail-closed (kein nächster Lauf fasst hier nach).
     let client = e2ee::open_target(&client, app).await?;
     let listing = client.list_notes_with_folders().await?;
-    let base = sync_engine::load_bases(app).etags.remove(id);
+    let bases = sync_engine::load_bases(app);
     let (mut known, mut foreign): (Vec<_>, Vec<_>) = listing
         .files
         .into_iter()
         .filter(|f| f.id.eq_ignore_ascii_case(id))
-        .partition(|f| etags_match(f.etag.as_deref(), base.as_deref()));
+        .partition(|f| bases.owns(id, f.etag.as_deref()));
     if foreign.is_empty() {
         std::mem::swap(&mut known, &mut foreign);
     }

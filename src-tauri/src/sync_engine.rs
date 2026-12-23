@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
 
@@ -17,6 +18,7 @@ const KEY_LAST_SYNC: &str = "last_sync_at";
 const KEY_NOTE_ETAGS: &str = "note_etags";
 const KEY_NOTE_TEXTS: &str = "note_texts";
 const KEY_NOTE_OLD_TEXTS: &str = "note_old_texts";
+const KEY_NOTE_UNSENT: &str = "note_unsent";
 /// Marker-URL der E2EE-Sperre. Bewusst die URL, kein Flag: gesperrt nur, solange sie zur
 /// aktuellen Konfiguration passt, ein Server-/Ordnerwechsel hebt die Anzeige ohne Reset-Hook auf.
 const KEY_E2EE_BLOCKED_MARKER: &str = "e2ee_blocked_marker";
@@ -94,9 +96,33 @@ pub struct Bases {
     /// [`Note::text_hash`] überholter Dateien, die ein Umzug liegen ließ. Dieses Gerät hat sie gesehen, also
     /// halten sie das endgültige Löschen nicht auf (Android `getLeftovers`).
     old_texts: HashMap<String, BTreeSet<String>>,
+    /// Begonnene Uploads, deren Ende dieses Gerät nicht kennt.
+    unsent: HashMap<String, Unsent>,
+}
+
+/// Reißt ein Upload ab, liegt auf dem Server ein Teil davon mit neuem ETag, oder alles, und nur die Antwort
+/// fehlt. Das ist keine fremde Fassung. Beweisen lässt es sich nur mit den gesendeten Bytes: Verschlüsselt
+/// hieße „unlesbar" auch falscher Schlüssel oder neueres Format (gleiche Regel wie Android).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Unsent {
+    /// Die gesendeten Bytes, Base64.
+    body: String,
+    /// ETags der Dateien, für die es bewiesen ist. Nach einem Verschieben können es mehrere sein.
+    etags: BTreeSet<String>,
 }
 
 impl Bases {
+    /// Liegt in der Datei mit diesem ETag nichts, was dieses Gerät nicht kennt?
+    pub fn owns(&self, id: &str, etag: Option<&str>) -> bool {
+        etags_match(self.etags.get(id).map(String::as_str), etag) || self.is_unsent(id, etag)
+    }
+
+    /// Ist sie der Rest eines eigenen abgebrochenen Uploads?
+    fn is_unsent(&self, id: &str, etag: Option<&str>) -> bool {
+        let unsent = self.unsent.get(id);
+        unsent.is_some_and(|u| u.etags.iter().any(|e| etags_match(Some(e), etag)))
+    }
+
     /// `note` steht jetzt auf beiden Seiten gleich. Ohne ETag lieber keiner als ein veralteter.
     pub fn set(&mut self, note: &Note, etag: Option<String>) {
         self.texts.insert(note.id.clone(), note.text_hash());
@@ -104,18 +130,21 @@ impl Bases {
             Some(e) => self.etags.insert(note.id.clone(), e),
             None => self.etags.remove(&note.id),
         };
+        self.unsent.remove(&note.id);
     }
 
     pub fn forget(&mut self, id: &str) {
         self.etags.remove(id);
         self.texts.remove(id);
         self.old_texts.remove(id);
+        self.unsent.remove(id);
     }
 
     fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.etags.retain(|id, _| keep(id));
         self.texts.retain(|id, _| keep(id));
         self.old_texts.retain(|id, _| keep(id));
+        self.unsent.retain(|id, _| keep(id));
     }
 
     /// Gibt es einen gemeinsamen Stand? Nicht bei neuen Notizen und nach „Meine behalten".
@@ -137,6 +166,7 @@ impl Bases {
         store.set(KEY_NOTE_ETAGS, serde_json::json!(self.etags));
         store.set(KEY_NOTE_TEXTS, serde_json::json!(self.texts));
         store.set(KEY_NOTE_OLD_TEXTS, serde_json::json!(self.old_texts));
+        store.set(KEY_NOTE_UNSENT, serde_json::json!(self.unsent));
     }
 }
 
@@ -153,6 +183,7 @@ pub fn load_bases(app: &AppHandle<impl Runtime>) -> Bases {
         etags: map(store, KEY_NOTE_ETAGS),
         texts: map(store, KEY_NOTE_TEXTS),
         old_texts: map(store, KEY_NOTE_OLD_TEXTS),
+        unsent: map(store, KEY_NOTE_UNSENT),
     }
 }
 
@@ -169,6 +200,7 @@ pub fn save_bases(app: &AppHandle<impl Runtime>, bases: &Bases) {
 pub fn clear_bases(app: &AppHandle<impl Runtime>) {
     let mut bases = load_bases(app);
     bases.etags.clear();
+    bases.unsent.values_mut().for_each(|u| u.etags.clear());
     let purged = sync_queue::purged(app);
     bases.retain(|id| purged.contains(id));
     save_bases(app, &bases);
@@ -207,11 +239,12 @@ async fn put_asset_with_retry(
     client: &WebDavClient,
     name: &str,
     bytes: &[u8],
-    mime: &str,
+    replaces: Option<&str>,
 ) -> crate::error::Result<()> {
+    let mime = crate::assets::mime_for_ext(name.rsplit('.').next().unwrap_or(""));
     let mut last_err = None;
     for _ in 0..=ASSET_RETRIES {
-        match client.put_asset(name, bytes, mime).await {
+        match client.put_asset(name, bytes, mime, replaces).await {
             Ok(()) => return Ok(()),
             Err(e) => last_err = Some(e),
         }
@@ -405,6 +438,49 @@ async fn fetch_server_notes(client: &WebDavClient) -> crate::error::Result<Serve
     Ok(server)
 }
 
+/// Prüft vor allem anderen, ob eine Datei mit unbekanntem ETag nur der Rest eines eigenen Uploads ist, und
+/// merkt sich das in `bases`. Gibt die Notizen zurück, bei denen es sich gerade nicht klären lässt: Sie
+/// warten, sonst überschriebe der nächste Upload den Beweis.
+async fn settle_unsent(
+    client: &WebDavClient,
+    app: &AppHandle<impl Runtime>,
+    bases: &mut Bases,
+) -> HashSet<String> {
+    if bases.unsent.is_empty() {
+        return HashSet::new();
+    }
+    let listing = match client.list_notes_with_folders().await {
+        Ok(listing) if listing.failed.is_empty() => listing,
+        _ => return bases.unsent.keys().cloned().collect(),
+    };
+    let mut unclear = HashSet::new();
+    let mut proven: Vec<(String, String)> = Vec::new();
+    for (id, unsent) in &bases.unsent {
+        let Ok(sent) = STANDARD.decode(&unsent.body) else {
+            continue;
+        };
+        for file in listing.files_of(id) {
+            if bases.owns(id, file.etag.as_deref()) {
+                continue;
+            }
+            match client.etag_if_sent(file, &sent).await {
+                Ok(Some(etag)) => proven.push((id.clone(), etag)),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[sync] abgebrochener Upload {id} nicht geprüft: {e}");
+                    unclear.insert(id.clone());
+                }
+            }
+        }
+    }
+    for (id, etag) in proven {
+        eprintln!("[sync] {id}: auf dem Server liegt der eigene abgebrochene Upload");
+        bases.unsent.entry(id).or_default().etags.insert(etag);
+    }
+    save_bases(app, bases);
+    unclear
+}
+
 /// Ordner-Sync: `folders.json` per LWW mit den lokalen Ordnern mergen, fehlende
 /// Server-Verzeichnisse anlegen und nur bei Abweichung zurückschreiben.
 async fn sync_folders(client: &WebDavClient, app: &AppHandle<impl Runtime>, write_markdown: bool) {
@@ -476,6 +552,8 @@ struct ServerSnapshot {
     listing: Listing,
     /// ETags überholter Dateien, siehe [`ServerNotes::outdated`].
     outdated: Vec<String>,
+    /// ETags eigener abgebrochener Uploads, siehe [`Unsent`].
+    unsent: Vec<String>,
 }
 
 impl ServerSnapshot {
@@ -499,8 +577,24 @@ impl ServerSnapshot {
                     && !self
                         .outdated
                         .iter()
+                        .chain(&self.unsent)
                         .any(|o| etags_match(Some(o), Some(etag)))
             })
+    }
+
+    fn is_unsent(&self, file: &NoteFile) -> bool {
+        let mut unsent = self.unsent.iter();
+        unsent.any(|e| etags_match(Some(e), file.etag.as_deref()))
+    }
+
+    /// Worauf der Upload nach `dir` aufsetzt: die gemerkte Fassung, oder der Rest des eigenen Uploads.
+    fn if_match(&self, id: &str, dir: Option<&str>, cached_etag: Option<&str>) -> Option<String> {
+        // Datei fehlt am Zielpfad (verschoben, Ordner umbenannt): den alten ETag als If-Match
+        // lehnen Apache und sabre/dav (Nextcloud) mit 412 ab (Android-Parität).
+        let cached = cached_etag.filter(|_| !self.listing.lacks(id, dir))?;
+        let mut there = self.listing.files_of(id);
+        let rest = there.find(|f| f.folder.as_deref() == dir && self.is_unsent(f));
+        Some(rest.and_then(|f| f.etag.clone()).unwrap_or(cached.into()))
     }
 
     /// Die übrigen Dateien der Notiz, die der Upload nach `dir` ersetzt: die eigene alte nach dem
@@ -514,7 +608,11 @@ impl ServerSnapshot {
         self.listing
             .files_of(id)
             .filter(|f| f.folder.as_deref() != dir && f.etag.is_some())
-            .filter(|f| cached_etag.is_none() || etags_match(f.etag.as_deref(), cached_etag))
+            .filter(|f| {
+                cached_etag.is_none()
+                    || etags_match(f.etag.as_deref(), cached_etag)
+                    || self.is_unsent(f)
+            })
             .cloned()
             .collect()
     }
@@ -600,8 +698,10 @@ pub async fn run_sync(
         Err(e) => return stop_at_gate(app, &marker_url, e, summary),
     };
 
-    // 1. Offline-Queue abarbeiten (ausstehende Löschungen + Move-Cleanups + Ordner-Tombstones)
-    let known = load_bases(app);
+    // 1. Offline-Queue abarbeiten (ausstehende Löschungen + Move-Cleanups + Ordner-Tombstones). Vorher
+    // klären, was von abgebrochenen Uploads übrig ist, sonst hinge ein Löschauftrag daran fest.
+    let mut known = load_bases(app);
+    let unclear = settle_unsent(client, app, &mut known).await;
     sync_queue::drain_deletions(client, app, &known, device_id, retention_ms, &mut summary).await;
     sync_queue::drain_folder_tombstones(client, app).await;
 
@@ -637,7 +737,13 @@ pub async fn run_sync(
     let server_ids: HashSet<String> = listing.files.iter().map(|f| f.id.clone()).collect();
 
     if client.encrypted() {
-        record_undecryptable(app, &unreadable);
+        // Der Rest eines eigenen Uploads ist kein Schlüsselproblem.
+        let mut foreign = unreadable.clone();
+        foreign.retain(|id| {
+            let mut files = listing.files_of(id);
+            !files.any(|f| known.is_unsent(id, f.etag.as_deref()))
+        });
+        record_undecryptable(app, &foreign);
     }
 
     // Gemeinsamer Stand dieses Laufs; am Ende einmal zurückgeschrieben.
@@ -914,7 +1020,7 @@ pub async fn run_sync(
     // serverseitig fehlende Assets hochladen — bevor Notizen mit neuen `.assets/`-Links
     // gesynct werden, sonst zeigt ein zweites Gerät kurzzeitig ein kaputtes Bild.
     let _ = client.ensure_directories(write_markdown).await; // legt auch das Asset-Verzeichnis an
-    let server_assets = client.list_server_assets().await.unwrap_or_default();
+    let (server_assets, server_sizes) = client.list_server_assets().await.unwrap_or_default();
     let server_asset_names: HashSet<String> =
         server_assets.iter().map(|(n, _)| n.clone()).collect();
     // Inkl. Trash/Archiv, eine getrashte Notiz behält ihr Bild. Ohne Notizen, die nur noch hier
@@ -934,19 +1040,44 @@ pub async fn run_sync(
         .map(|(n, _)| n)
         .collect();
 
-    for name in referenced
-        .iter()
-        .filter(|n| local_asset_names.contains(*n) && !server_asset_names.contains(*n))
-    {
+    // Hier nur halb angekommen und auf dem Server größer: Schritt 7 holt sie neu.
+    let mut damaged: HashSet<&String> = HashSet::new();
+    for name in referenced.iter().filter(|n| local_asset_names.contains(*n)) {
         let Ok(path) = crate::assets::asset_path(app, name) else {
             continue;
         };
+        let on_server = server_asset_names.contains(name);
+        let there = server_sizes.get(name).copied();
+        let here = std::fs::metadata(&path).map(|m| client.sealed_len(m.len() as usize));
+        // Gleich groß heißt fertig, dann bleibt es beim Blick auf die Größe.
+        if on_server && (there.is_none() || there == here.ok()) {
+            continue;
+        }
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        let ext = name.rsplit('.').next().unwrap_or("");
-        let mime = crate::assets::mime_for_ext(ext);
-        if let Err(e) = put_asset_with_retry(client, name, &bytes, mime).await {
+        let mut replaces = None;
+        if on_server {
+            let shorter = there < Some(client.sealed_len(bytes.len()));
+            match crate::images::matches_name(name, &bytes) {
+                Some(true) if shorter => {}
+                Some(false) if !shorter => {
+                    damaged.insert(name);
+                    continue;
+                }
+                _ => continue,
+            }
+            // Dort liegt weniger: ein abgebrochener Upload, von wem auch immer. Der Inhalt ist derselbe.
+            match client.etag_if_cut_asset(name, &bytes).await {
+                Ok(Some(etag)) => replaces = Some(etag),
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("[assets] {} nicht geprüft: {}", name, e);
+                    continue;
+                }
+            }
+        }
+        if let Err(e) = put_asset_with_retry(client, name, &bytes, replaces.as_deref()).await {
             eprintln!("[assets] Upload {} fehlgeschlagen: {}", name, e);
         }
     }
@@ -976,11 +1107,16 @@ pub async fn run_sync(
             .iter()
             .filter_map(|(_, etag)| etag.clone())
             .collect(),
+        unsent: bases
+            .unsent
+            .values()
+            .flat_map(|u| u.etags.iter().cloned())
+            .collect(),
     };
 
     let mut uploaded_ids: Vec<String> = Vec::new();
     let mut without_put_etag: Vec<(String, Option<String>)> = Vec::new();
-    for n in to_upload {
+    for n in to_upload.into_iter().filter(|n| !unclear.contains(&n.id)) {
         let cached_etag = bases.etags.get(&n.id).cloned();
         let cached_etag = cached_etag.as_deref();
         if snapshot.has_foreign_edit(&n.id, cached_etag) {
@@ -988,21 +1124,41 @@ pub async fn run_sync(
             continue;
         }
         let dir = client.server_folder(n.folder_name.as_deref());
-        // Datei fehlt am Zielpfad (verschoben, Ordner umbenannt): den alten ETag als If-Match
-        // lehnen Apache und sabre/dav (Nextcloud) mit 412 ab (Android-Parität).
-        let if_match = cached_etag.filter(|_| !snapshot.listing.lacks(&n.id, dir));
-        match client.save_note(&n, write_markdown, if_match).await {
-            Ok(put_etag) => {
+        let if_match = snapshot.if_match(&n.id, dir, cached_etag);
+        let body = match client.note_body(&n) {
+            Ok(body) => body,
+            Err(e) => {
+                eprintln!("[sync] upload {} fehlgeschlagen: {}", n.id, e);
+                continue;
+            }
+        };
+        // Vor dem PUT auf die Platte, die App kann mittendrin enden. Ohne Basis gibt es keinen Konflikt,
+        // den es zu klären gäbe.
+        // ponytail: schreibt je Upload die ganze `sync_state.json`. Eigene Dateien, falls das bremst.
+        if cached_etag.is_some() {
+            bases.unsent.entry(n.id.clone()).or_default().body = STANDARD.encode(&body);
+            save_bases(app, &bases);
+        }
+        let saved = client.save_note(&n, body, write_markdown, if_match.as_deref());
+        match saved.await {
+            Ok((put_etag, mirror)) => {
                 // Vor dem Status: Die Notiz liegt jetzt an zwei Plätzen, bis Schritt 6.5 aufräumt.
                 let replaced = snapshot.replaced_files(&n.id, dir, cached_etag);
                 sync_queue::enqueue_outdated_files(app, &replaced);
-                local_store::mark_synced_if_unchanged(app, &n.id, n.updated_at);
+                // Ohne Spiegel bleibt sie offen, der nächste Lauf holt ihn nach. Die Notiz selbst kam an.
+                match &mirror {
+                    Ok(()) => local_store::mark_synced_if_unchanged(app, &n.id, n.updated_at),
+                    Err(e) => eprintln!("[sync] Markdown zu {} fehlgeschlagen: {}", n.id, e),
+                }
                 // Kein ETag in der PUT-Antwort: das Listing nach der Schleife holt ihn nach.
                 if put_etag.is_none() {
                     without_put_etag.push((n.id.clone(), dir.map(str::to_string)));
                 }
                 bases.set(&n, put_etag);
                 uploaded_ids.push(n.id.clone());
+                if mirror.is_err() {
+                    continue;
+                }
                 summary.notes_uploaded += 1;
                 // Trash-Zustand wird schon lokal geloggt (Op::Trash bei delete_note) — hier nur
                 // echte Content-Uploads, sonst doppelt geloggt (Android-Parität NoteUploader).
@@ -1069,9 +1225,15 @@ pub async fn run_sync(
     let mut asset_download_had_errors = false;
     for name in referenced_final
         .iter()
-        .filter(|n| !local_names_after.contains(*n) && server_asset_names.contains(*n))
+        .filter(|n| !local_names_after.contains(*n) || damaged.contains(n))
+        .filter(|n| server_asset_names.contains(*n))
     {
         match get_asset_with_retry(client, name).await {
+            // Auf dem Server nur halb angekommen. Gespeichert gälte es hier für immer als fertig.
+            Ok(bytes) if crate::images::matches_name(name, &bytes) == Some(false) => {
+                eprintln!("[assets] {} ist auf dem Server unvollständig", name);
+                asset_download_had_errors = true;
+            }
             Ok(bytes) => {
                 if let Err(e) = crate::assets::save_asset(app, name, &bytes) {
                     eprintln!("[assets] Speichern von {} fehlgeschlagen: {}", name, e);
@@ -1227,6 +1389,7 @@ mod tests {
                 failed: Vec::new(),
             },
             outdated: Vec::new(),
+            unsent: Vec::new(),
         }
     }
 

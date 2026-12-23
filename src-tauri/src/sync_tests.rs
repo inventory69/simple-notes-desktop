@@ -62,6 +62,8 @@ struct Dav {
     cut: Option<Cut>,
     /// Ein Server, der keine ETags kennt.
     no_etags: bool,
+    /// Je Pfad eine andere Größe im Listing, `None` = er nennt keine.
+    sizes: HashMap<String, Option<usize>>,
     /// Groß und klein sind derselbe Name, wie unter Windows und macOS.
     fold_case: bool,
     /// Je `"METHOD /pfad"`: Die Anfrage wirkt, die Antwort kommt erst nach einer Stunde.
@@ -105,9 +107,11 @@ impl Dav {
                 Some(_) if self.no_etags => "<d:resourcetype/>".to_string(),
                 Some((body, etag)) => format!(
                     "<d:resourcetype/><d:getetag>{etag}</d:getetag>\
-                     <d:getlastmodified>{modified}</d:getlastmodified>\
-                     <d:getcontentlength>{}</d:getcontentlength>",
-                    body.len(),
+                     <d:getlastmodified>{modified}</d:getlastmodified>{size}",
+                    size = match self.sizes.get(p).copied().unwrap_or(Some(body.len())) {
+                        Some(n) => format!("<d:getcontentlength>{n}</d:getcontentlength>"),
+                        None => String::new(),
+                    },
                     modified = modified(etag),
                     // Wie Nextcloud: hier als Entität, in der PUT-Antwort roh.
                     etag = etag.replace('"', "&quot;")
@@ -886,7 +890,8 @@ async fn an_encrypted_folder_is_never_touched() {
 // ── Verschlüsselter Ordner ───────────────────────────────────────────────────
 
 const MARKER: &str = "/notes-e2ee/e2ee.json";
-const IMAGE: &str = "0123456789abcdef.png";
+/// Kein Hash im Namen, deshalb darf der Inhalt in den Tests beliebig sein ([`crate::images::matches_name`]).
+const IMAGE: &str = "image.png";
 
 /// Marker und Masterkey aus den Testvektoren, die auch Android prüft.
 fn vector_marker() -> (Vec<u8>, Vec<u8>) {
@@ -3941,7 +3946,10 @@ async fn a_redirected_upload_is_no_success() {
             let target = (code, to.to_string());
             server.dav().moved.insert(request, target);
         }
-        let upload = a.client.put_asset(IMAGE, b"pixels", "image/png").await;
+        let upload = a
+            .client
+            .put_asset(IMAGE, b"pixels", "image/png", None)
+            .await;
         assert!(upload.is_ok(), "{code}");
         assert!(!server.dav().files.contains_key(&image), "{code}");
 
@@ -4866,9 +4874,9 @@ async fn a_full_disk_never_leaves_a_claim_without_a_job() {
 // ── Verschlüsselung einschalten: Kopieren, Prüfen, Abschluss ────────────────
 
 /// Bilder: nur auf dem Desktop, nur auf dem Server, in einem nur lokalen Ordner.
-const IMAGE_HERE: &str = "aaaaaaaaaaaaaaaa.png";
-const IMAGE_THERE: &str = "bbbbbbbbbbbbbbbb.png";
-const IMAGE_PRIVATE: &str = "cccccccccccccccc.png";
+const IMAGE_HERE: &str = "here.png";
+const IMAGE_THERE: &str = "there.png";
+const IMAGE_PRIVATE: &str = "private.png";
 
 /// Desktop vor dem Einschalten und ein Handy, das alles schon kennt. Darin liegt jeder Sonderfall einmal,
 /// `ids` findet ihn über den Titel.
@@ -6910,7 +6918,7 @@ async fn a_server_without_a_usable_answer_counts_as_lost() {
 // ── Verschlüsselung ausschalten ─────────────────────────────────────────────
 
 /// Dieses Bild kam erst dazu, als schon verschlüsselt war.
-const IMAGE_FRESH: &str = "dddddddddddddddd.png";
+const IMAGE_FRESH: &str = "fresh.png";
 const DELETE_NOTES: &str = "DELETE /notes-e2ee/";
 const LIST_NOTES: &str = "PROPFIND /notes-e2ee/";
 
@@ -7777,4 +7785,372 @@ async fn quitting_waits_until_the_open_note_is_saved() {
         async { answer(true) }
     );
     assert_eq!((first, second), (false, true));
+}
+
+// ── Abgebrochene Uploads ──────────────────────────────────────────────────────
+//
+// hacdias/webdav bis v6.0.0 leert beim PUT zuerst die alte Datei. Reißt die Verbindung ab, bleibt liegen, was
+// ankam, mit neuem ETag. Regel und Gegenproben sind mit Android abgesprochen.
+
+fn note_path(encrypted: bool, folder: Option<&str>, id: &str) -> String {
+    match folder {
+        _ if encrypted => format!("/notes-e2ee/{id}.json"),
+        Some(folder) => format!("/notes/{folder}/{id}.json"),
+        None => format!("/notes/{id}.json"),
+    }
+}
+
+/// Dieses Gerät synct, und von seinem Upload dieser Datei kommen nur `n` Bytes an. `None`: alle, aber die
+/// Antwort geht verloren.
+async fn sync_cut_off(server: &Server, device: &Device, path: &str, n: Option<usize>) {
+    server.dav().lost.insert(format!("PUT {path}"), n);
+    device.sync().await;
+    server.recover();
+    server.take_writes();
+}
+
+fn body_of(server: &Server, path: &str) -> Vec<u8> {
+    server.dav().files[path].0.clone()
+}
+
+/// A hat die Notiz geändert, beim Upload kamen nur `n` Bytes an.
+async fn cut_off(encrypted: bool, n: Option<usize>) -> (Server, Device, Device, String, String) {
+    let (server, a, b, id) = shared_in(encrypted, None).await;
+    let path = note_path(encrypted, None, &id);
+    a.edit(&id, &"from a ".repeat(100)).await;
+    sync_cut_off(&server, &a, &path, n).await;
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Pending);
+    assert!(n.is_none_or(|n| body_of(&server, &path).len() == n));
+    (server, a, b, id, path)
+}
+
+#[tokio::test]
+async fn an_upload_cut_off_is_repeated_and_no_conflict() {
+    for encrypted in [false, true] {
+        for arrived in [Some(0), Some(4), Some(500), None] {
+            for way in ["at once", "restarted", "edited again"] {
+                let case = format!("{way}, {arrived:?} bytes, encrypted: {encrypted}");
+                let (server, mut a, b, id, path) = cut_off(encrypted, arrived).await;
+                // Wer nichts geändert hat, lässt die Datei in Ruhe und behält seinen Text.
+                if arrived.is_some() {
+                    b.sync().await;
+                    assert_eq!(server.take_writes(), [""; 0], "{case}");
+                    assert_eq!(b.get(&id).content, "Note text", "{case}");
+                }
+                match way {
+                    // Der Beweis liegt auf der Platte.
+                    "restarted" => a = a.restarted(&server),
+                    "edited again" => a.edit(&id, "edited again").await,
+                    _ => {}
+                }
+                let summary = a.sync().await;
+                assert_eq!(summary.conflicts_detected, 0, "{case}");
+                assert_eq!(a.e2ee_status().undecryptable, 0, "{case}");
+                let log = activity_log::read_tail(a.app.handle(), 200);
+                assert!(log.iter().all(|e| e.op != Op::DecryptFail), "{case}");
+                assert_eq!(server.take_writes()[0], format!("PUT {path}"), "{case}");
+                let text = a.get(&id).content;
+                assert_spared(&server, &a, &b, &id, &text, &case).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_moved_note_cut_off_at_its_new_place_leaves_one_file() {
+    for then in [Some("Work"), Some("Home"), None] {
+        let case = format!("then in {then:?}");
+        let (server, a, b, id) = shared_in(false, None).await;
+        a.create_folder("Work", false).await;
+        a.create_folder("Home", false).await;
+        a.move_to(&id, Some("Work")).await;
+        let new = note_path(false, Some("Work"), &id);
+        sync_cut_off(&server, &a, &new, Some(100)).await;
+        assert_eq!(body_of(&server, &new).len(), 100, "{case}");
+        // Bis zum nächsten Sync noch einmal verschoben, auch zurück.
+        a.move_to(&id, then).await;
+        assert_eq!(a.sync().await.conflicts_detected, 0, "{case}");
+        assert_spared(&server, &a, &b, &id, "Note text", &case).await;
+        assert_eq!(b.get(&id).folder_name.as_deref(), then, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_edit_at_the_old_place_wins_against_a_move_cut_off() {
+    let (server, a, b, id) = shared_in(false, None).await;
+    a.create_folder("Work", false).await;
+    a.move_to(&id, Some("Work")).await;
+    let new = note_path(false, Some("Work"), &id);
+    sync_cut_off(&server, &a, &new, Some(100)).await;
+    let mut foreign = b.get(&id);
+    foreign.content = "from b".to_string();
+    foreign.updated_at += 1;
+    let foreign = serde_json::to_vec(&foreign).unwrap();
+    server
+        .dav()
+        .put(&note_path(false, None, &id), foreign.clone());
+
+    a.sync().await;
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Conflict);
+    assert_eq!(body_of(&server, &note_path(false, None, &id)), foreign);
+    // Der eigene Rest steht der fremden Fassung nicht im Weg.
+    a.resolve(&id, "use_server").await.unwrap();
+    assert_spared(&server, &a, &b, &id, "from b", "server version").await;
+}
+
+#[tokio::test]
+async fn a_note_purged_after_its_upload_was_cut_off_is_gone_everywhere() {
+    for encrypted in [false, true] {
+        for arrived in [Some(0), Some(500), None] {
+            let case = format!("{arrived:?} bytes, encrypted: {encrypted}");
+            let (server, a, b, id, _) = cut_off(encrypted, arrived).await;
+            a.purge(&id).await;
+            assert_gone(&server, &a, &b, &id, &case).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_folder_deleted_after_an_upload_in_it_was_cut_off_keeps_the_note() {
+    let (server, a, b, id) = shared_in(false, Some("Work")).await;
+    a.edit(&id, "from a").await;
+    let path = note_path(false, Some("Work"), &id);
+    sync_cut_off(&server, &a, &path, Some(100)).await;
+    a.delete_folder("Work", true).await;
+    assert_spared(&server, &a, &b, &id, "from a", "folder deleted").await;
+    assert_eq!(server.notes().len(), 2);
+    assert!(!server.dav().dirs.contains("/notes/Work/"));
+}
+
+#[tokio::test]
+async fn a_markdown_copy_cut_off_is_repeated_and_no_conflict() {
+    let (server, a, _b, id) = shared_in(false, None).await;
+    a.set_setting("markdown_export", true);
+    a.edit(&id, "from a").await;
+    let mirror = "/notes-md/Note.md";
+    sync_cut_off(&server, &a, mirror, Some(20)).await;
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Pending);
+    assert_eq!(a.sync().await.conflicts_detected, 0);
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Synced);
+    let mirrored = String::from_utf8(body_of(&server, mirror)).unwrap();
+    assert!(mirrored.ends_with("from a"), "{mirrored}");
+}
+
+/// Kein Beweis, kein Überschreiben: Es bleibt beim Konflikt, und die Datei bleibt, wie sie ist.
+#[tokio::test]
+async fn a_file_that_is_not_proven_to_be_the_own_upload_stays() {
+    for encrypted in [false, true] {
+        for found in [
+            "readable foreign version",
+            "part of a foreign version",
+            "other key",
+            "newer format",
+            "shortened download",
+            "server names no size",
+            "nothing remembered",
+        ] {
+            let case = format!("{found}, encrypted: {encrypted}");
+            let (server, a, b, id, path) = cut_off(encrypted, Some(500)).await;
+            let own_part = body_of(&server, &path);
+            let mut foreign = b.get(&id);
+            foreign.content = "from b ".repeat(100);
+            let foreign = serde_json::to_vec_pretty(&foreign).unwrap();
+            let seal = |key: &[u8]| match encrypted {
+                true => crypto::seal(key, &crypto::note_context(&id), &foreign).unwrap(),
+                false => foreign.clone(),
+            };
+            let (_, key) = vector_marker();
+            let body = match found {
+                "readable foreign version" => seal(&key),
+                "part of a foreign version" => seal(&key)[..500].to_vec(),
+                "other key" if encrypted => seal(&[1; 32]),
+                "newer format" if encrypted => {
+                    let mut newer = own_part.clone();
+                    newer[4] = 2;
+                    newer
+                }
+                "other key" | "newer format" => continue,
+                _ => own_part.clone(),
+            };
+            server.dav().put(&path, body.clone());
+            match found {
+                // Dort liegt mehr, als ankam: Eine heile Fassung kann genauso anfangen.
+                "shortened download" => {
+                    server.dav().sizes.insert(path.clone(), Some(900));
+                }
+                "server names no size" => {
+                    server.dav().sizes.insert(path.clone(), None);
+                }
+                "nothing remembered" => {
+                    let state = a.app.handle().store("sync_state.json").unwrap();
+                    state.delete("note_unsent");
+                }
+                _ => {}
+            }
+            let mine = a.get(&id).content;
+            for _ in 0..2 {
+                a.sync().await;
+                assert_eq!(server.take_writes(), [""; 0], "{case}");
+            }
+            assert_eq!(body_of(&server, &path), body, "{case}");
+            assert_eq!(a.get(&id).sync_status, SyncStatus::Conflict, "{case}");
+            assert_eq!(a.get(&id).content, mine, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_upload_cut_off_waits_while_it_cannot_be_checked() {
+    for encrypted in [false, true] {
+        for method in ["GET", "PROPFIND"] {
+            let case = format!("{method}, encrypted: {encrypted}");
+            let (server, a, b, id, path) = cut_off(encrypted, Some(500)).await;
+            let part = body_of(&server, &path);
+            server.fail(&format!("{method} {path}"), 500);
+            a.sync().await;
+            // Weder Konflikt noch Upload: Der nähme dem nächsten Lauf den Beweis.
+            assert_eq!(a.get(&id).sync_status, SyncStatus::Pending, "{case}");
+            assert_eq!(server.take_writes(), [""; 0], "{case}");
+            assert_eq!(body_of(&server, &path), part, "{case}");
+            server.recover();
+            let text = a.get(&id).content;
+            assert_eq!(a.sync().await.conflicts_detected, 0, "{case}");
+            assert_spared(&server, &a, &b, &id, &text, &case).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_foreign_version_arriving_after_the_check_is_not_overwritten() {
+    for encrypted in [false, true] {
+        let (server, a, b, id, path) = cut_off(encrypted, Some(500)).await;
+        let foreign = b.client.note_body(&b.get(&id)).unwrap();
+        let (at, body) = (path.clone(), foreign.clone());
+        let arrive = move |dav: &mut Dav| {
+            dav.put(&at, body);
+        };
+        let put = format!("PUT {path}");
+        server.dav().during.insert(put, Box::new(arrive));
+        a.sync().await;
+        assert_eq!(a.get(&id).sync_status, SyncStatus::Conflict);
+        assert_eq!(body_of(&server, &path), foreign);
+    }
+}
+
+#[tokio::test]
+async fn edits_on_both_devices_stay_a_conflict_after_an_upload_was_cut_off() {
+    for encrypted in [false, true] {
+        let (server, a, b, id, path) = cut_off(encrypted, Some(500)).await;
+        let part = body_of(&server, &path);
+        b.edit(&id, "from b").await;
+        // B hat eine offene Änderung und sieht einen fremden Rest.
+        b.sync().await;
+        assert_eq!(b.get(&id).sync_status, SyncStatus::Conflict);
+        assert_eq!(body_of(&server, &path), part);
+        a.sync().await;
+        b.sync().await;
+        assert_eq!(a.get(&id).sync_status, SyncStatus::Synced);
+        assert_eq!(b.get(&id).sync_status, SyncStatus::Conflict);
+        assert_eq!(b.get(&id).content, "from b");
+    }
+}
+
+/// Bild mit echtem Namen, das nur A hat, und von dessen Uploads nur `n` Bytes ankamen.
+async fn image_cut_off(encrypted: bool, n: usize) -> (Server, Device, Device, String, Vec<u8>) {
+    let (server, a, b, id) = shared_in(encrypted, None).await;
+    let pixels = b"pixels ".repeat(100);
+    let name = crate::images::content_name(&pixels, "png");
+    assets::save_asset(a.app.handle(), &name, &pixels).unwrap();
+    a.edit(&id, &format!("![](.assets/{name})")).await;
+    let path = image_path(encrypted, &name);
+    sync_cut_off(&server, &a, &path, Some(n)).await;
+    assert_eq!(body_of(&server, &path).len(), n);
+    (server, a, b, name, pixels)
+}
+
+fn image_path(encrypted: bool, name: &str) -> String {
+    let dir = if encrypted { "notes-e2ee" } else { "notes" };
+    format!("/{dir}-assets/{name}")
+}
+
+fn image_of(device: &Device, name: &str) -> Option<Vec<u8>> {
+    std::fs::read(assets::asset_path(device.app.handle(), name).unwrap()).ok()
+}
+
+#[tokio::test]
+async fn an_image_cut_off_is_uploaded_again_and_never_saved_by_halves() {
+    for encrypted in [false, true] {
+        for arrived in [0, 4, 500] {
+            let case = format!("{arrived} bytes, encrypted: {encrypted}");
+            let (server, a, b, name, pixels) = image_cut_off(encrypted, arrived).await;
+            b.sync().await;
+            assert_eq!(image_of(&b, &name), None, "{case}");
+            // Eine ältere Version hat es doch gespeichert. Solange der Server nichts Besseres hat, bleibt es.
+            let half = &pixels[..300];
+            assets::save_asset(b.app.handle(), &name, half).unwrap();
+            b.sync().await;
+            assert_eq!(image_of(&b, &name).unwrap(), half, "{case}");
+            assert_eq!(server.take_writes(), [""; 0], "{case}");
+
+            a.sync().await;
+            let path = image_path(encrypted, &name);
+            assert_eq!(server.take_writes(), [format!("PUT {path}")], "{case}");
+            b.sync().await;
+            assert_eq!(image_of(&b, &name).unwrap(), pixels, "{case}");
+            a.sync().await;
+            b.sync().await;
+            assert_eq!(server.take_writes(), [""; 0], "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_image_that_is_not_proven_to_be_cut_off_stays() {
+    for encrypted in [false, true] {
+        for found in [
+            "newer format",
+            "other content",
+            "own image damaged",
+            "shortened download",
+            "server names no size",
+            "replaced meanwhile",
+            "cannot be read",
+        ] {
+            let case = format!("{found}, encrypted: {encrypted}");
+            let (server, a, _b, name, pixels) = image_cut_off(encrypted, 500).await;
+            let path = image_path(encrypted, &name);
+            let mut body = body_of(&server, &path);
+            match found {
+                "newer format" if encrypted => body[4] = 2,
+                "newer format" => continue,
+                "other content" => body[0] = b'?',
+                "own image damaged" => {
+                    let damaged = [&pixels[..], b"?"].concat();
+                    assets::save_asset(a.app.handle(), &name, &damaged).unwrap();
+                }
+                "shortened download" => {
+                    server.dav().sizes.insert(path.clone(), Some(600));
+                }
+                "server names no size" => {
+                    server.dav().sizes.insert(path.clone(), None);
+                }
+                "cannot be read" => server.fail(&format!("GET {path}"), 500),
+                _ => {}
+            }
+            server.dav().put(&path, body.clone());
+            if found == "replaced meanwhile" {
+                body = b"from another device".to_vec();
+                let (at, body) = (path.clone(), body.clone());
+                let arrive = move |dav: &mut Dav| {
+                    dav.put(&at, body);
+                };
+                let put = format!("PUT {path}");
+                server.dav().during.insert(put, Box::new(arrive));
+            }
+            a.sync().await;
+            assert_eq!(body_of(&server, &path), body, "{case}");
+            // Auch ein beschädigtes eigenes Bild wird nicht verworfen, ohne dass ein heiles da ist.
+            assert!(image_of(&a, &name).is_some(), "{case}");
+        }
+    }
 }

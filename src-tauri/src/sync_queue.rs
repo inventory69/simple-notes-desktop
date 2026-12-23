@@ -142,10 +142,9 @@ pub fn purged(app: &AppHandle<impl Runtime>) -> HashSet<String> {
 /// eigener Upload an einem anderen Platz ersetzt hat?
 pub fn is_own_version(bases: &Bases, queue: &[PendingDeletion], file: &NoteFile) -> bool {
     let replaced = queue.iter().filter(|d| d.id == file.id);
-    let mut known = replaced
-        .map(|d| d.etag.as_deref())
-        .chain([bases.etags.get(&file.id).map(String::as_str)]);
-    known.any(|etag| etags_match(etag, file.etag.as_deref()))
+    let mut replaced = replaced.map(|d| d.etag.as_deref());
+    bases.owns(&file.id, file.etag.as_deref())
+        || replaced.any(|etag| etags_match(etag, file.etag.as_deref()))
 }
 
 /// Die Notiz lebt weiter: Ihre Aufträge räumen nur noch alte Plätze auf (Android `keepNotes`).
@@ -263,11 +262,9 @@ async fn only_known_notes(
     app: &AppHandle<impl Runtime>,
     folder: &str,
 ) -> bool {
-    let known = crate::sync_engine::load_bases(app).etags;
+    let bases = crate::sync_engine::load_bases(app);
     match client.list_note_etags(Some(folder)).await {
-        Ok(listed) => listed
-            .iter()
-            .all(|(id, etag)| etags_match(known.get(id).map(String::as_str), Some(etag))),
+        Ok(listed) => listed.iter().all(|(id, etag)| bases.owns(id, Some(etag))),
         Err(_) => false,
     }
 }

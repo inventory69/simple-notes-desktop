@@ -93,6 +93,13 @@ pub fn content_name(bytes: &[u8], ext: &str) -> String {
     format!("{}.{}", hex, ext)
 }
 
+/// Passt der Inhalt zum Namen? `None`: Der Name stammt nicht aus [`content_name`] und sagt nichts aus.
+pub fn matches_name(name: &str, bytes: &[u8]) -> Option<bool> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    let hashed = stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit());
+    hashed.then(|| content_name(bytes, ext).eq_ignore_ascii_case(name))
+}
+
 /// EXIF-Metadaten eines Bild-Assets. Port von Android `ImageMetadata.kt`. `None`-Felder werden
 /// im Info-Dialog übersprungen.
 #[derive(Debug, Clone, Serialize)]
@@ -373,6 +380,16 @@ mod tests {
         let hex_part = name1.strip_suffix(".webp").unwrap();
         assert_eq!(hex_part.len(), 16);
         assert!(hex_part.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn test_matches_name_only_judges_content_names() {
+        let name = content_name(b"aaaa", "webp");
+        assert_eq!(matches_name(&name, b"aaaa"), Some(true));
+        assert_eq!(matches_name(&name, b"aaa"), Some(false));
+        for name in ["photo.png", "0123456789abcdef", "0123456789abcdex.png"] {
+            assert_eq!(matches_name(name, b"aaaa"), None);
+        }
     }
 
     #[test]
