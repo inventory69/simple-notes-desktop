@@ -66,9 +66,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Long names were refused here, and a folder kept only on this computer was synced if its name differed in the case of an umlaut
 - If the server redirects to another address, "Connect" names that address instead of reporting a wrong password ([7fe2e3a](https://github.com/inventory69/simple-notes-desktop/commit/7fe2e3a27f8242af330f95ee34fa3cc6e410ce24))
 - The app connects by itself once the server is reachable again after a start without it ([53ad216](https://github.com/inventory69/simple-notes-desktop/commit/53ad2165047d289b5550c92fb2dfdf710a66bade))
+- A slow connection attempt no longer brings back an account or password you have changed in the meantime ([0b5472c](https://github.com/inventory69/simple-notes-desktop/commit/0b5472c275c8ce8b461074b2b0dbbb148b2a35dd))
 - A sync that could not read the list of notes from the server is shown as failed instead of successful ([726b593](https://github.com/inventory69/simple-notes-desktop/commit/726b5935995aaf8d57afe134bc72e8eeb35fa9ad))
 - Search from the start view finds notes in all folders ([9210fd0](https://github.com/inventory69/simple-notes-desktop/commit/9210fd0fa602cb79fa1546e4ba335a1a63fdf91a))
   - Reported in [#16](https://github.com/inventory69/simple-notes-desktop/issues/16)
+- Links in the preview of a note open in the browser instead of replacing the app ([959a9d9](https://github.com/inventory69/simple-notes-desktop/commit/959a9d9a1447585397d01edf5d03181c627534fa))
 - Clicking the card of the open note no longer drops text that was not saved yet ([fbdded0](https://github.com/inventory69/simple-notes-desktop/commit/fbdded06f8933b27582664ebf184ada5c046c7d1))
 - Ctrl+B, Ctrl+I and Ctrl+Z only change the open note while you are in it, no longer from the search field or the settings ([e64ef5b](https://github.com/inventory69/simple-notes-desktop/commit/e64ef5bb82a2f81750351db49d69334375f0c1cc))
   - Ctrl+I without a selection no longer puts the whole paragraph in italics, and Ctrl+F no longer opens a second search bar in the note
