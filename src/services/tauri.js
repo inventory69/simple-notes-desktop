@@ -440,6 +440,21 @@ export async function backfillMarkdown() {
 }
 
 /**
+ * Answer to the 'save-now' event, which the backend sends before the app ends.
+ * @param {boolean} saved - false: the open note could not be saved
+ */
+export async function noteSaved(saved) {
+  return await invoke('note_saved', { saved });
+}
+
+/**
+ * Quit without saving the open note.
+ */
+export async function quit() {
+  return await invoke('quit');
+}
+
+/**
  * Show the main window (initially created hidden to avoid a blank-white frame before first paint)
  */
 export async function showMainWindow() {

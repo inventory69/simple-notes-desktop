@@ -7723,3 +7723,27 @@ async fn cancelling_and_offline_mode_stop_turning_off() {
     check_plain(&world, "online again");
     both_plain(&world, "online again").await;
 }
+
+// ── Beenden ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn quitting_waits_until_the_open_note_is_saved() {
+    let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+    app.manage(crate::SaveReply::default());
+    let handle = app.handle();
+    let answer = |saved| crate::note_saved(saved, handle.state());
+
+    for saved in [true, false] {
+        let (ended, ()) =
+            tokio::join!(crate::save_open_note(handle, true), async { answer(saved) });
+        assert_eq!(ended, saved);
+    }
+
+    // Zweimal auf das X: Nur die letzte Anfrage beendet die App, und erst nach der Antwort.
+    let (first, second, ()) = tokio::join!(
+        crate::save_open_note(handle, true),
+        crate::save_open_note(handle, true),
+        async { answer(true) }
+    );
+    assert_eq!((first, second), (false, true));
+}

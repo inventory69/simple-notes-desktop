@@ -24,13 +24,15 @@ mod webdav;
 use error::{AppError, Result};
 use folders::{same_name, validate_folder_name, Folder};
 use models::{Note, NoteMetadata, SyncStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use storage::{Credentials, Settings};
 use store::StoreExt;
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::TrayIconBuilder,
-    AppHandle, Manager, Runtime, State,
+    AppHandle, Emitter, Manager, Runtime, State,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use uuid::Uuid;
@@ -671,10 +673,17 @@ async fn install_update(app: AppHandle) -> Result<()> {
         .build()
         .map_err(|e| AppError::StorageError(e.to_string()))?;
     if let Some(update) = updater.check().await.map_err(humanize_updater_error)? {
-        update
-            .download_and_install(|_, _| {}, || {})
+        let setup = update
+            .download(|_, _| {}, || {})
             .await
             .map_err(humanize_updater_error)?;
+        // `install` beendet den Prozess, und während des Ladens kann man weiterschreiben
+        if !save_open_note(&app, false).await {
+            return Err(AppError::StorageError(
+                "The open note could not be saved. Try again.".to_string(),
+            ));
+        }
+        update.install(setup).map_err(humanize_updater_error)?;
         app.exit(0);
         Ok(())
     } else {
@@ -1457,10 +1466,60 @@ async fn clear_activity_log(app: AppHandle) -> Result<()> {
 /// State to track minimize-to-tray setting at runtime
 struct TraySettings(Mutex<bool>);
 
+/// Ab dann bleibt die Seite stehen: Neu laden (F5, Strg+R oder das Menü der WebView) würde verwerfen, was noch
+/// nicht gespeichert ist.
+static PAGE_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Wartet auf die Antwort der Oberfläche auf `save-now`.
+#[derive(Default)]
+struct SaveReply(Mutex<Option<tokio::sync::oneshot::Sender<bool>>>);
+
+/// Vor dem Ende der App: Die Oberfläche speichert den offenen Text, Autosave wartet damit 3 s.
+/// false: Das ging nicht, oder eine neuere Anfrage hat diese abgelöst. Mit `quitting` fragt die Oberfläche
+/// dann, ob trotzdem beendet werden soll.
+async fn save_open_note(app: &AppHandle<impl Runtime>, quitting: bool) -> bool {
+    let (reply, saved) = tokio::sync::oneshot::channel();
+    *lock_recover(&app.state::<SaveReply>().0) = Some(reply);
+    let _ = app.emit("save-now", quitting);
+    match tokio::time::timeout(Duration::from_secs(5), saved).await {
+        Ok(saved) => saved.unwrap_or(false),
+        // Keine Antwort: noch nicht geladen oder abgestürzt. Beenden muss trotzdem gehen.
+        Err(_) => true,
+    }
+}
+
+/// Fenster geschlossen oder „Quit“ im Tray.
+fn request_quit(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if save_open_note(&app, true).await {
+            app.exit(0);
+        } else if let Some(window) = app.get_webview_window("main") {
+            // Aus dem Tray beendet: Die Frage soll man sehen
+            let _ = app.run_on_main_thread(move || restore_window(&window));
+        }
+    });
+}
+
+/// Antwort auf `save-now`.
+#[tauri::command]
+fn note_saved(saved: bool, reply: State<'_, SaveReply>) {
+    if let Some(reply) = lock_recover(&reply.0).take() {
+        let _ = reply.send(saved);
+    }
+}
+
+/// Beenden, obwohl sich die offene Notiz nicht speichern ließ.
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
+}
+
 /// Zeigt das (per `visible: false` initial versteckte) Hauptfenster. Vom Frontend aufgerufen,
 /// sobald die Splash-Markup im DOM ist — verhindert einen weißen Frame vor dem ersten Paint.
 #[tauri::command]
 fn show_main_window(app: tauri::AppHandle) {
+    PAGE_LOADED.store(true, Ordering::Relaxed);
     if let Some(window) = app.get_webview_window("main") {
         show_first_time(&window);
     }
@@ -1576,6 +1635,22 @@ pub fn run() {
                 )
                 .build(),
         )
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("stay-on-page")
+                .on_navigation(|_, url| {
+                    // Vite lädt beim Entwickeln selbst neu
+                    if cfg!(dev) || !PAGE_LOADED.load(Ordering::Relaxed) {
+                        return true;
+                    }
+                    // „Link öffnen“ im Menü der WebView. Unter Windows ist tauri.localhost die App selbst.
+                    if url.scheme().starts_with("http") && url.host_str() != Some("tauri.localhost")
+                    {
+                        let _ = tauri_plugin_opener::open_url(url, None::<&str>);
+                    }
+                    false
+                })
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -1601,6 +1676,7 @@ pub fn run() {
         .manage(WebDavState(Mutex::new(None)))
         .manage(DeviceIdState(Mutex::new(None)))
         .manage(TraySettings(Mutex::new(false)))
+        .manage(SaveReply::default())
         .manage(SyncLockState(tokio::sync::Mutex::new(())))
         .manage(e2ee_migration::MigrationState::default())
         .manage(scheduler::SyncTrigger(notify_for_manage))
@@ -1690,9 +1766,7 @@ pub fn run() {
                             restore_window(&window);
                         }
                     }
-                    "quit" => {
-                        app.exit(0);
-                    }
+                    "quit" => request_quit(app),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -1782,13 +1856,17 @@ pub fn run() {
                 let tray_settings = app.state::<TraySettings>();
                 let minimize = *lock_recover(&tray_settings.0);
 
+                api.prevent_close();
                 if minimize {
-                    api.prevent_close();
                     let _ = window.hide();
+                } else {
+                    request_quit(app);
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
+            note_saved,
+            quit,
             connect,
             disconnect,
             test_connection,

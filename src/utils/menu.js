@@ -80,6 +80,16 @@ export function onRightClick(event, show) {
 }
 
 /**
+ * Für `contextmenu`: Das Menü der WebView (Zurück, Neu laden, Drucken) gehört nicht in die App. Es bleibt, wo es
+ * um Text geht: in Eingabefeldern, auf Markiertem und auf Links.
+ */
+export function noPageMenu(event) {
+  const selection = window.getSelection();
+  if (!selection.isCollapsed && selection.getRangeAt(0).intersectsNode(event.target)) return;
+  if (!event.target.closest('input, textarea, [contenteditable="true"], a[href]')) event.preventDefault();
+}
+
+/**
  * Für `keydown`: Menütaste und Umschalt+F10 öffnen das Menü des Elements mit dem Fokus. WebKitGTK löst dafür
  * kein `contextmenu` aus. Unter Windows kommt es von selbst, dort wäre es doppelt.
  */

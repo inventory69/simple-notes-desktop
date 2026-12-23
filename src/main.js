@@ -12,7 +12,7 @@ import { encryptionWarning, questionText, showEncryption, startError } from './u
 import { errorText } from './utils/errorText.js';
 import { createFolder } from './utils/folderMenu.js';
 import { fillIcons, icon } from './utils/icons.js';
-import { closeMenu, menuIsOpen, onMenuKey, openMenu, openPop } from './utils/menu.js';
+import { closeMenu, menuIsOpen, noPageMenu, onMenuKey, openMenu, openPop } from './utils/menu.js';
 import { isNarrow } from './utils/narrow.js';
 import { ago } from './utils/time.js';
 
@@ -93,6 +93,7 @@ export class App {
       await noteService.reload();
       await this.noteEditor.refresh();
     });
+    listen('save-now', ({ payload: quitting }) => this.saveNow(quitting));
     listen('e2ee-progress', ({ payload }) => this.showMigration(payload));
 
     // Lokalen Online/Offline-Status prüfen und Haupt-UI SOFORT zeigen — local_store-Reads
@@ -329,6 +330,7 @@ export class App {
     }, 60000);
 
     document.addEventListener('keydown', onMenuKey);
+    document.addEventListener('contextmenu', noPageMenu);
 
     // F1: Global keyboard shortcuts
     document.addEventListener('keydown', (e) => {
@@ -877,6 +879,20 @@ export class App {
     this.noteEditor.loadNote(note);
     this.noteBackBtn.focus(); // nur im schmalen Fenster zu sehen, dort ist die Karte mit dem Fokus jetzt weg
     return true;
+  }
+
+  /** Die App endet gleich: das Backend wartet auf die Antwort. `quitting` ist false bei einem Update. */
+  async saveNow(quitting) {
+    const saved = await this.noteEditor.flush();
+    await tauri.noteSaved(saved);
+    if (saved || !quitting || dialogService.isOpen) return;
+    const anyway = await dialogService.confirm({
+      title: 'This note could not be saved',
+      message: 'If you quit now, your latest changes are lost.',
+      confirmText: 'Quit anyway',
+      danger: true,
+    });
+    if (anyway) await tauri.quit();
   }
 
   /** Schmales Fenster: von der Notiz zurück zur Liste. */
