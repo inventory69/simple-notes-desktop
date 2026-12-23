@@ -1845,6 +1845,37 @@ async fn leaving_never_brings_back_what_was_purged_while_encrypted() {
     assert_eq!(plain, expected.iter().collect::<Vec<_>>());
 }
 
+/// Android lädt eine anderswo endgültig gelöschte, hier aber geänderte Notiz wieder hoch und lässt den Eintrag in
+/// der Löschliste stehen. Fehlt dann nur die Markierungsdatei, zählt ihre verschlüsselte Datei, nicht der Eintrag.
+#[tokio::test]
+async fn leaving_keeps_a_living_note_that_is_still_on_the_deletion_list() {
+    let (server, desktop, phone, id) = joined_desktop().await;
+    desktop.edit(&id, "newer, encrypted").await;
+    let only_encrypted = desktop.write("Only encrypted", None).await;
+    desktop.sync().await;
+    phone.sync().await;
+    tick();
+    let encrypted = desktop.client.with_key(vector_marker().1);
+    let ids = [id.clone(), only_encrypted.clone()];
+    let now = chrono::Utc::now().timestamp_millis();
+    encrypted
+        .append_deletions(&ids, "android", now, i64::MAX)
+        .await
+        .unwrap();
+
+    server.dav().files.remove(MARKER);
+    desktop.sync().await;
+    desktop.leave().await.unwrap();
+    for _ in 0..2 {
+        desktop.sync().await;
+    }
+    let fresh = Device::connected_to(&server).await;
+    for device in [&desktop, &fresh] {
+        assert_eq!(device.get(&id).content, "newer, encrypted");
+        assert_eq!(device.get(&only_encrypted).content, "Only encrypted text");
+    }
+}
+
 /// Ordentlich ausgeschaltet, aber die Uhr des Handys geht nach: seine Fassung sieht älter aus.
 #[tokio::test]
 async fn leaving_asks_if_the_fresh_plaintext_looks_older() {

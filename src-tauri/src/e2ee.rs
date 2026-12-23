@@ -310,7 +310,8 @@ async fn purged_while_encrypted(
     let Ok(Some(key)) = load_key(app, &client.e2ee_marker_url()) else {
         return Ok(Vec::new());
     };
-    let ledger = match client.with_key(key).read_deletions_strict().await {
+    let encrypted = client.with_key(key);
+    let ledger = match encrypted.read_deletions_strict().await {
         Ok(ledger) => ledger.unwrap_or_default(),
         // Ein kaputtes Ledger darf das Zurück auf Klartext nicht für immer sperren.
         Err(e @ (AppError::Crypto(_) | AppError::ParseError(_))) => {
@@ -319,6 +320,10 @@ async fn purged_while_encrypted(
         }
         Err(e) => return Err(e),
     };
+    // Android lässt den Eintrag stehen, wenn es eine gelöschte Notiz wieder hochlädt. Liegt ihre
+    // verschlüsselte Datei noch da, lebt sie.
+    let files = list_all(&encrypted).await?;
+    let alive: HashSet<String> = files.into_iter().map(|f| f.id).collect();
     let purged = ledger.deleted_notes.into_iter().filter(|r| {
         let local = local_store::get_note(app, &r.id);
         let copy = copies.notes.get(&r.id).map(|(n, _)| n);
@@ -326,7 +331,7 @@ async fn purged_while_encrypted(
             .as_ref()
             .is_some_and(|n| n.sync_status != SyncStatus::Synced || n.updated_at > r.deleted_at)
             || copy.is_some_and(|n| n.updated_at > r.deleted_at);
-        (local.is_some() || copy.is_some()) && !kept
+        (local.is_some() || copy.is_some()) && !kept && !alive.contains(&r.id)
     });
     Ok(purged.collect())
 }
