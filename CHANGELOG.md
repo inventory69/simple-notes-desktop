@@ -71,6 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Search from the start view finds notes in all folders ([9210fd0](https://github.com/inventory69/simple-notes-desktop/commit/9210fd0fa602cb79fa1546e4ba335a1a63fdf91a))
   - Reported in [#16](https://github.com/inventory69/simple-notes-desktop/issues/16)
 - Links in the preview of a note open in the browser instead of replacing the app ([959a9d9](https://github.com/inventory69/simple-notes-desktop/commit/959a9d9a1447585397d01edf5d03181c627534fa))
+- AppImage: links and "Add to calendar" open the browser and the calendar on newer systems too ([f498e3a](https://github.com/inventory69/simple-notes-desktop/commit/f498e3af4f07d4ec65c769f6e77671f719462c60))
+  - On Ubuntu 26.04, for example, nothing happened, because the opened program loaded the older libraries of the AppImage
 - Closing the app right after typing no longer loses the last words ([9d3107d](https://github.com/inventory69/simple-notes-desktop/commit/9d3107de81e64182e574b1925741ce4c74fb2084))
   - The open note is saved before the app ends, also from the tray menu and before an update; if that fails, the app asks first
   - F5, Ctrl+R and "Reload" in the right-click menu no longer restart the app and drop unsaved text; that menu now only appears on text and links
