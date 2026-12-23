@@ -7404,24 +7404,36 @@ async fn a_folder_renamed_only_in_case_keeps_its_notes() {
     }
 }
 
-/// Der Server bestätigt, hat aber nur die Hälfte. Solange das so ist, bleibt der verschlüsselte Ordner.
+/// Der Server bestätigt, hat aber nur die Hälfte oder etwas anderes in richtiger Länge. Solange das so ist,
+/// bleibt der verschlüsselte Ordner.
 #[tokio::test]
-async fn a_file_written_back_only_in_part_keeps_the_encrypted_copy() {
-    fn keep_cutting(dav: &mut Dav, path: String) {
+async fn a_file_written_back_damaged_keeps_the_encrypted_copy() {
+    type Damage = fn(&mut Dav, &str);
+    fn garble(dav: &mut Dav, path: &str) {
+        dav.files.get_mut(path).unwrap().0[0] = b'!';
+    }
+    fn keep_damaging(dav: &mut Dav, path: String, damage: Damage) {
         let again = path.clone();
         let hook: Hook = Box::new(move |dav| {
-            cut_in_half(dav, &again);
-            keep_cutting(dav, again);
+            damage(dav, &again);
+            keep_damaging(dav, again, damage);
         });
         dav.during.insert(format!("GET {path}"), hook);
     }
     let first = encrypted_world(Server::start().await).await;
     let base = first.base();
     let note = format!("/notes/Ideas/{}.json", first.id("Fresh"));
-    for path in [note, format!("/notes-assets/{IMAGE_FRESH}")] {
+    let image = format!("/notes-assets/{IMAGE_FRESH}");
+    let cases: [(String, Damage); 4] = [
+        (note.clone(), cut_in_half),
+        (note, garble),
+        (image.clone(), cut_in_half),
+        (image, garble),
+    ];
+    for (path, damage) in cases {
         let world = base.world().await;
-        let cut = path.clone();
-        let hook: Hook = Box::new(move |dav| cut_in_half(dav, &cut));
+        let damaged = path.clone();
+        let hook: Hook = Box::new(move |dav| damage(dav, &damaged));
         let read = format!("GET {path}");
         world.server.dav().during.insert(read, hook);
         turn_off(&world.desktop).await.unwrap();
@@ -7433,7 +7445,7 @@ async fn a_file_written_back_only_in_part_keeps_the_encrypted_copy() {
         check_plain(&world, &path);
 
         let world = base.world().await;
-        keep_cutting(&mut world.server.dav(), path);
+        keep_damaging(&mut world.server.dav(), path, damage);
         let error = turn_off(&world.desktop).await.unwrap_err();
         assert!(error.contains("still incomplete"), "{error}");
         let writes = world.server.take_writes();

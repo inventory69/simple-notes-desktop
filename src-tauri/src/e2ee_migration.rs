@@ -1201,6 +1201,9 @@ async fn write_plain(
         let found = to.read(file).await?;
         if found.is_some_and(|found| Sha256::digest(&found) == *expected) {
             right.insert((*file).clone());
+        } else if matches!(file, File::Asset(_)) {
+            // Bei Bildern zählt in der nächsten Runde nur die Größe, ein falsches gälte dann als fertig.
+            to.remove(file).await?;
         }
     }
     count(app, plan.len(), 0);
