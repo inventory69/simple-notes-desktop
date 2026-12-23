@@ -94,11 +94,37 @@ const MIN_BYTES_PER_SEC: u64 = 32 * 1024;
 /// HTTP-Codes, mit denen ein Server signalisiert, dass er `If-Match` nicht auswerten kann.
 const PRECONDITION_UNSUPPORTED_CODES: [u16; 2] = [400, 501];
 
+/// So oft wird eine geteilte Datei neu gelesen, wenn ein anderes Gerät dazwischenkommt. Danach der nächste Sync.
+const SHARED_ATTEMPTS: usize = 3;
+
 /// Kennung in `{sync_folder}-e2ee/e2ee.json`, **mit** Anführungszeichen: sonst sperrte eine
 /// Soft-404-Seite, die den Pfad `/simple-notes-e2ee/` zurückgibt. Vertrag (beide Clients,
 /// Testvektoren): `project-docs/simple-notes-sync/e2ee/slice-1.md`.
 const E2EE_MARKER: &str = "\"simple-notes-e2ee\"";
 const E2EE_MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Was in einer von allen Geräten geteilten Datei steht (`folders.json`, `deletions.json`).
+pub enum Shared<T> {
+    Missing,
+    Found(T),
+    /// Nachweislich der Rest eines abgebrochenen Uploads: hacdias/webdav bis v6.0.0 leert die Datei zuerst und
+    /// lässt liegen, was ankam. `modified` nach der Uhr des Servers, in ms.
+    Cut {
+        body: Vec<u8>,
+        etag: String,
+        modified: Option<i64>,
+    },
+}
+
+/// Worauf das nächste PUT einer geteilten Datei aufsetzt.
+#[derive(PartialEq)]
+enum Base {
+    Missing,
+    /// ETag, falls der Server einen nennt.
+    Version(Option<String>),
+    /// ETag eines Rests. Den ersetzt nur, wer sicher ist, dass er noch so daliegt.
+    Rest(String),
+}
 
 /// Eine Notizdatei auf dem Server, `folder` `None` = Root.
 #[derive(Debug, Clone, PartialEq)]
@@ -273,6 +299,19 @@ impl WebDavClient {
         folder.filter(|_| !self.encrypted())
     }
 
+    /// Adresse und Kontext der Verschlüsselung.
+    fn place(&self, file: &File) -> (String, String) {
+        match file {
+            File::Asset(name) => (self.asset_url(name), crypto::asset_context(name)),
+            File::Note(folder, id) => (
+                self.note_json_url(folder.as_deref(), id),
+                crypto::note_context(id),
+            ),
+            File::Folders => (self.folders_file_url(), crypto::FOLDERS.to_string()),
+            File::Deletions => (self.deletions_file_url(), crypto::DELETIONS.to_string()),
+        }
+    }
+
     fn seal(&self, context: &str, plain: Vec<u8>) -> Result<Vec<u8>> {
         match &self.master_key {
             Some(key) => Ok(crypto::seal(key, context, &plain)?),
@@ -349,7 +388,7 @@ impl WebDavClient {
     }
 
     /// URL zum gemeinsamen Lösch-Ledger: `{notes_root}/deletions.json`
-    fn deletions_file_url(&self) -> String {
+    pub fn deletions_file_url(&self) -> String {
         format!("{}deletions.json", self.notes_root_url())
     }
 
@@ -1000,12 +1039,145 @@ impl WebDavClient {
 
     // ── Ordner-Metadaten ────────────────────────────────────────────────────────
 
-    /// Lädt `folders.json` vom Server (404 → leere Liste).
-    pub async fn read_folders_meta(&self) -> Result<Vec<FolderMeta>> {
-        let text = self
-            .get_shared_file(&self.folders_file_url(), crypto::FOLDERS)
-            .await?;
-        Ok(text.map(|t| parse_folders_json(&t)).unwrap_or_default())
+    /// Lädt `folders.json`.
+    pub async fn read_folders_meta(&self) -> Result<Shared<Vec<FolderMeta>>> {
+        Ok(self.read_shared(&File::Folders, parse_folders).await?.0)
+    }
+
+    /// Eine geteilte Datei vor dem Schreiben lesen. Alles Unklare ist ein Fehler, denn wer es für „leer" hält,
+    /// überschreibt die Einträge der anderen Geräte.
+    async fn read_shared<T>(
+        &self,
+        file: &File,
+        parse: impl Fn(&[u8]) -> Result<T>,
+    ) -> Result<(Shared<T>, Base)> {
+        let (url, context) = self.place(file);
+        let request = self.client.get(&url);
+        let request = request.header("Authorization", &self.auth_header);
+        let response = request.send().await.map_err(network)?;
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => return Ok((Shared::Missing, Base::Missing)),
+            status => return Err(AppError::WebDav(format!("GET {url} failed: {status}"))),
+        }
+        let etag = response.headers().get("etag");
+        let etag = etag.and_then(|v| v.to_str().ok()).map(str::to_string);
+        let body = response.bytes().await.map_err(network)?.to_vec();
+        let content = self.open(&context, body.clone());
+        let error = match content.and_then(|plain| parse(&plain)) {
+            Ok(found) => return Ok((Shared::Found(found), Base::Version(etag))),
+            Err(error) => error,
+        };
+        match self.cut_off(&url, &body, etag.as_deref(), &error).await? {
+            Some((etag, modified)) => {
+                let base = Base::Rest(etag.clone());
+                let rest = Shared::Cut {
+                    body,
+                    etag,
+                    modified,
+                };
+                Ok((rest, base))
+            }
+            None => Err(error),
+        }
+    }
+
+    /// Ist `body` nachweislich der Rest eines abgebrochenen Uploads, egal von wem? Dann ETag und Änderungszeit der
+    /// Datei. Ein verkürzter Download, ein anderer Schlüssel und ein neueres Format sind keiner (gleiche
+    /// Regel wie Android).
+    async fn cut_off(
+        &self,
+        url: &str,
+        body: &[u8],
+        etag: Option<&str>,
+        error: &AppError,
+    ) -> Result<Option<(String, Option<i64>)>> {
+        let half = match error {
+            AppError::Crypto(_) => crypto::starts_like_ours(body),
+            AppError::ParseError(_) if !self.encrypted() => {
+                serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err_and(|e| e.is_eof())
+            }
+            _ => false,
+        };
+        if !half {
+            return Ok(None);
+        }
+        let listed = self.propfind_text(url, "0").await?;
+        let size = LENGTH_PATTERN.captures(&listed);
+        let size = size.and_then(|c| c[1].parse::<usize>().ok());
+        let now = ETAG_PATTERN.captures(&listed);
+        let now = now.map(|c| c[1].trim().to_string());
+        let Some(now) = now.filter(|now| !now.is_empty()) else {
+            return Ok(None);
+        };
+        if size != Some(body.len()) || etag.is_some_and(|e| !etags_match(Some(e), Some(&now))) {
+            return Ok(None);
+        }
+        if let Some(key) = &self.master_key {
+            // Erst jetzt: Seit dem Anfang des Laufs kann jemand die Verschlüsselung neu eingerichtet haben.
+            let marker = self.fetch_e2ee_marker().await?;
+            let marker = marker.and_then(|text| crypto::Marker::parse(&text).ok());
+            if marker.is_none_or(|m| m.verify(key).is_err()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((now, last_modified(&listed))))
+    }
+
+    /// Geteilte Datei lesen, ändern und zurückschreiben. Kam ein anderes Gerät dazwischen, noch einmal von vorn,
+    /// außer dort lag ein Rest: Dann schreibt es gerade selbst.
+    /// `change` macht aus dem Gefundenen die neuen Bytes, `None` = nichts zu schreiben.
+    pub async fn update_shared<T>(
+        &self,
+        file: &File,
+        parse: impl Fn(&[u8]) -> Result<T>,
+        mut change: impl FnMut(Shared<T>) -> Result<Option<Vec<u8>>>,
+    ) -> Result<()> {
+        let mut refused = None;
+        for _ in 0..SHARED_ATTEMPTS {
+            let (found, base) = self.read_shared(file, &parse).await?;
+            let Some(body) = change(found)? else {
+                return Ok(());
+            };
+            // Abgelehnt, obwohl sich nichts geändert hat: Der Server wertet Bedingungen falsch aus (Nutstore
+            // immer, Apache in der ersten Sekunde nach dem Schreiben). Dann wie früher ohne.
+            // ponytail: Dort bleiben Millisekunden, in denen ein anderes Gerät dazwischenkommt.
+            let condition = (refused.as_ref() != Some(&base)).then_some(&base);
+            match self.put_shared(file, body, condition).await {
+                Err(AppError::PreconditionFailed) if !matches!(base, Base::Rest(_)) => {
+                    refused = Some(base);
+                }
+                done => return done,
+            }
+        }
+        Err(AppError::PreconditionFailed)
+    }
+
+    async fn put_shared(&self, file: &File, body: Vec<u8>, base: Option<&Base>) -> Result<()> {
+        let (url, _) = self.place(file);
+        let condition = match base {
+            Some(Base::Rest(etag)) => Some(("If-Match", to_if_match_value(etag))),
+            _ if self.preconditions_unsupported.load(Ordering::Relaxed) => None,
+            Some(Base::Missing) => Some(("If-None-Match", "*".to_string())),
+            Some(Base::Version(Some(etag))) => Some(("If-Match", to_if_match_value(etag))),
+            Some(Base::Version(None)) | None => None,
+        };
+        let mut request = self
+            .client
+            .put(&url)
+            .header("Authorization", &self.auth_header)
+            .header("Content-Type", "application/json");
+        if let Some((name, value)) = &condition {
+            request = request.header(*name, value);
+        }
+        let status = request.body(body).send().await.map_err(network)?.status();
+        let refused = status == StatusCode::PRECONDITION_FAILED
+            || PRECONDITION_UNSUPPORTED_CODES.contains(&status.as_u16());
+        match status {
+            s if s.is_success() => Ok(()),
+            _ if refused && condition.is_some() => Err(AppError::PreconditionFailed),
+            s => Err(AppError::WebDav(format!("PUT {url} failed: {s}"))),
+        }
     }
 
     /// Von allen Geräten geteilte Datei lesen, `None` bei 404. Jeder andere Fehler muss beim
@@ -1045,146 +1217,47 @@ impl WebDavClient {
             .map_err(|e| AppError::ParseError(e.to_string()))
     }
 
-    /// Read-Modify-Write für `folders.json`:
-    /// GET remote → `mutation` anwenden → PUT zurück.
-    /// `mutation` erhält die aktuelle Liste und gibt die veränderte zurück.
+    /// Read-Modify-Write für `folders.json`. `mutation` erhält die aktuelle Liste und gibt die veränderte zurück.
+    /// Einen Rest ersetzt es nur, wenn er den ETag `replaces` hat, siehe [`crate::sync_engine::folders_rest`].
     pub async fn write_folders_meta_merged(
         &self,
-        mutation: impl FnOnce(Vec<FolderMeta>) -> Vec<FolderMeta>,
-    ) -> Result<Vec<FolderMeta>> {
-        let remote = self.read_folders_meta().await?;
-        let updated = mutation(remote);
-        let json = serde_json::to_string_pretty(&updated)
-            .map_err(|e| AppError::ParseError(e.to_string()))?;
-
-        let url = self.folders_file_url();
-        let resp = self
-            .client
-            .put(&url)
-            .header("Authorization", &self.auth_header)
-            .header("Content-Type", "application/json")
-            .body(self.seal(crypto::FOLDERS, json.into_bytes())?)
-            .send()
-            .await
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(AppError::WebDav(format!(
-                "PUT folders.json failed: {}",
-                resp.status()
-            )));
-        }
-
-        Ok(updated)
-    }
-
-    // ── Lösch-Ledger ────────────────────────────────────────────────────────────
-
-    /// Lädt `deletions.json` vom Server (404 oder Parse-Fehler → leeres Ledger).
-    pub async fn read_deletions(&self) -> Result<DeletionLedger> {
-        let text = self
-            .get_shared_file(&self.deletions_file_url(), crypto::DELETIONS)
-            .await?;
-        Ok(text
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default())
-    }
-
-    /// Wie [`Self::read_deletions`], aber `None`, wenn die Datei fehlt, und ein Fehler, wenn sie
-    /// unlesbar ist.
-    pub async fn read_deletions_strict(&self) -> Result<Option<DeletionLedger>> {
-        self.get_shared_file(&self.deletions_file_url(), crypto::DELETIONS)
-            .await?
-            .map(|t| serde_json::from_str(&t).map_err(|e| AppError::ParseError(e.to_string())))
-            .transpose()
-    }
-
-    /// Read-Modify-Write für `deletions.json`: GET → `mutation` → PUT.
-    async fn write_deletions_merged(
-        &self,
-        mutation: impl FnOnce(DeletionLedger) -> DeletionLedger,
+        replaces: Option<&str>,
+        mutation: impl Fn(Vec<FolderMeta>) -> Vec<FolderMeta>,
     ) -> Result<()> {
-        let remote = self.read_deletions().await?;
-        let mut updated = mutation(remote);
-        // Android liest die Datei streng und bricht bei einer anderen Version ab. Ältere Desktops
-        // haben 0 geschrieben, wenn es noch keine Datei gab.
-        updated.version = 1;
-        let json = serde_json::to_string_pretty(&updated)
-            .map_err(|e| AppError::ParseError(e.to_string()))?;
-
-        let url = self.deletions_file_url();
-        let resp = self
-            .client
-            .put(&url)
-            .header("Authorization", &self.auth_header)
-            .header("Content-Type", "application/json")
-            .body(self.seal(crypto::DELETIONS, json.into_bytes())?)
-            .send()
-            .await
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(AppError::WebDav(format!(
-                "PUT deletions.json failed: {}",
-                resp.status()
-            )));
-        }
-
-        Ok(())
-    }
-
-    /// Fügt einen Lösch-Eintrag ins gemeinsame Ledger ein (read-modify-write).
-    /// Best-effort: Fehler werden geloggt, aber nicht propagiert.
-    #[allow(dead_code)]
-    pub async fn append_deletion(&self, id: &str, device_id: &str, now: i64, retention_ms: i64) {
-        let id = id.to_string();
-        let device_id = device_id.to_string();
-        let result = self
-            .write_deletions_merged(move |ledger| {
-                merge_deletion(ledger, &id, &device_id, now, retention_ms)
-            })
-            .await;
-        if let Err(e) = result {
-            eprintln!("[append_deletion] ledger write failed: {}", e);
-        }
-    }
-
-    /// Hängt mehrere IDs in einem einzigen read-modify-write ans Lösch-Ledger.
-    /// Effizienter als n einzelne `append_deletion`-Aufrufe (ein GET+PUT statt n).
-    pub async fn append_deletions(
-        &self,
-        ids: &[String],
-        device_id: &str,
-        now: i64,
-        retention_ms: i64,
-    ) -> Result<()> {
-        self.write_deletions_merged(|mut ledger| {
-            for id in ids {
-                ledger = merge_deletion(ledger, id, device_id, now, retention_ms);
-            }
-            ledger
+        self.update_shared(&File::Folders, parse_folders, |found| {
+            let existing = match found {
+                Shared::Found(folders) => folders,
+                Shared::Missing => Vec::new(),
+                Shared::Cut { etag, .. } if replaces == Some(&etag) => Vec::new(),
+                Shared::Cut { .. } => return Err(incomplete("folders.json")),
+            };
+            let json = serde_json::to_vec_pretty(&mutation(existing));
+            let json = json.map_err(|e| AppError::ParseError(e.to_string()))?;
+            self.seal(crypto::FOLDERS, json).map(Some)
         })
         .await
     }
 
-    /// Entfernt Lösch-Einträge per ID aus dem geteilten Ledger (read-modify-write).
-    /// Wird beim Wieder-Einschluss eines local-only-Ordners aufgerufen, damit re-uploadete
-    /// Notizen nicht als gelöscht markiert bleiben. Best-effort: Fehler werden geloggt.
-    #[allow(dead_code)]
-    pub async fn remove_deletions(&self, ids: &[String]) {
-        if ids.is_empty() {
-            return;
-        }
-        let set: std::collections::HashSet<String> = ids.iter().cloned().collect();
-        let result = self
-            .write_deletions_merged(move |mut ledger| {
-                ledger.deleted_notes.retain(|r| !set.contains(&r.id));
-                ledger
-            })
-            .await;
-        if let Err(e) = result {
-            eprintln!("[remove_deletions] ledger write failed: {}", e);
-        }
+    // ── Lösch-Ledger ────────────────────────────────────────────────────────────
+
+    /// Lädt `deletions.json`, `None` bei 404. Unlesbar ist ein Fehler. Geschrieben wird sie nur in [`crate::ledger`].
+    pub async fn read_deletions_strict(&self) -> Result<Option<DeletionLedger>> {
+        self.get_shared_file(&self.deletions_file_url(), crypto::DELETIONS)
+            .await?
+            .map(|text| parse_deletions(text.as_bytes()))
+            .transpose()
+    }
+
+    /// So steht `ledger` auf dem Server. Verschlüsselt ist es jedes Mal etwas anderes.
+    pub fn deletions_body(&self, ledger: &DeletionLedger) -> Result<Vec<u8>> {
+        let json = serde_json::to_vec_pretty(ledger);
+        let json = json.map_err(|e| AppError::ParseError(e.to_string()))?;
+        self.seal(crypto::DELETIONS, json)
+    }
+
+    /// Gegenstück zu [`Self::deletions_body`].
+    pub fn open_deletions(&self, body: Vec<u8>) -> Result<DeletionLedger> {
+        parse_deletions(&self.open(crypto::DELETIONS, body)?)
     }
 
     /// Löscht eine Notiz-JSON per ID und Ordner-Pfad ohne vollständiges Note-Objekt.
@@ -1668,22 +1741,9 @@ impl StrictClient {
         self.0.read_deletions_strict().await
     }
 
-    /// Adresse und Kontext der Verschlüsselung.
-    fn place(&self, file: &File) -> (String, String) {
-        match file {
-            File::Asset(name) => (self.0.asset_url(name), crypto::asset_context(name)),
-            File::Note(folder, id) => (
-                self.0.note_json_url(folder.as_deref(), id),
-                crypto::note_context(id),
-            ),
-            File::Folders => (self.0.folders_file_url(), crypto::FOLDERS.to_string()),
-            File::Deletions => (self.0.deletions_file_url(), crypto::DELETIONS.to_string()),
-        }
-    }
-
     /// Entschlüsselter Inhalt. `Crypto` heißt: Die Datei ist da, aber unlesbar, etwa halb angekommen.
     pub async fn read(&self, file: &File) -> Result<Option<Vec<u8>>> {
-        let (url, context) = self.place(file);
+        let (url, context) = self.0.place(file);
         let started = Instant::now();
         let request = self
             .0
@@ -1704,12 +1764,12 @@ impl StrictClient {
 
     /// Löscht eine Datei. Schon weg ist auch recht.
     pub async fn remove(&self, file: &File) -> Result<()> {
-        self.delete(&self.place(file).0).await
+        self.delete(&self.0.place(file).0).await
     }
 
     /// Schreibt oder ersetzt eine Datei. Ob alles ankam, sagt erst [`Self::read`].
     pub async fn write(&self, file: &File, content: Vec<u8>) -> Result<()> {
-        let (url, context) = self.place(file);
+        let (url, context) = self.0.place(file);
         self.ensure_writable(&url)?;
         let content = self.0.seal(&context, content)?;
         let request = self
@@ -1816,9 +1876,37 @@ fn path_segments(url: &Url) -> Option<Vec<String>> {
         .collect()
 }
 
+/// Der Rest eines Uploads, den dieses Gerät (noch) nicht ersetzen darf.
+pub fn incomplete(file: &str) -> AppError {
+    AppError::ParseError(format!(
+        "{file} is incomplete, waiting for the other device"
+    ))
+}
+
+fn parse_folders(json: &[u8]) -> Result<Vec<FolderMeta>> {
+    let unreadable = |e: &dyn std::fmt::Display| AppError::ParseError(format!("folders.json: {e}"));
+    // Keine Liste: ein anderes Format, das hier niemand überschreiben darf.
+    serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(json).map_err(|e| unreadable(&e))?;
+    let text = std::str::from_utf8(json).map_err(|e| unreadable(&e))?;
+    Ok(parse_folders_json(text))
+}
+
+pub fn parse_deletions(json: &[u8]) -> Result<DeletionLedger> {
+    let ledger: DeletionLedger = serde_json::from_slice(json)
+        .map_err(|e| AppError::ParseError(format!("deletions.json: {e}")))?;
+    // Kein `ParseError`: Ein neueres Format ist nicht kaputt, und niemand darf es ersetzen.
+    if ledger.version > 1 {
+        let version = ledger.version;
+        return Err(AppError::WebDav(format!(
+            "deletions.json has version {version}, please update the app"
+        )));
+    }
+    Ok(ledger)
+}
+
 /// Fügt einen Lösch-Eintrag in ein Ledger ein, dedupliziert nach id (neuestes
 /// `deleted_at` gewinnt) und bereinigt Einträge älter als `retention_ms`.
-fn merge_deletion(
+pub fn merge_deletion(
     mut ledger: DeletionLedger,
     id: &str,
     device_id: &str,

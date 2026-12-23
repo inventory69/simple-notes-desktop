@@ -10,7 +10,7 @@ use crate::store::StoreExt;
 use crate::sync_engine::{load_bases, run_sync, save_bases, SyncSummary};
 use crate::webdav::{Dir, File, WebDavClient};
 use crate::{
-    assets, crypto, e2ee, folders, local_store, DeviceIdState, SyncLockState, WebDavState,
+    assets, crypto, e2ee, folders, ledger, local_store, DeviceIdState, SyncLockState, WebDavState,
     TRASH_RETENTION_MS,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -64,6 +64,10 @@ struct Dav {
     no_etags: bool,
     /// Je Pfad eine andere Größe im Listing, `None` = er nennt keine.
     sizes: HashMap<String, Option<usize>>,
+    /// Je Pfad eine Änderungszeit in ms. `deletions.json` ist sonst von jetzt, alles andere alt.
+    times: HashMap<String, i64>,
+    /// Lehnt jedes PUT mit Bedingung so ab, auch eine erfüllte.
+    refuses: Option<u16>,
     /// Groß und klein sind derselbe Name, wie unter Windows und macOS.
     fold_case: bool,
     /// Je `"METHOD /pfad"`: Die Anfrage wirkt, die Antwort kommt erst nach einer Stunde.
@@ -112,7 +116,13 @@ impl Dav {
                         Some(n) => format!("<d:getcontentlength>{n}</d:getcontentlength>"),
                         None => String::new(),
                     },
-                    modified = modified(etag),
+                    modified = match self.times.get(p) {
+                        Some(time) => http_date(*time),
+                        None if p.ends_with("/deletions.json") => {
+                            http_date(chrono::Utc::now().timestamp_millis())
+                        }
+                        None => modified(etag),
+                    },
                     // Wie Nextcloud: hier als Entität, in der PUT-Antwort roh.
                     etag = etag.replace('"', "&quot;")
                 ),
@@ -133,7 +143,11 @@ impl Dav {
 /// (72 h).
 fn modified(etag: &str) -> String {
     let n: i64 = etag.trim_matches('"')[1..].parse().unwrap();
-    let time = chrono::DateTime::from_timestamp(1_704_067_200 + n, 0).unwrap();
+    http_date((1_704_067_200 + n) * 1000)
+}
+
+fn http_date(ms: i64) -> String {
+    let time = chrono::DateTime::from_timestamp_millis(ms).unwrap();
     time.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
@@ -190,6 +204,11 @@ impl Respond for FakeDav {
                     if let Some(hook) = dav.during_put.take() {
                         hook(&mut dav);
                     }
+                }
+                let conditional = ["If-Match", "If-None-Match"];
+                let conditional = conditional.iter().any(|h| req.headers.contains_key(*h));
+                if let Some(code) = dav.refuses.filter(|_| conditional) {
+                    return ResponseTemplate::new(code);
                 }
                 let current = dav.files.get(path).map(|(_, etag)| etag.as_str());
                 if let Some(want) = req.headers.get("If-Match") {
@@ -1865,10 +1884,16 @@ async fn leaving_keeps_a_living_note_that_is_still_on_the_deletion_list() {
     let encrypted = desktop.client.with_key(vector_marker().1);
     let ids = [id.clone(), only_encrypted.clone()];
     let now = chrono::Utc::now().timestamp_millis();
-    encrypted
-        .append_deletions(&ids, "android", now, i64::MAX)
-        .await
-        .unwrap();
+    ledger::append(
+        &encrypted,
+        desktop.app.handle(),
+        &ids,
+        "android",
+        now,
+        i64::MAX,
+    )
+    .await
+    .unwrap();
 
     server.dav().files.remove(MARKER);
     desktop.sync().await;
@@ -8054,6 +8079,637 @@ async fn edits_on_both_devices_stay_a_conflict_after_an_upload_was_cut_off() {
         assert_eq!(a.get(&id).sync_status, SyncStatus::Synced);
         assert_eq!(b.get(&id).sync_status, SyncStatus::Conflict);
         assert_eq!(b.get(&id).content, "from b");
+    }
+}
+
+// ── Abgerissene geteilte Dateien ───────────────────────────────────────────────
+//
+// `deletions.json` und `folders.json` gehören allen Geräten. Regel und Gegenproben sind mit Android abgesprochen.
+
+fn shared_path(encrypted: bool, name: &str) -> String {
+    match encrypted {
+        true => format!("/notes-e2ee/{name}.json"),
+        false => format!("/notes/{name}.json"),
+    }
+}
+
+/// Inhalt der geteilten Datei, `None` = fehlt oder ist nicht lesbar.
+fn shared_file(server: &Server, encrypted: bool, name: &str) -> Option<serde_json::Value> {
+    let path = shared_path(encrypted, name);
+    let body = match encrypted {
+        true => decrypted(server).remove(&path).flatten()?,
+        false => server.dav().files.get(&path)?.0.clone(),
+    };
+    serde_json::from_slice(&body).ok()
+}
+
+/// Was in der Löschliste steht, sortiert.
+fn listed(server: &Server, encrypted: bool) -> Option<Vec<String>> {
+    let ledger = shared_file(server, encrypted, "deletions")?;
+    let ledger: DeletionLedger = serde_json::from_value(ledger).unwrap();
+    let mut ids: Vec<String> = ledger.deleted_notes.into_iter().map(|r| r.id).collect();
+    ids.sort();
+    Some(ids)
+}
+
+/// Namen der Ordner in der geteilten Liste, sortiert. Gelöschte mit `-` davor.
+fn listed_folders(server: &Server, encrypted: bool) -> Option<Vec<String>> {
+    let folders = shared_file(server, encrypted, "folders")?;
+    let name = |f: &serde_json::Value| match f["deleted"] == true {
+        true => format!("-{}", f["name"].as_str().unwrap()),
+        false => f["name"].as_str().unwrap().to_string(),
+    };
+    let mut names: Vec<String> = folders.as_array().unwrap().iter().map(name).collect();
+    names.sort();
+    Some(names)
+}
+
+fn sorted(ids: &[&String]) -> Option<Vec<String>> {
+    let mut ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    ids.sort();
+    Some(ids)
+}
+
+/// So, wie es von diesem Gerät auf den Server ginge.
+fn sealed(encrypted: bool, context: &str, content: serde_json::Value) -> Vec<u8> {
+    let plain = serde_json::to_vec_pretty(&content).unwrap();
+    match encrypted {
+        true => crypto::seal(&vector_marker().1, context, &plain).unwrap(),
+        false => plain,
+    }
+}
+
+/// Fünf Notizen, die beide Geräte kennen. A hat die erste endgültig gelöscht, B die zweite, und beim Eintragen
+/// der dritten kamen von A nur `n` Bytes der Löschliste an.
+async fn ledger_cut_off(
+    encrypted: bool,
+    n: Option<usize>,
+) -> (Server, Device, Device, Vec<String>) {
+    let (server, a, b, first) = shared_in(encrypted, None).await;
+    let mut ids = vec![first];
+    for title in ["Second", "Third", "Fourth"] {
+        ids.push(a.write(title, None).await);
+    }
+    a.sync().await;
+    b.sync().await;
+    a.purge(&ids[0]).await;
+    a.sync().await;
+    b.purge(&ids[1]).await;
+    b.sync().await;
+    a.sync().await;
+    assert_eq!(listed(&server, encrypted), sorted(&[&ids[0], &ids[1]]));
+    a.purge(&ids[2]).await;
+    let path = shared_path(encrypted, "deletions");
+    sync_cut_off(&server, &a, &path, n).await;
+    // A versucht es im selben Lauf noch einmal, aber der Server ist schon weg.
+    assert!(n.is_none_or(|n| body_of(&server, &path).len() == n));
+    (server, a, b, ids)
+}
+
+#[tokio::test]
+async fn a_deletion_list_cut_off_loses_no_entry() {
+    for encrypted in [false, true] {
+        for arrived in [Some(0), Some(4), Some(200), None] {
+            for way in ["at once", "restarted", "b purges first"] {
+                let case = format!("{way}, {arrived:?} bytes, encrypted: {encrypted}");
+                let (server, mut a, b, ids) = ledger_cut_off(encrypted, arrived).await;
+                let path = shared_path(encrypted, "deletions");
+                let part = body_of(&server, &path);
+                let mut purged = vec![&ids[0], &ids[1], &ids[2]];
+                match way {
+                    "restarted" => a = a.restarted(&server),
+                    "b purges first" => {
+                        b.purge(&ids[3]).await;
+                        b.sync().await;
+                        purged.push(&ids[3]);
+                        // Ein fremder Rest bleibt liegen, der Auftrag wartet.
+                        if arrived.is_some() {
+                            assert_eq!(body_of(&server, &path), part, "{case}");
+                            assert!(!nothing_queued(&b), "{case}");
+                        }
+                    }
+                    _ => {}
+                }
+                a.sync().await;
+                b.sync().await;
+                assert_eq!(listed(&server, encrypted), sorted(&purged), "{case}");
+                a.sync().await;
+                for device in [&a, &b] {
+                    assert!(nothing_queued(device), "{case}");
+                    for id in &purged {
+                        // B sah die Datei verschwinden, als die Liste unlesbar war: im Papierkorb, nicht weg.
+                        let left = device.find(id);
+                        let trashed = left.as_ref().is_some_and(|n| n.trashed_at.is_some());
+                        assert!(
+                            left.is_none() || trashed && way == "b purges first",
+                            "{case}"
+                        );
+                    }
+                }
+                server.take_writes();
+                a.sync().await;
+                b.sync().await;
+                assert_eq!(server.take_writes(), [""; 0], "{case}");
+            }
+        }
+    }
+}
+
+/// Reißt auch der zweite Versuch ab, gilt der Beweis noch.
+#[tokio::test]
+async fn a_deletion_list_cut_off_again_is_still_repaired() {
+    for encrypted in [false, true] {
+        for second in [Some(Cut::Before), Some(Cut::Half), Some(Cut::After), None] {
+            let case = format!("{second:?}, encrypted: {encrypted}");
+            let (server, a, b, ids) = ledger_cut_off(encrypted, Some(200)).await;
+            let path = shared_path(encrypted, "deletions");
+            match second {
+                Some(cut) => {
+                    let gone = move |dav: &mut Dav| dav.cut = Some(cut);
+                    let put = format!("PUT {path}");
+                    server.dav().during.insert(put, Box::new(gone));
+                }
+                None => server.fail(&format!("PUT {path}"), 500),
+            }
+            a.sync().await;
+            server.recover();
+            a.restarted(&server).sync().await;
+            let all = sorted(&[&ids[0], &ids[1], &ids[2]]);
+            assert_eq!(listed(&server, encrypted), all, "{case}");
+            b.sync().await;
+            assert!(b.find(&ids[2]).is_none(), "{case}");
+        }
+    }
+}
+
+/// Auch ohne offenen Auftrag: Beim Austragen einer wieder hochgeladenen Notiz riss es ab.
+#[tokio::test]
+async fn a_deletion_list_cut_off_while_removing_an_entry_is_repaired() {
+    for encrypted in [false, true] {
+        let (server, a, b, id) = shared_in(encrypted, None).await;
+        let other = b.write("Other", None).await;
+        b.sync().await;
+        a.sync().await;
+        b.purge(&other).await;
+        b.sync().await;
+        b.purge(&id).await;
+        a.edit(&id, "from a").await;
+        b.sync().await;
+        let path = shared_path(encrypted, "deletions");
+        sync_cut_off(&server, &a, &path, Some(100)).await;
+        assert!(nothing_queued(&a));
+        assert_eq!(listed(&server, encrypted), None);
+        a.sync().await;
+        assert_eq!(listed(&server, encrypted), sorted(&[&other]));
+        assert!(b.sync().await.gate_error.is_none());
+        assert_eq!(b.get(&id).content, "from a");
+    }
+}
+
+/// Im Klartext fangen alle Listen gleich an: A hält den Rest von C für seinen und ersetzt ihn. Der Eintrag von B
+/// steht dann nirgends mehr, bis C wiederkommt.
+#[tokio::test]
+async fn a_rest_mistaken_for_the_own_one_loses_no_entry() {
+    for encrypted in [false, true] {
+        let (server, a, b, ids) = ledger_cut_off(encrypted, Some(0)).await;
+        let c = b.restarted(&server);
+        let path = shared_path(encrypted, "deletions");
+        // Nichts von A kam an, B trägt seinen Eintrag ein.
+        let before = [&ids[0], &ids[1]].map(|id| {
+            serde_json::json!({ "id": id, "deletedAt": chrono::Utc::now().timestamp_millis(), "deviceId": "x" })
+        });
+        let before = serde_json::json!({ "version": 1, "deletedNotes": before });
+        let before = sealed(encrypted, crypto::DELETIONS, before);
+        server.dav().put(&path, before);
+        b.purge(&ids[3]).await;
+        b.sync().await;
+        let extra = c.write("From C", None).await;
+        c.sync().await;
+        c.purge(&extra).await;
+        sync_cut_off(&server, &c, &path, Some(0)).await;
+
+        a.sync().await;
+        assert_eq!(
+            listed(&server, encrypted),
+            sorted(&[&ids[0], &ids[1], &ids[2]])
+        );
+        c.sync().await;
+        let all = sorted(&[&ids[0], &ids[1], &ids[2], &ids[3], &extra]);
+        assert_eq!(listed(&server, encrypted), all, "encrypted: {encrypted}");
+    }
+}
+
+/// Bearbeiten schlägt Löschen auch dann, wenn der Eintrag erst beim Reparieren ankäme.
+#[tokio::test]
+async fn repairing_the_deletion_list_never_lists_a_living_note() {
+    for encrypted in [false, true] {
+        for arrived in [Some(0), Some(200), None] {
+            let case = format!("{arrived:?} bytes, encrypted: {encrypted}");
+            let (server, a, b, id) = shared_in(encrypted, None).await;
+            b.edit(&id, "from b").await;
+            a.purge(&id).await;
+            let path = shared_path(encrypted, "deletions");
+            sync_cut_off(&server, &a, &path, arrived.map(|n: usize| n.min(80))).await;
+            assert!(copies_of(&server, &id).is_empty(), "{case}");
+            b.sync().await;
+            assert_spared(&server, &a, &b, &id, "from b", &case).await;
+        }
+    }
+}
+
+/// Ordner in der Seitenleiste, nach Namen sortiert.
+async fn folder_names(device: &Device) -> Vec<String> {
+    let mut names = device.folders().await;
+    names.sort();
+    names
+}
+
+/// Kein Beweis, kein Überschreiben. Weder A, das den Rest hinterließ, noch B mit einem offenen Auftrag.
+#[tokio::test]
+async fn a_deletion_list_that_is_not_proven_to_be_a_rest_stays() {
+    for encrypted in [false, true] {
+        for found in [
+            "part of a foreign list",
+            "newer version",
+            "part of a newer version",
+            "newer container",
+            "other key",
+            "plaintext",
+            "no list",
+            "damaged in the middle",
+            "shortened download",
+            "server names no size",
+            "server names no etag",
+            "GET fails",
+            "PROPFIND fails",
+        ] {
+            let case = format!("{found}, encrypted: {encrypted}");
+            let (server, a, b, ids) = ledger_cut_off(encrypted, Some(200)).await;
+            let path = shared_path(encrypted, "deletions");
+            let part = body_of(&server, &path);
+            let list = |version: i32| {
+                let entry =
+                    serde_json::json!({ "id": "x".repeat(300), "deletedAt": 1, "deviceId": "y" });
+                serde_json::json!({ "version": version, "deletedNotes": [entry] })
+            };
+            let body = match found {
+                "part of a foreign list" => {
+                    sealed(encrypted, crypto::DELETIONS, list(1))[..200].to_vec()
+                }
+                "newer version" => sealed(encrypted, crypto::DELETIONS, list(2)),
+                "part of a newer version" if !encrypted => {
+                    br#"{"version": 2, "deletedNotes": [{"id":"#.to_vec()
+                }
+                "part of a newer version" => continue,
+                "newer container" if encrypted => {
+                    let mut newer = part.clone();
+                    newer[4] = 2;
+                    newer
+                }
+                "plaintext" if encrypted => b"{\"version\":".to_vec(),
+                "newer container" | "plaintext" => continue,
+                "no list" => sealed(encrypted, crypto::DELETIONS, serde_json::json!("moved")),
+                "damaged in the middle" if !encrypted => b"{\"version\": 1, ?? }".to_vec(),
+                "damaged in the middle" => continue,
+                _ => part.clone(),
+            };
+            server.dav().put(&path, body.clone());
+            match found {
+                "shortened download" => {
+                    server.dav().sizes.insert(path.clone(), Some(900));
+                }
+                "server names no size" => {
+                    server.dav().sizes.insert(path.clone(), None);
+                }
+                "server names no etag" => server.dav().no_etags = true,
+                "GET fails" => server.fail(&format!("GET {path}"), 500),
+                "PROPFIND fails" => server.fail(&format!("PROPFIND {path}"), 500),
+                // Nach der Prüfung am Anfang des Laufs hat jemand die Verschlüsselung neu eingerichtet.
+                "other key" if encrypted => {
+                    let (marker, _) = foreign_marker();
+                    let swap = move |dav: &mut Dav| {
+                        dav.put(MARKER, marker.into_bytes());
+                    };
+                    server
+                        .dav()
+                        .during
+                        .insert(format!("GET {path}"), Box::new(swap));
+                }
+                "other key" => continue,
+                _ => {}
+            }
+            b.purge(&ids[3]).await;
+            // Wie alt sie ist, zählt nur bei einem nachgewiesenen Rest.
+            if found != "part of a foreign list" {
+                server.dav().times.insert(path.clone(), 1);
+            }
+            let ledger_put = format!("PUT {path}");
+            for device in [&a, &b, &a, &b] {
+                device.sync().await;
+                assert!(!server.take_writes().contains(&ledger_put), "{case}");
+            }
+            assert_eq!(body_of(&server, &path), body, "{case}");
+            assert!(!nothing_queued(&a) && !nothing_queued(&b), "{case}");
+        }
+    }
+}
+
+/// Ob eine Notiz wieder da ist, sagt nur ein vollständiges Listing.
+#[tokio::test]
+async fn repairing_the_deletion_list_waits_for_a_complete_listing() {
+    for encrypted in [false, true] {
+        let (server, a, _b, ids) = ledger_cut_off(encrypted, Some(200)).await;
+        let path = shared_path(encrypted, "deletions");
+        let dir = if encrypted { "/notes-e2ee/" } else { "/notes/" };
+        server.fail(&format!("PROPFIND {dir}"), 500);
+        a.sync().await;
+        assert_eq!(body_of(&server, &path).len(), 200, "{encrypted}");
+        server.recover();
+        a.sync().await;
+        assert_eq!(
+            listed(&server, encrypted),
+            sorted(&[&ids[0], &ids[1], &ids[2]])
+        );
+    }
+}
+
+/// Das Gerät, von dem der Rest stammt, kommt nicht wieder. Nach der Aufbewahrungsfrist ist darin alles abgelaufen.
+#[tokio::test]
+async fn a_foreign_rest_of_the_deletion_list_is_replaced_once_all_its_entries_expired() {
+    for encrypted in [false, true] {
+        for arrived in [0, 4, 200] {
+            let case = format!("{arrived} bytes, encrypted: {encrypted}");
+            let (server, _a, b, ids) = ledger_cut_off(encrypted, Some(arrived)).await;
+            let path = shared_path(encrypted, "deletions");
+            let written =
+                |days: i64| chrono::Utc::now().timestamp_millis() - days * 24 * 60 * 60 * 1000;
+            b.purge(&ids[3]).await;
+            server.dav().times.insert(path.clone(), written(29));
+            b.sync().await;
+            assert_eq!(body_of(&server, &path).len(), arrived, "{case}");
+            assert!(!nothing_queued(&b), "{case}");
+
+            server.dav().times.insert(path.clone(), written(31));
+            b.sync().await;
+            assert_eq!(listed(&server, encrypted), sorted(&[&ids[3]]), "{case}");
+            assert!(nothing_queued(&b), "{case}");
+        }
+    }
+}
+
+/// Zwischen Lesen und Schreiben trägt ein anderes Gerät etwas ein.
+#[tokio::test]
+async fn entries_written_in_between_survive() {
+    for encrypted in [false, true] {
+        for first_file in [false, true] {
+            let case = format!("first file: {first_file}, encrypted: {encrypted}");
+            let (server, a, _b, id) = shared_in(encrypted, Some("Work")).await;
+            let (ledger, folders) = (
+                shared_path(encrypted, "deletions"),
+                shared_path(encrypted, "folders"),
+            );
+            if first_file {
+                server.dav().files.remove(&ledger);
+                server.dav().files.remove(&folders);
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            let list = |id: &str| {
+                let entry = serde_json::json!({ "id": id, "deletedAt": now, "deviceId": "x" });
+                let list = serde_json::json!({ "version": 1, "deletedNotes": [entry] });
+                sealed(encrypted, crypto::DELETIONS, list)
+            };
+            // Diesen Eintrag trägt das andere Gerät dabei aus, die Notiz ist wieder da.
+            if !first_file {
+                server.dav().put(&ledger, list("revived"));
+            }
+            let folder = serde_json::json!([{ "name": "Foreign", "updatedAt": now }]);
+            for (path, body) in [
+                (&ledger, list("foreign")),
+                (&folders, sealed(encrypted, crypto::FOLDERS, folder)),
+            ] {
+                let at = path.clone();
+                let arrive = move |dav: &mut Dav| {
+                    dav.put(&at, body);
+                };
+                server
+                    .dav()
+                    .during
+                    .insert(format!("PUT {path}"), Box::new(arrive));
+            }
+            a.create_folder("Home", false).await;
+            a.purge(&id).await;
+            a.sync().await;
+            assert!(server.dav().during.is_empty(), "{case}");
+            assert_eq!(
+                listed(&server, encrypted),
+                sorted(&[&"foreign".to_string(), &id]),
+                "{case}"
+            );
+            let names = listed_folders(&server, encrypted).unwrap();
+            assert_eq!(names, ["Foreign", "Home", "Work"], "{case}");
+            assert!(nothing_queued(&a), "{case}");
+        }
+    }
+}
+
+/// Nutstore lehnt jede Bedingung ab, andere kennen sie gar nicht. Geschrieben wird trotzdem.
+#[tokio::test]
+async fn a_server_that_refuses_every_condition_still_gets_both_files() {
+    for code in [412, 400, 501] {
+        let (server, a, b, id) = shared_in(false, Some("Work")).await;
+        server.dav().refuses = Some(code);
+        a.create_folder("Home", false).await;
+        a.purge(&id).await;
+        a.sync().await;
+        assert_eq!(listed(&server, false), sorted(&[&id]), "{code}");
+        assert_eq!(
+            listed_folders(&server, false).unwrap(),
+            ["Home", "Work"],
+            "{code}"
+        );
+        b.sync().await;
+        assert!(b.find(&id).is_none(), "{code}");
+        assert_eq!(folder_names(&b).await, ["Home", "Work"], "{code}");
+    }
+}
+
+/// A und B kennen je einen Ordner des anderen. Beim dritten kamen von A nur `n` Bytes der Ordnerliste an.
+async fn folders_cut_off(encrypted: bool, n: Option<usize>) -> (Server, Device, Device) {
+    let (server, a, b, _) = shared_in(encrypted, Some("Work")).await;
+    b.create_folder("Home", false).await;
+    b.sync().await;
+    a.create_folder("Third", false).await;
+    let path = shared_path(encrypted, "folders");
+    sync_cut_off(&server, &a, &path, n).await;
+    assert!(n.is_none_or(|n| body_of(&server, &path).len() == n));
+    (server, a, b)
+}
+
+#[tokio::test]
+async fn a_folder_list_cut_off_is_replaced_by_the_second_sync_of_any_device() {
+    for encrypted in [false, true] {
+        for arrived in [0, 4, 100] {
+            for first in ["a", "b", "new device"] {
+                let case = format!("{first} first, {arrived} bytes, encrypted: {encrypted}");
+                let (server, a, b) = folders_cut_off(encrypted, Some(arrived)).await;
+                let path = shared_path(encrypted, "folders");
+                let new = Device::offline(&server);
+                if encrypted {
+                    let marker_url = new.client.e2ee_marker_url();
+                    e2ee::save_key(new.app.handle(), &marker_url, &vector_marker().1).unwrap();
+                }
+                new.create_folder("Fourth", false).await;
+                let device = match first {
+                    "a" => &a,
+                    "b" => &b,
+                    _ => &new,
+                };
+                // Beim ersten Mal kann der Upload eines anderen Geräts noch laufen.
+                device.sync().await;
+                assert_eq!(body_of(&server, &path).len(), arrived, "{case}");
+                device.sync().await;
+                assert!(listed_folders(&server, encrypted).is_some(), "{case}");
+                for device in [&a, &b, &new, &a, &b] {
+                    device.sync().await;
+                }
+                let all = ["Fourth", "Home", "Third", "Work"];
+                assert_eq!(listed_folders(&server, encrypted).unwrap(), all, "{case}");
+                for device in [&a, &b, &new] {
+                    assert_eq!(folder_names(device).await, all, "{case}");
+                }
+                server.take_writes();
+                a.sync().await;
+                b.sync().await;
+                assert_eq!(server.take_writes(), [""; 0], "{case}");
+            }
+        }
+    }
+}
+
+/// Wächst die Datei noch, hat sie beim nächsten Mal einen anderen ETag. Dann zählt es von vorn.
+#[tokio::test]
+async fn a_folder_list_that_is_still_arriving_is_left_alone() {
+    for encrypted in [false, true] {
+        let (server, _a, b) = folders_cut_off(encrypted, Some(10)).await;
+        let path = shared_path(encrypted, "folders");
+        let whole = serde_json::json!([{ "name": "Slow", "updatedAt": 5 }]);
+        let whole = sealed(encrypted, crypto::FOLDERS, whole);
+        for n in [10, 20, 30] {
+            server.dav().put(&path, whole[..n].to_vec());
+            b.sync().await;
+            assert_eq!(body_of(&server, &path), whole[..n], "{encrypted}");
+        }
+        // Zum zweiten Mal gleich, aber kurz vor dem PUT kommt der Rest doch noch.
+        let (at, body) = (path.clone(), whole.clone());
+        let arrive = move |dav: &mut Dav| {
+            dav.put(&at, body);
+        };
+        server
+            .dav()
+            .during
+            .insert(format!("PUT {path}"), Box::new(arrive));
+        b.sync().await;
+        assert!(server.dav().during.is_empty());
+        assert_eq!(body_of(&server, &path), whole, "{encrypted}");
+        b.sync().await;
+        assert_eq!(
+            listed_folders(&server, encrypted).unwrap(),
+            ["Home", "Slow", "Work"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_folder_list_that_is_not_proven_to_be_a_rest_stays() {
+    for encrypted in [false, true] {
+        for found in [
+            "no list",
+            "newer container",
+            "other key",
+            "plaintext",
+            "damaged in the middle",
+            "shortened download",
+            "server names no size",
+            "server names no etag",
+            "GET fails",
+            "PROPFIND fails",
+        ] {
+            let case = format!("{found}, encrypted: {encrypted}");
+            let (server, a, b) = folders_cut_off(encrypted, Some(100)).await;
+            let path = shared_path(encrypted, "folders");
+            let part = body_of(&server, &path);
+            let body = match found {
+                "no list" => {
+                    let newer = serde_json::json!({ "version": 2, "folders": [] });
+                    sealed(encrypted, crypto::FOLDERS, newer)
+                }
+                "newer container" if encrypted => {
+                    let mut newer = part.clone();
+                    newer[4] = 2;
+                    newer
+                }
+                "plaintext" if encrypted => b"[{\"name\":".to_vec(),
+                "damaged in the middle" if !encrypted => b"[{\"name\": ??}]".to_vec(),
+                "newer container" | "plaintext" | "damaged in the middle" => continue,
+                _ => part.clone(),
+            };
+            server.dav().put(&path, body.clone());
+            // Auch der Auftrag, einen Ordner zu löschen, muss warten.
+            b.delete_folder("Home", true).await;
+            for device in [&a, &b, &a, &b] {
+                match found {
+                    "shortened download" => {
+                        server.dav().sizes.insert(path.clone(), Some(900));
+                    }
+                    "server names no size" => {
+                        server.dav().sizes.insert(path.clone(), None);
+                    }
+                    "server names no etag" => server.dav().no_etags = true,
+                    "GET fails" => server.fail(&format!("GET {path}"), 500),
+                    "PROPFIND fails" => server.fail(&format!("PROPFIND {path}"), 500),
+                    "other key" if encrypted => {
+                        server.dav().put(MARKER, vector_marker().0);
+                        let marker = foreign_marker().0.into_bytes();
+                        let swap = move |dav: &mut Dav| {
+                            dav.put(MARKER, marker);
+                        };
+                        server
+                            .dav()
+                            .during
+                            .insert(format!("GET {path}"), Box::new(swap));
+                    }
+                    "other key" => break,
+                    _ => {}
+                }
+                device.sync().await;
+            }
+            assert_eq!(body_of(&server, &path), body, "{case}");
+            let waiting = crate::sync_queue::all_folder_tombstones(b.app.handle());
+            assert_eq!(waiting, ["Home"], "{case}");
+        }
+    }
+}
+
+/// „Ordner löschen" trifft auf einen Rest. Der Auftrag bleibt offen, bis der Grabstein auf dem Server steht.
+#[tokio::test]
+async fn a_folder_deleted_while_the_list_is_cut_off_stays_deleted() {
+    for encrypted in [false, true] {
+        let (server, a, b) = folders_cut_off(encrypted, Some(100)).await;
+        b.delete_folder("Home", true).await;
+        b.sync().await;
+        assert_eq!(listed_folders(&server, encrypted), None);
+        for device in [&b, &a, &b, &a] {
+            device.sync().await;
+        }
+        let names = listed_folders(&server, encrypted).unwrap();
+        assert_eq!(names, ["-Home", "Third", "Work"], "encrypted: {encrypted}");
+        for device in [&a, &b] {
+            assert_eq!(
+                folder_names(device).await,
+                ["Third", "Work"],
+                "encrypted: {encrypted}"
+            );
+        }
     }
 }
 

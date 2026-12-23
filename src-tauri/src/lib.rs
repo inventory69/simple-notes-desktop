@@ -7,6 +7,7 @@ mod e2ee_migration;
 mod error;
 mod folders;
 mod images;
+mod ledger;
 mod local_store;
 mod markdown;
 mod models;

@@ -5,10 +5,11 @@ use tauri::{AppHandle, Runtime};
 
 use crate::error::{AppError, Result};
 use crate::folders::FolderMeta;
+use crate::ledger;
 use crate::local_store;
 use crate::models::SyncStatus;
 use crate::store::StoreExt;
-use crate::sync_engine::{mark_upload_conflict, Bases, SyncSummary};
+use crate::sync_engine::{folders_rest, mark_upload_conflict, Bases, SyncSummary};
 use crate::webdav::{etags_match, Listing, NoteFile, WebDavClient};
 
 const STORE_FILE: &str = "sync_state.json";
@@ -468,10 +469,7 @@ pub async fn drain_deletions(
 
         if !purged.is_empty() {
             let ids: Vec<String> = purged.iter().map(|d| d.id.clone()).collect();
-            if let Err(e) = client
-                .append_deletions(&ids, device_id, now, retention_ms)
-                .await
-            {
+            if let Err(e) = ledger::append(client, app, &ids, device_id, now, retention_ms).await {
                 // Ohne Ledger-Eintrag wüssten andere Geräte nicht, dass gelöscht werden sollte.
                 // In der Queue lassen, das DELETE darf beim nächsten Lauf ins Leere gehen.
                 eprintln!("[drain_deletions] Ledger nicht geschrieben: {}", e);
@@ -485,11 +483,12 @@ pub async fn drain_deletions(
 
 /// Führt ausstehende Ordner-Tombstones aus.
 pub async fn drain_folder_tombstones(client: &WebDavClient, app: &AppHandle<impl Runtime>) {
+    let rest = folders_rest(app);
     for name in all_folder_tombstones(app) {
         let now = chrono::Utc::now().timestamp_millis();
         let name_c = name.clone();
         match client
-            .write_folders_meta_merged(move |mut existing| {
+            .write_folders_meta_merged(rest.as_deref(), move |mut existing| {
                 if let Some(pos) = existing
                     .iter()
                     .position(|m| m.name.eq_ignore_ascii_case(&name_c))

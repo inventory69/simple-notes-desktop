@@ -6,11 +6,12 @@ use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::activity_log::{self, Op, Src};
 use crate::error::AppError;
+use crate::ledger;
 use crate::local_store;
 use crate::models::{Note, SyncStatus};
 use crate::store::{Store, StoreExt};
 use crate::sync_queue;
-use crate::webdav::{etags_match, Listing, NoteFile, WebDavClient};
+use crate::webdav::{etags_match, Listing, NoteFile, Shared, WebDavClient};
 
 const SYNC_STORE: &str = "sync_state.json";
 const KEY_NOTE_CACHE: &str = "note_cache";
@@ -19,6 +20,7 @@ const KEY_NOTE_ETAGS: &str = "note_etags";
 const KEY_NOTE_TEXTS: &str = "note_texts";
 const KEY_NOTE_OLD_TEXTS: &str = "note_old_texts";
 const KEY_NOTE_UNSENT: &str = "note_unsent";
+const KEY_FOLDERS_REST: &str = "folders_rest";
 /// Marker-URL der E2EE-Sperre. Bewusst die URL, kein Flag: gesperrt nur, solange sie zur
 /// aktuellen Konfiguration passt, ein Server-/Ordnerwechsel hebt die Anzeige ohne Reset-Hook auf.
 const KEY_E2EE_BLOCKED_MARKER: &str = "e2ee_blocked_marker";
@@ -481,17 +483,44 @@ async fn settle_unsent(
     unclear
 }
 
+/// ETag des Rests von `folders.json`, der schon beim letzten Sync dort lag. Jedes Gerät hat alle Ordner auch
+/// lokal und darf ihn ersetzen, die anderen tragen nach, was dann noch fehlt. Aber erst jetzt: Beim ersten Mal
+/// kann der Upload noch laufen (gleiche Regel wie Android).
+pub fn folders_rest(app: &AppHandle<impl Runtime>) -> Option<String> {
+    stored_string(app, KEY_FOLDERS_REST)
+}
+
+fn save_folders_rest(app: &AppHandle<impl Runtime>, etag: &str) {
+    if let Ok(store) = app.store(SYNC_STORE) {
+        store.set(KEY_FOLDERS_REST, etag);
+        let _ = store.save();
+    }
+}
+
 /// Ordner-Sync: `folders.json` per LWW mit den lokalen Ordnern mergen, fehlende
 /// Server-Verzeichnisse anlegen und nur bei Abweichung zurückschreiben.
 async fn sync_folders(client: &WebDavClient, app: &AppHandle<impl Runtime>, write_markdown: bool) {
-    let server_meta = match client.read_folders_meta().await {
-        Ok(m) => m,
+    let rest = folders_rest(app);
+    let found = match client.read_folders_meta().await {
+        Ok(found) => found,
         Err(e) => {
             eprintln!(
                 "[sync] folders.json nicht lesbar, Ordner-Sync übersprungen: {}",
                 e
             );
             return;
+        }
+    };
+    let server_meta = match found {
+        Shared::Found(folders) => folders,
+        Shared::Missing => Vec::new(),
+        Shared::Cut { etag, .. } => {
+            if rest.as_ref() != Some(&etag) {
+                save_folders_rest(app, &etag);
+                eprintln!("[sync] folders.json ist unvollständig, Ordner-Sync wartet");
+                return;
+            }
+            Vec::new()
         }
     };
     let to_write = local_store::merge_server_folders(app, server_meta.clone());
@@ -509,8 +538,8 @@ async fn sync_folders(client: &WebDavClient, app: &AppHandle<impl Runtime>, writ
     // Sonst gehen Ordner-Änderungen verloren, die ein anderes Gerät zwischen unserem ersten
     // Read (oben) und diesem Write geschrieben hat.
     let _ = client
-        .write_folders_meta_merged(move |existing| {
-            crate::folders::merge_by_name(to_write, existing)
+        .write_folders_meta_merged(rest.as_deref(), move |existing| {
+            crate::folders::merge_by_name(to_write.clone(), existing)
         })
         .await;
 }
@@ -702,6 +731,7 @@ pub async fn run_sync(
     // klären, was von abgebrochenen Uploads übrig ist, sonst hinge ein Löschauftrag daran fest.
     let mut known = load_bases(app);
     let unclear = settle_unsent(client, app, &mut known).await;
+    ledger::settle(client, app, retention_ms).await;
     sync_queue::drain_deletions(client, app, &known, device_id, retention_ms, &mut summary).await;
     sync_queue::drain_folder_tombstones(client, app).await;
 
@@ -757,10 +787,11 @@ pub async fn run_sync(
         .collect();
 
     // Nicht lesbar → leer: verschwundene Notizen landen dann im Papierkorb statt ganz weg zu sein.
-    let ledger = client.read_deletions().await.unwrap_or_else(|e| {
+    let ledger = client.read_deletions_strict().await.unwrap_or_else(|e| {
         eprintln!("[sync] deletions.json nicht lesbar: {}", e);
-        Default::default()
+        None
     });
+    let ledger = ledger.unwrap_or_default();
     let deletion_map: HashMap<String, i64> = ledger
         .deleted_notes
         .iter()
@@ -1206,7 +1237,7 @@ pub async fn run_sync(
     // Frisch (wieder-)hochgeladene Notizen aus dem Server-Lösch-Ledger streichen,
     // damit ein alter Tombstone sie nicht beim nächsten Sync wieder „löscht".
     if !uploaded_ids.is_empty() {
-        client.remove_deletions(&uploaded_ids).await;
+        ledger::remove(client, app, &uploaded_ids, retention_ms).await;
     }
 
     // 6.5 Die alten Dateien verschobener Notizen, sobald die neuen oben sind.
