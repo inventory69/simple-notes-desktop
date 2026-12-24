@@ -16,7 +16,7 @@
 
 </div>
 
-Notizen für Windows und Linux, die offline funktionieren und mit deinem eigenen WebDAV-Server synchronisieren. Kein Konto, keine Cloud, kein Tracking.
+Quelloffene Notizen und Checklisten für Windows und Linux. Sie funktionieren offline und synchronisieren mit deinem eigenen WebDAV-Server, auf Wunsch Ende-zu-Ende-verschlüsselt (Beta). Kein Konto und keine Cloud nötig, kein Tracking.
 
 Das Gegenstück zu [Simple Notes Sync](https://github.com/inventory69/simple-notes-sync) für Android, beide Apps nutzen denselben Ordner auf dem Server. Die App erreicht auch Server, an die eine Web-App nicht herankommt, etwa `localhost` oder `http://192.168.x.x` zu Hause. Ohne Server funktioniert sie genauso.
 
@@ -28,7 +28,7 @@ Das Gegenstück zu [Simple Notes Sync](https://github.com/inventory69/simple-not
   <img src="docs/screenshots/5-themes.png" width="270" alt="Auswahl der Themes">
 </p>
 
-Die Oberfläche der App gibt es bisher nur auf Englisch.
+Gebaut mit Tauri und Rust, nicht mit Electron: Der `.exe`-Installer für Windows ist kleiner als 5 MB. Die Oberfläche der App gibt es bisher nur auf Englisch.
 
 ## Installieren
 

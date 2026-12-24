@@ -16,7 +16,7 @@
 
 </div>
 
-Notes for Windows and Linux that work offline and sync with your own WebDAV server. No account, no cloud, no tracking.
+Open source, local-first notes and checklists for Windows and Linux. They work offline and sync with your own WebDAV server. No account or cloud needed, no tracking.
 
 This is the desktop companion to [Simple Notes Sync](https://github.com/inventory69/simple-notes-sync) for Android, both apps use the same folder on the server. It also reaches servers a web app cannot, such as `localhost` or `http://192.168.x.x` at home. Without a server it works just as well.
 
@@ -42,10 +42,11 @@ Commands and requirements are in the [setup guide](docs/SETUP.md#install).
 - **Your server, no account.** Notes live on your computer and sync over WebDAV with Nextcloud, ownCloud, a NAS or a small Docker server.
 - **The same notes as on your phone.** Folders, colors, pins, pictures, archive and trash look and work like in the Android app.
 - **No silent overwrites.** If a note changed on two devices, you compare both versions side by side and pick the one that stays.
-- **Markdown.** Highlighting while you write, buttons for formatting, tables and pictures, and a preview you can print.
+- **Markdown.** Highlighting while you write, buttons for formatting, tables and pictures, and a preview you can print. If you like, the app also puts Markdown copies on your server for reading in other programs.
 - **Checklists with sub-items.** Drag to sort, drag across the divider to check, sort by open, done or A to Z.
-- **End-to-end encryption.** Turn it on here or in the Android app, and unlock it on your other devices with the passphrase or the recovery code. The server only sees encrypted files.
+- **End-to-end encryption (beta).** Turn it on and the server only stores encrypted files. It works across Android, Windows and Linux, other devices unlock it with the passphrase or the recovery code.
 - **Folders that stay here.** Mark a folder as local only and it never leaves this computer.
+- **Small download.** Built with Tauri and Rust, not Electron. The `.exe` installer for Windows is under 5 MB.
 - **At home on your desktop.** 14 themes, among them Breeze, Catppuccin, Nord and Gruvbox, system tray, autostart, keyboard shortcuts and a layout for narrow windows.
 
 All features and shortcuts: [docs/FEATURES.md](docs/FEATURES.md)
