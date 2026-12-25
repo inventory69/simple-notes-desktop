@@ -112,7 +112,7 @@ describe('NotesList', () => {
     expect(back.hidden).toBe(true);
   });
 
-  it('searches all folders from the root and names the folder on the card', () => {
+  it('searches all folders from every view and names the folder on the card', () => {
     noteService.folders = [{ name: 'Work' }];
     noteService.notes = [note('a', 3000), note('w', 2000, { folderName: 'Work' })];
     list.searchInput.value = 'title';
@@ -121,8 +121,11 @@ describe('NotesList', () => {
     expect(item('w').textContent).toContain('Work');
 
     noteService.setCurrentFolder('Work');
-    list.render('title');
     expect(ids()).toEqual(['w']);
+    list.searchInput.value = 'title';
+    noteService.notify();
+    expect(ids()).toEqual(['a', 'w']);
+    expect(item('w').textContent).toContain('Work');
   });
 
   it('uses the first line of a note without a title and never repeats it', () => {

@@ -264,7 +264,7 @@ export class NotesList {
     else if (view === 'archive') this._renderArchiveView(html, searchQuery);
     else if (searchQuery.trim()) {
       const notes = this.applySortOption(noteService.searchNotes(searchQuery));
-      for (const note of notes) html.push(this.renderNoteItem(note, { showFolder: folder === null }));
+      for (const note of notes) html.push(this.renderNoteItem(note, { showFolder: true }));
     } else if (folder === null) this._renderRootView(html);
     else this._renderFolderView(html);
 

@@ -15,7 +15,7 @@ The **cloud** at the bottom of the note list is a good first stop: click it to s
 
 1. **Same address and same sync folder?** Compare Settings → Connection with the server settings of the Android app.
 2. **Click the cloud, then Sync now.** If it says that offline mode is on, connect the server first.
-3. **Is the note in a folder or in the archive?** Search from the start view covers all folders, but not the archive and the trash.
+3. **Is the note in a folder or in the archive?** Search covers all folders, but not the archive and the trash.
 4. **Is the folder kept on this computer?** A crossed out cloud on the folder means that it is not synced. Right-click it and choose **Sync this folder**.
 
 ## "Sync paused"

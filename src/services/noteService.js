@@ -429,12 +429,12 @@ class NoteService {
   }
 
   /**
-   * Search notes: inside a folder only there, from the root view in all notes.
+   * Search all notes, also from inside a folder (like Android). An empty query keeps the current view.
    * @param {string} query - Search query
    */
   searchNotes(query) {
-    const scope = query.trim() && this.currentFolder === null ? this.notes : this.getNotesInCurrentFolder();
-    return scope.filter((note) => matchesQuery(note, query));
+    if (!query.trim()) return this.getNotesInCurrentFolder();
+    return this.notes.filter((note) => matchesQuery(note, query));
   }
 
   /**

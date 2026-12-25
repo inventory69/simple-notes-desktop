@@ -25,7 +25,7 @@ Everything Simple Notes Desktop does. What changed in which version is in the [c
 - Pinned notes stay on top in their own section. Sections can be collapsed.
 - Colors for notes, the same ones as in the Android app.
 - Sort by last edit, creation date, title, type or color.
-- Search in titles and texts. From the start view it covers all folders, inside a folder only that one.
+- Search in titles, texts and checklist items. It always covers all folders, also from inside a folder.
 - Select several notes to pin, color, move, archive or delete them together.
 - Archive notes you want out of the way without deleting them.
 - Trash. Deleted notes stay there for 30 days and can be restored.
