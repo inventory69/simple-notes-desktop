@@ -75,6 +75,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2
+          # Eingabemodule für Chinesisch, Japanisch und Koreanisch: Das AppImage benutzt nur die GTK-Module, die beim
+          # Bündeln hier liegen, die des Systems findet es nicht (#13)
+          sudo apt-get install -y ibus-gtk3 fcitx5-frontend-gtk3
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
