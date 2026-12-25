@@ -83,7 +83,8 @@ pub async fn run(app: &AppHandle<impl Runtime>, replace_leftover: bool) -> Resul
     };
     summary.emit(app);
     // Sonst meldete der Sync-Knopf grün „synchronisiert", obwohl nichts passiert ist.
-    summary.gate_error.map_or(Ok(SyncOutcome::Done), Err)
+    let error = summary.gate_error.or(summary.upload_error);
+    error.map_or(Ok(SyncOutcome::Done), Err)
 }
 
 /// Der verbundene Client, `None` im Offline-Modus: Dann geht nichts an den Server.

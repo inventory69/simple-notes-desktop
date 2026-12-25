@@ -8043,6 +8043,53 @@ async fn a_file_that_is_not_proven_to_be_the_own_upload_stays() {
     }
 }
 
+/// Kam eine Notiz oder ein Bild nicht an, darf der Lauf nicht als „Synced" enden. Der Rest geht trotzdem weiter.
+#[tokio::test]
+async fn an_upload_that_fails_is_reported_and_the_rest_goes_on() {
+    for what in ["cut off", "refused", "unchecked", "image", "markdown"] {
+        let (server, a, id) = plain_desktop().await;
+        let other = a.write("Other", None).await;
+        a.sync().await;
+        let path = note_path(false, None, &id);
+        match what {
+            "cut off" => drop(server.dav().lost.insert(format!("PUT {path}"), Some(100))),
+            "refused" => server.fail(&format!("PUT {path}"), 507),
+            "unchecked" => {
+                a.edit(&id, &"first ".repeat(100)).await;
+                sync_cut_off(&server, &a, &path, Some(100)).await;
+                server.fail(&format!("GET {path}"), 500);
+            }
+            "image" => {
+                assets::save_asset(a.app.handle(), IMAGE, b"x").unwrap();
+                server.fail(&format!("PUT /notes-assets/{IMAGE}"), 507);
+            }
+            _ => {
+                a.set_setting("markdown_export", true);
+                server.fail("PUT /notes-md/Note.md", 507);
+            }
+        }
+        a.edit(&id, &format!("edited ![x](.assets/{IMAGE})")).await;
+        a.edit(&other, "edited").await;
+
+        let run = || crate::scheduler::run(a.app.handle(), false);
+        assert!(run().await.is_err(), "{what}");
+        assert_eq!(a.get(&other).sync_status, SyncStatus::Synced, "{what}");
+        if what != "image" {
+            assert_eq!(a.get(&id).sync_status, SyncStatus::Pending, "{what}");
+            let log = activity_log::read_tail(a.app.handle(), 50);
+            let failed = log
+                .iter()
+                .any(|e| e.op == Op::SyncFail && e.title.as_deref() == Some("Note"));
+            assert!(failed, "{what}");
+        }
+
+        server.recover();
+        assert_eq!(run().await.unwrap(), SyncOutcome::Done, "{what}");
+        assert_eq!(a.get(&id).sync_status, SyncStatus::Synced, "{what}");
+        assert!(a.sync().await.error().is_none(), "{what}");
+    }
+}
+
 #[tokio::test]
 async fn an_upload_cut_off_waits_while_it_cannot_be_checked() {
     for encrypted in [false, true] {

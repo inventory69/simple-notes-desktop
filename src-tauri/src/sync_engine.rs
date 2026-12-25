@@ -48,15 +48,35 @@ pub struct SyncSummary {
     /// E2EE-Sperre ([`AppError::e2ee_why`]), Prüffehler oder gescheiterte Auflistung: der Lauf hat
     /// keine Notiz abgeglichen.
     pub gate_error: Option<AppError>,
+    /// Eine Notiz, ihr Markdown oder ein Bild kam nicht an (der erste Fehler). Der Rest ist abgeglichen, der
+    /// nächste Lauf versucht es wieder.
+    pub upload_error: Option<AppError>,
 }
 
 impl SyncSummary {
+    /// Warum nicht alles auf dem Server ist, `None`: Es ist alles dort.
+    pub fn error(&self) -> Option<&AppError> {
+        self.gate_error.as_ref().or(self.upload_error.as_ref())
+    }
+
     /// Meldet dem Frontend das Ende des Laufs, mit dem Fehlertext oder `null`.
     pub fn emit(&self, app: &AppHandle<impl Runtime>) {
-        let _ = app.emit(
-            "notes-synced",
-            self.gate_error.as_ref().map(ToString::to_string),
+        let _ = app.emit("notes-synced", self.error().map(ToString::to_string));
+    }
+
+    fn upload_failed(&mut self, app: &AppHandle<impl Runtime>, note: &Note, e: AppError) {
+        eprintln!("[sync] upload {} fehlgeschlagen: {}", note.id, e);
+        activity_log::log(
+            app,
+            Op::SyncFail,
+            Src::Local,
+            Some(&note.id),
+            Some(&note.title),
+            note.folder_name.as_deref(),
+            None,
+            Some(&e.to_string()),
         );
+        self.upload_error.get_or_insert(e);
     }
 }
 
@@ -447,13 +467,22 @@ async fn settle_unsent(
     client: &WebDavClient,
     app: &AppHandle<impl Runtime>,
     bases: &mut Bases,
+    summary: &mut SyncSummary,
 ) -> HashSet<String> {
     if bases.unsent.is_empty() {
         return HashSet::new();
     }
-    let listing = match client.list_notes_with_folders().await {
-        Ok(listing) if listing.failed.is_empty() => listing,
-        _ => return bases.unsent.keys().cloned().collect(),
+    let listed = client.list_notes_with_folders().await;
+    let listed = listed.and_then(|listing| match listing.failed.as_slice() {
+        [] => Ok(listing),
+        [folder, ..] => Err(AppError::WebDav(format!("PROPFIND failed for {folder}"))),
+    });
+    let listing = match listed {
+        Ok(listing) => listing,
+        Err(e) => {
+            summary.upload_error.get_or_insert(e);
+            return bases.unsent.keys().cloned().collect();
+        }
     };
     let mut unclear = HashSet::new();
     let mut proven: Vec<(String, String)> = Vec::new();
@@ -470,6 +499,7 @@ async fn settle_unsent(
                 Ok(None) => {}
                 Err(e) => {
                     eprintln!("[sync] abgebrochener Upload {id} nicht geprüft: {e}");
+                    summary.upload_error.get_or_insert(e);
                     unclear.insert(id.clone());
                 }
             }
@@ -730,7 +760,7 @@ pub async fn run_sync(
     // 1. Offline-Queue abarbeiten (ausstehende Löschungen + Move-Cleanups + Ordner-Tombstones). Vorher
     // klären, was von abgebrochenen Uploads übrig ist, sonst hinge ein Löschauftrag daran fest.
     let mut known = load_bases(app);
-    let unclear = settle_unsent(client, app, &mut known).await;
+    let unclear = settle_unsent(client, app, &mut known, &mut summary).await;
     ledger::settle(client, app, retention_ms).await;
     sync_queue::drain_deletions(client, app, &known, device_id, retention_ms, &mut summary).await;
     sync_queue::drain_folder_tombstones(client, app).await;
@@ -1104,12 +1134,14 @@ pub async fn run_sync(
                 Ok(None) => continue,
                 Err(e) => {
                     eprintln!("[assets] {} nicht geprüft: {}", name, e);
+                    summary.upload_error.get_or_insert(e);
                     continue;
                 }
             }
         }
         if let Err(e) = put_asset_with_retry(client, name, &bytes, replaces.as_deref()).await {
             eprintln!("[assets] Upload {} fehlgeschlagen: {}", name, e);
+            summary.upload_error.get_or_insert(e);
         }
     }
 
@@ -1159,7 +1191,7 @@ pub async fn run_sync(
         let body = match client.note_body(&n) {
             Ok(body) => body,
             Err(e) => {
-                eprintln!("[sync] upload {} fehlgeschlagen: {}", n.id, e);
+                summary.upload_failed(app, &n, e);
                 continue;
             }
         };
@@ -1177,9 +1209,10 @@ pub async fn run_sync(
                 let replaced = snapshot.replaced_files(&n.id, dir, cached_etag);
                 sync_queue::enqueue_outdated_files(app, &replaced);
                 // Ohne Spiegel bleibt sie offen, der nächste Lauf holt ihn nach. Die Notiz selbst kam an.
-                match &mirror {
+                let mirrored = mirror.is_ok();
+                match mirror {
                     Ok(()) => local_store::mark_synced_if_unchanged(app, &n.id, n.updated_at),
-                    Err(e) => eprintln!("[sync] Markdown zu {} fehlgeschlagen: {}", n.id, e),
+                    Err(e) => summary.upload_failed(app, &n, e),
                 }
                 // Kein ETag in der PUT-Antwort: das Listing nach der Schleife holt ihn nach.
                 if put_etag.is_none() {
@@ -1187,7 +1220,7 @@ pub async fn run_sync(
                 }
                 bases.set(&n, put_etag);
                 uploaded_ids.push(n.id.clone());
-                if mirror.is_err() {
+                if !mirrored {
                     continue;
                 }
                 summary.notes_uploaded += 1;
@@ -1212,7 +1245,7 @@ pub async fn run_sync(
             Err(crate::error::AppError::PreconditionFailed) => {
                 mark_upload_conflict(app, &n, &mut summary, "if_match_412");
             }
-            Err(e) => eprintln!("[sync] upload {} fehlgeschlagen: {}", n.id, e),
+            Err(e) => summary.upload_failed(app, &n, e),
         }
     }
     // PUT-Antwort ohne ETag (Apache): die Basis sofort per Listing nachholen wie Androids
