@@ -21,6 +21,15 @@ export const SIZE_PRESETS = [
 /** Matches `![alt](.assets/<name>)` image references (mirrors the Rust EXTRACT_REGEX). */
 export const IMAGE_REGEX = /!\[([^\]]*)]\(\.assets\/([A-Za-z0-9][A-Za-z0-9._-]*)\)/g;
 
+/**
+ * Code or an image link, whichever starts first: a link in code shows no image. Fenced block (an open one
+ * runs to the end) and `inline code`, the rule shared with Android and `extract_shown_asset_names` in Rust.
+ */
+const CODE_OR_IMAGE_REGEX = new RegExp(
+  `^[ \\t]*\`\`\`[^\\n]*(?:\\n(?![ \\t]*\`\`\`)[^\\n]*)*(?:\\n[ \\t]*\`\`\`[^\\n]*)?|\`[^\`\\n]+\`|${IMAGE_REGEX.source}`,
+  'gm',
+);
+
 /** Splits alt on `|`; pulls out size/align tokens (last wins), rest stays clean alt. */
 export function parseImageAlt(rawAlt) {
   if (!rawAlt) return { cleanAlt: '', sizePercent: DEFAULT_SIZE_PERCENT, align: DEFAULT_ALIGN };
@@ -74,10 +83,11 @@ export function computeImageRewrite(content, ordinal, assetName, sizePercent, al
 
 /**
  * Replaces every image tag with `[🖼]` / `[🖼 <alt>]` (Android parity for plain-text share/copy),
- * then collapses runs of 3+ newlines left behind by the removed image line down to a blank line.
+ * except in code, then collapses runs of 3+ newlines left behind by the removed image line down to a blank line.
  */
 export function imagePlaceholderText(content) {
-  const replaced = content.replace(IMAGE_REGEX, (_match, alt) => {
+  const replaced = content.replace(CODE_OR_IMAGE_REGEX, (match, alt) => {
+    if (alt === undefined) return match;
     const cleanAlt = parseImageAlt(alt).cleanAlt;
     return cleanAlt ? `[🖼 ${cleanAlt}]` : '[🖼]';
   });

@@ -759,12 +759,15 @@ export class NotesList {
 
   /** Die ersten drei Zeilen, ohne Markdown-Zeichen, die in der Karte nur stören. */
   _textLines(note) {
+    let inCode = false;
     return flattenTableRows(note.content ?? '')
       .split('\n')
       .map((line) => line.trim())
       .filter((line) => line && !/^([-*_]\s*){3,}$/.test(line))
       .slice(0, note.title?.trim() ? 3 : 4)
       .map((line) => {
+        if (line.startsWith('```')) inCode = !inCode;
+        else if (inCode) return { text: `<code>${this.escapeHtml(line.slice(0, 120))}</code>` };
         const image = line.match(/^!\[([^\]]*)\]\([^)]*\)$/);
         if (image) return { icon: 'img', text: this.escapeHtml(parseImageAlt(image[1]).cleanAlt || 'Picture') };
         const task = line.match(/^[-*+] \[([ xX])\] (.*)$/);
@@ -795,7 +798,9 @@ export class NotesList {
 
   renderPreviewLine(line) {
     const short = line.length > 120 ? `${line.slice(0, 120)}…` : line;
-    const withImagePlaceholders = short.replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt) => parseImageAlt(alt).cleanAlt);
+    const withImagePlaceholders = short.replace(/`[^`]+`|!\[([^\]]*)\]\([^)]*\)/g, (match, alt) =>
+      alt === undefined ? match : parseImageAlt(alt).cleanAlt,
+    );
     return DOMPurify.sanitize(marked.parseInline(withImagePlaceholders), {
       ALLOWED_TAGS: ['b', 'strong', 'i', 'em', 'del', 's', 'code', 'a', 'span', 'mark'],
       ALLOWED_ATTR: ['href'],

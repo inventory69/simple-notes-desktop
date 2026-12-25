@@ -206,6 +206,29 @@ describe('NotesList', () => {
     expect(list.selectedId).toBe('a');
   });
 
+  it('shows image links in code as they are, only real images as a picture', () => {
+    const lines = (content) => {
+      noteService.updateNoteLocally({ id: 'a', content });
+      return [...item('a').querySelectorAll('.preview-line')];
+    };
+    const link = '![Sun](.assets/x.webp)';
+
+    const [inline, image, after] = lines(`Type \`1. ${link}\` or ${link}\n${link}\nend`);
+    expect(inline.querySelector('code').textContent).toBe(`1. ${link}`);
+    expect(inline.textContent).toBe(`Type 1. ${link} or Sun`);
+    expect(image.querySelector('svg')).not.toBeNull();
+    expect(image.textContent).toBe('Sun');
+    expect(after.textContent).toBe('end');
+
+    const [, block] = lines(`\`\`\`\n${link}<b>\n\`\`\``);
+    expect(block.querySelector('svg')).toBeNull();
+    expect(block.querySelector('code').textContent).toBe(`${link}<b>`);
+
+    expect(lines(`\`\`\`\nx\n\`\`\`\n${link}`)).toHaveLength(3);
+    noteService.updateNoteLocally({ id: 'a', title: '' });
+    expect(lines(`T\n\`\`\`\n\`\`\`\n${link}`).at(-1).querySelector('svg')).not.toBeNull();
+  });
+
   it('long press starts the selection, a short press does not, even if the item is replaced meanwhile', () => {
     vi.useFakeTimers();
     const fire = (el, type) => el.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }));

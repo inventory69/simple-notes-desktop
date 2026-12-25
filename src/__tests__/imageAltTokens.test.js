@@ -107,4 +107,41 @@ describe('imagePlaceholderText', () => {
   it('leaves plain text untouched', () => {
     expect(imagePlaceholderText('no images here')).toBe('no images here');
   });
+
+  it.each([
+    ['backticks', 'Type `1. ![](.assets/x.jpg)`'],
+    ['double backticks', '`` ![](.assets/x.jpg) ``'],
+    ['a fenced block', 'a\n```\n![](.assets/x.jpg)\n\n![](.assets/y.jpg)\n```\nb'],
+    ['an indented fence', '- a\n  ```md\n  ![](.assets/x.jpg)\n  ```'],
+    ['an open fence', '```\n![](.assets/x.jpg)'],
+  ])('keeps an example in %s', (_name, code) => {
+    expect(imagePlaceholderText(code)).toBe(code);
+    expect(imagePlaceholderText(`${'![a](.assets/r.webp)'}\n${code}`)).toBe(`[🖼 a]\n${code}`);
+  });
+
+  // Dieselben Fälle wie `ImagesOutsideCodeTest.kt` auf Android und `assets.rs`
+  it.each([
+    ['![](.assets/a.png)', 'a.png'],
+    ['`![](.assets/a.png)`', ''],
+    ['Type `1. ![](.assets/a.png)` here', ''],
+    ['``![](.assets/a.png)``', ''],
+    ['`![](.assets/a.png)` and ![](.assets/b.png)', 'b.png'],
+    ['![](.assets/a.png) and `code`', 'a.png'],
+    ['one ` tick ![](.assets/a.png)', 'a.png'],
+    ['a ` tick\n![](.assets/a.png)\nb ` tick', 'a.png'],
+    ['```\n![](.assets/a.png)\n```\n![](.assets/b.png)', 'b.png'],
+    ['  ```md\n![](.assets/a.png)\n  ```\n![](.assets/b.png)', 'b.png'],
+    ['![](.assets/a.png)\n```\n![](.assets/b.png)', 'a.png'],
+    ['```\r\n![](.assets/a.png)\r\n```\r\n![](.assets/b.png)', 'b.png'],
+    ['~~~\n![](.assets/a.png)\n~~~', 'a.png'],
+  ])('in %j only this is an image: %s', (text, shown) => {
+    const left = imagePlaceholderText(text);
+    const replaced = ['a.png', 'b.png'].filter((n) => text.includes(n) && !left.includes(n));
+    expect(replaced.join(' ')).toBe(shown);
+  });
+
+  it('replaces images after and between code', () => {
+    const text = '```\n![](.assets/x.jpg)\n```\n![r](.assets/r.webp) `a` ![s](.assets/s.webp) `b`';
+    expect(imagePlaceholderText(text)).toBe('```\n![](.assets/x.jpg)\n```\n[🖼 r] `a` [🖼 s] `b`');
+  });
 });
