@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An upload that is cut off no longer turns into a conflict or a broken file ([87c05d3](https://github.com/inventory69/simple-notes-desktop/commit/87c05d33cfa38f04174b1438b4b36b5641e1f2bf), [bd4e997](https://github.com/inventory69/simple-notes-desktop/commit/bd4e9974f8921f84c9722f71839ddf2753eafa3a))
+  - Some servers keep half of a file when the connection drops; the app now recognizes that rest as its own and uploads the file again
+  - The lists of deleted notes and of folders, which all your devices share, are repaired as well
+- A sync that could not upload a note or a picture is shown as failed instead of "Synced just now" ([34a7944](https://github.com/inventory69/simple-notes-desktop/commit/34a794498a67e2aeea2c6530186e8d123cd511c2))
+  - The activity log names the note, and the next sync tries again
+- Search finds notes in all folders from inside a folder too, and every match names its folder ([8388d2e](https://github.com/inventory69/simple-notes-desktop/commit/8388d2e1571edbb011d1ca9e0131ec7b95390ec6))
+  - Reported in [#16](https://github.com/inventory69/simple-notes-desktop/issues/16)
+- AppImage: Chinese, Japanese and Korean can be typed with fcitx5 and IBus on X11 too ([6854c89](https://github.com/inventory69/simple-notes-desktop/commit/6854c8952ff808398aeb1eb6606d10dbdb138955))
+  - Reported in [#13](https://github.com/inventory69/simple-notes-desktop/issues/13)
+- Image links that a note only shows as an example in code are left alone ([a736501](https://github.com/inventory69/simple-notes-desktop/commit/a736501db6b996b1dacc0057cc5fe9bfcdd8b3e5), [fed3d9f](https://github.com/inventory69/simple-notes-desktop/commit/fed3d9f23c55917d2c6bce5405c8b6d70c3c25e2), [4577ef3](https://github.com/inventory69/simple-notes-desktop/commit/4577ef33d5733e3faf69d2a669863cecc1c43dcc))
+  - They no longer count as missing images when encryption is turned on, no longer get in the way when you change the size of a picture, and stay text when you copy the note
+
 ## [0.18.0] - 2026-12-23
 
 ### Added
