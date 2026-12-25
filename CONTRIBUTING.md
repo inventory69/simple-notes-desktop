@@ -74,9 +74,10 @@ For detailed build instructions, see [BUILDING.md](BUILDING.md).
 
 ### CSS
 
-- Use CSS custom properties (variables)
-- Follow BEM-like naming for classes
-- Mobile-first approach
+- Each theme only sets the `--color-*` variables, all other tones are mixed from them. Use the
+  variables, no fixed colors
+- Plain class names with hyphens (`.note-title`)
+- One breakpoint at 720 px for narrow windows, the same width as in `src/utils/narrow.js`
 
 ## Commit Messages
 
@@ -128,7 +129,9 @@ chore: bump version to 0.5.0
 ### Before Submitting
 
 - [ ] Test your changes locally
-- [ ] Run `pnpm test` to ensure tests pass
+- [ ] Run `pnpm quality` (Biome, `cargo fmt`, Clippy)
+- [ ] Run `pnpm test` and, in `src-tauri/`, `cargo test --lib`
+- [ ] For changes to the sync, add a scenario to `src-tauri/src/sync_tests.rs`
 - [ ] Update documentation if needed
 - [ ] Add tests for new features
 

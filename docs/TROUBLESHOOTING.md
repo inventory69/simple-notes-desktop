@@ -50,6 +50,12 @@ With **Minimize to system tray** the app keeps running. Click its icon in the tr
 2. **"No suitable fusermount binary found":** install `fuse3` with your package manager, or start it with `--appimage-extract-and-run`.
 3. **Ubuntu 22.04, Debian 12 or newer?** Older systems are too old for it.
 
+## Typing Chinese, Japanese or Korean does not work on Linux
+
+1. **AppImage on X11?** Up to v0.18.0 it lacks the modules for fcitx and IBus. Install a newer version, the `.deb`, the `.rpm` or the AUR package.
+2. **Any other package?** The app needs the GTK 3 module of your input method. On Debian and Ubuntu that is `fcitx5-frontend-gtk3` or `ibus-gtk3`.
+3. **Start the app again** after installing it.
+
 ## Scrolling is slow on Linux
 
 The app draws without the graphics card, because WebKitGTK shows an empty window on some systems otherwise. To try it with the graphics card:

@@ -8,7 +8,7 @@ Binary package for Simple Notes Desktop from official GitHub releases.
 
 ```bash
 yay -S simple-notes-desktop-bin
-# oder
+# or
 paru -S simple-notes-desktop-bin
 ```
 
@@ -20,28 +20,9 @@ cd simple-notes-desktop-bin
 makepkg -si
 ```
 
-## AppImage Alternative
+## Without the AUR
 
-If you prefer not to use AUR, download the AppImage:
-
-```bash
-# Download from releases
-wget https://github.com/inventory69/simple-notes-desktop/releases/download/v0.1.0/simple-notes-desktop_0.1.0_amd64.AppImage
-
-# Make executable
-chmod +x simple-notes-desktop_0.1.0_amd64.AppImage
-
-# Run (requires fuse2)
-sudo pacman -S fuse2
-./simple-notes-desktop_0.1.0_amd64.AppImage
-
-# Optional: Install AppImageLauncher for desktop integration
-yay -S appimagelauncher
-```
-
-## Building from Source
-
-See [BUILDING.md](https://github.com/inventory69/simple-notes-desktop/blob/main/BUILDING.md)
+The AppImage and building from source are described in [ARCH_INSTALL.md](https://github.com/inventory69/simple-notes-desktop/blob/main/docs/ARCH_INSTALL.md).
 
 ## Links
 
