@@ -110,6 +110,8 @@ describe('Ungespeichertes beim Laden', () => {
 
 describe('Bildgröße in der Vorschau', () => {
   const real = '![r](.assets/x.webp)';
+  // Fehlt es, scheitert die Vorschau im Hintergrund: Alle Tests bestehen, der Lauf trotzdem nicht.
+  vi.stubGlobal('__TAURI_INTERNALS__', { convertFileSrc: (name) => name });
 
   /** Ändert die Größe des n-ten Bildes der Vorschau und gibt den neuen Text zurück. */
   const resize = (content, n = 0) => {
