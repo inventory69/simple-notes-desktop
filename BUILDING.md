@@ -13,10 +13,13 @@ Diese Anleitung beschreibt, wie du Simple Notes Desktop lokal oder automatisiert
 ```bash
 sudo apt-get install -y \
   libwebkit2gtk-4.1-dev \
-  libappindicator3-dev \
+  libayatana-appindicator3-dev \
   librsvg2-dev \
   patchelf \
   libfuse2
+
+# Nur zum Weitergeben des AppImage: Eingabe für Chinesisch, Japanisch und Koreanisch, siehe „AppImage"
+sudo apt-get install -y ibus-gtk3 fcitx5-frontend-gtk3
 ```
 
 ### Linux (Arch)
@@ -66,18 +69,17 @@ Das erstellt alle verfügbaren Pakete für deine Plattform:
 
 | Plattform | Ausgabe |
 |-----------|---------|
-| Linux | `.deb`, `.rpm` |
+| Linux | `.deb`, `.rpm`, `.AppImage` |
 | Windows | `.msi`, `.exe` |
 
 Die Dateien findest du unter:
 ```
 src-tauri/target/release/bundle/
-├── deb/
-│   └── Simple Notes Desktop_0.1.0_amd64.deb
-├── rpm/
-│   └── Simple Notes Desktop-0.1.0-1.x86_64.rpm
-└── msi/ / nsis/
-    └── Simple Notes Desktop_0.1.0_x64-setup.exe
+├── deb/       Simple Notes Desktop_<Version>_amd64.deb
+├── rpm/       Simple Notes Desktop-<Version>-1.x86_64.rpm
+├── appimage/  Simple Notes Desktop_<Version>_amd64.AppImage
+├── msi/       Simple Notes Desktop_<Version>_x64_en-US.msi
+└── nsis/      Simple Notes Desktop_<Version>_x64-setup.exe
 ```
 
 ### Raw Build (ohne Wrapper)
@@ -128,34 +130,22 @@ Alle Abhängigkeiten werden automatisch durch den Package Manager aufgelöst.
 
 `src-tauri/appimage/xdg-open` liegt im AppImage vor dem echten `xdg-open`, damit Browser und Kalender nicht die Bibliotheken des AppImage laden.
 
+Das AppImage benutzt nur die GTK-Eingabemodule, die beim Bündeln auf dem Rechner installiert sind. Ohne `ibus-gtk3` und `fcitx5-frontend-gtk3` lässt sich darin kein Chinesisch, Japanisch oder Koreanisch tippen.
+
 ---
 
 ## Automatisierter Build (GitHub Actions)
 
-### Manueller Workflow-Trigger
+Ein Tag `v*` startet Prüfungen, Tests und Build für Linux und Windows. Danach liegt ein Release-Entwurf mit allen Dateien auf GitHub.
 
-1. Gehe zu **Actions** → **Build & Release**
-2. Klicke **Run workflow**
-3. Optional: "Create release" aktivieren
-
-### Release erstellen
-
-```bash
-# Tag erstellen und pushen
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-Dies startet automatisch:
-1. Build für Linux und Windows
-2. Erstellt einen Release-Draft mit allen Artifacts
+⚠️ **Nicht von Hand starten** (**Run workflow**), solange die Version schon veröffentlicht ist: Der Schalter „Create a draft release" hat keine Wirkung, der Build legt den Release zur aktuellen Version immer an oder ändert ihn.
 
 ### Workflow-Features
 
 - **Multi-Platform:** Baut für Linux (DEB, RPM, AppImage) und Windows (MSI, EXE)
 - **Caching:** pnpm store und Rust target werden gecached
-- **Auto-Release:** Bei Tags wird automatisch ein Release-Draft erstellt
-- **Artifact-Upload:** Bei manuellen Runs werden Artifacts 7 Tage gespeichert
+- **Artifact-Upload:** Die Dateien jedes Laufs bleiben 14 Tage gespeichert
+- **Herkunftsnachweis:** Bei Tags signiert GitHub, dass die Dateien aus diesem Build stammen
 
 ---
 
@@ -175,14 +165,16 @@ Lade den [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge
 
 Die Version steht in fünf Dateien, `pnpm bump <Version>` ändert sie überall.
 
-Bei einem Release:
+Bei einem Release vorher den Abschnitt in `CHANGELOG.md` und die Kurzfassung in `changelog-short.txt` schreiben, dann:
 ```bash
-pnpm bump 0.2.0
+pnpm bump X.Y.Z
 git add -A
-git commit -m "chore: bump version to 0.2.0"
-git tag v0.2.0
-git push && git push --tags
+git commit -m "release: bump version to X.Y.Z"
+git tag vX.Y.Z
+git push origin main vX.Y.Z
 ```
+
+Ist der Entwurf veröffentlicht, folgt das AUR-Paket: `pnpm update-aur-sha X.Y.Z`, dann `aur/upload-aur.sh`.
 
 ---
 
