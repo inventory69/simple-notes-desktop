@@ -238,6 +238,35 @@ mod tests {
         }
     }
 
+    /// Dieselben Fälle wie `ImagesOutsideCodeTest.kt` auf Android und `imageAltTokens.test.js`.
+    #[test]
+    fn test_extract_shown_asset_names_shared_cases() {
+        for (text, shown) in [
+            ("![](.assets/a.png)", "a.png"),
+            ("`![](.assets/a.png)`", ""),
+            ("Type `1. ![](.assets/a.png)` here", ""),
+            ("``![](.assets/a.png)``", ""),
+            ("`![](.assets/a.png)` and ![](.assets/b.png)", "b.png"),
+            ("![](.assets/a.png) and `code`", "a.png"),
+            ("one ` tick ![](.assets/a.png)", "a.png"),
+            ("a ` tick\n![](.assets/a.png)\nb ` tick", "a.png"),
+            ("```\n![](.assets/a.png)\n```\n![](.assets/b.png)", "b.png"),
+            (
+                "  ```md\n![](.assets/a.png)\n  ```\n![](.assets/b.png)",
+                "b.png",
+            ),
+            ("![](.assets/a.png)\n```\n![](.assets/b.png)", "a.png"),
+            (
+                "```\r\n![](.assets/a.png)\r\n```\r\n![](.assets/b.png)",
+                "b.png",
+            ),
+            ("~~~\n![](.assets/a.png)\n~~~", "a.png"),
+        ] {
+            let names: Vec<_> = extract_shown_asset_names(text).into_iter().collect();
+            assert_eq!(names.join(" "), shown, "{text:?}");
+        }
+    }
+
     #[test]
     fn test_extract_all_referenced_across_notes() {
         let mut n1 = Note::new("A".to_string(), "tauri-x".to_string());
