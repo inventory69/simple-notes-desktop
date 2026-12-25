@@ -30,7 +30,7 @@ import {
 import { errorText } from '../utils/errorText.js';
 import { pickFolder } from '../utils/folderMenu.js';
 import { icon } from '../utils/icons.js';
-import { computeImageRewrite, parseImageAlt } from '../utils/imageAltTokens.js';
+import { computeImageRewrite, IMAGE_REGEX, parseImageAlt } from '../utils/imageAltTokens.js';
 import { markdownHighlightExtensions } from '../utils/markdownHighlight.js';
 import { tolerantTables } from '../utils/markdownTable.js';
 import {
@@ -148,10 +148,11 @@ const sameContent = (a, b) => {
   return JSON.stringify(key(a)) === JSON.stringify(key(b));
 };
 
-/** Ordinal counter for `.md-img` renders, reset per `updatePreview()` call — see the `ponytail:`
- *  note in imageAltTokens.js: it drifts from IMAGE_REGEX's raw-match count inside code fences,
- *  matching a latent bug Android has too. */
-let previewImgOrdinal = 0;
+/** IMAGE_REGEX matches seen so far, reset per `updatePreview()` call. Counted while walking the
+ *  tokens and not while rendering: links in code render no image, but computeImageRewrite() counts
+ *  them in the raw text. */
+let previewImageLinks = 0;
+const HOLDS_IMAGE_LINKS = new Set(['image', 'code', 'codespan', 'html']);
 
 /** Own Marked instance (not the global `marked.use()`) so NotesList.renderPreviewLine, which
  *  imports the default export, stays untouched. Renders `.assets/<name>` images without a
@@ -159,12 +160,16 @@ let previewImgOrdinal = 0;
  *  strip it; `src` is set after sanitizing instead (see updatePreview()). External image URLs
  *  fall through to the default renderer (`return false`). */
 const previewMarked = new Marked(tolerantTables).use({
+  walkTokens(token) {
+    if (!HOLDS_IMAGE_LINKS.has(token.type)) return;
+    token.ordinal = previewImageLinks;
+    previewImageLinks += [...token.raw.matchAll(IMAGE_REGEX)].length;
+  },
   renderer: {
-    image({ href, text }) {
+    image({ href, text, ordinal }) {
       const name = assetNameFrom(href);
       if (!name) return false;
       const { cleanAlt, sizePercent, align } = parseImageAlt(text || '');
-      const ordinal = previewImgOrdinal++;
       const sizeFactor = sizePercent / 100;
       const style =
         align === 'inline'
@@ -501,7 +506,7 @@ export class NoteEditor {
    *  Images load natively through the `snasset:` custom protocol (parallel, cached by the
    *  webview) after the sanitized HTML is in the DOM; see previewMarked's image renderer. */
   updatePreview() {
-    previewImgOrdinal = 0;
+    previewImageLinks = 0;
     const html = previewMarked.parse(this.currentNote?.content ?? '');
     // Bilder laden erst nach dem Einsetzen: bis dahin die Höhe halten, sonst springt die Ansicht
     this.previewDiv.style.minHeight = `${this.previewDiv.offsetHeight}px`;

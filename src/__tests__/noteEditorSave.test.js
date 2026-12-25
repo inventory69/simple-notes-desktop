@@ -107,3 +107,50 @@ describe('Ungespeichertes beim Laden', () => {
     expect(noteService.saveNote).not.toHaveBeenCalled();
   });
 });
+
+describe('Bildgröße in der Vorschau', () => {
+  const real = '![r](.assets/x.webp)';
+
+  /** Ändert die Größe des n-ten Bildes der Vorschau und gibt den neuen Text zurück. */
+  const resize = (content, n = 0) => {
+    let text = content;
+    const editor = Object.assign(editorWith({ id: 'n', content }), {
+      previewDiv: document.createElement('div'),
+      _assetDataUrls: new Map(),
+      _warmingAssets: new Set(),
+      _warmAssetDataUrls: () => {},
+      editorView: {
+        state: { doc: { toString: () => text } },
+        dispatch: ({ changes: { from, to, insert } }) => {
+          text = text.slice(0, from) + insert + text.slice(to);
+        },
+      },
+    });
+    editor.updatePreview();
+    const img = editor.previewDiv.querySelectorAll('.md-img')[n];
+    const { asset: assetName, ordinal } = img.dataset;
+    editor._applyImageRewrite({ assetName, ordinal: Number(ordinal), sizePercent: 25, align: 'center', cleanAlt: 'r' });
+    return text;
+  };
+
+  // Alle mit demselben Dateinamen: Verzählt es sich, ändert sich das Beispiel statt des Bildes.
+  it.each([
+    ['backticks', `\`1. ${real}\` `],
+    ['double backticks', `\`\` ${real} \`\` `],
+    ['a fenced block', `\`\`\`\n${real}\n${real}\n\`\`\`\n`],
+    ['a tilde block', `~~~\n${real}\n~~~\n`],
+    ['an indented block', `text\n\n    ${real}\n\n`],
+    ['a list with code', `- a \`${real}\`\n- b\n\n  \`\`\`\n  ${real}\n  \`\`\`\n\n`],
+    ['a quote with code', `> \`${real}\`\n\n`],
+    ['a table with code', `| a | b |\n| --- | --- |\n| \`${real}\` | c |\n\n`],
+    ['an HTML comment', `<!-- ${real} -->\n\n`],
+    ['an image from the web', '![w](https://example.com/w.png) '],
+  ])('changes the image and not the example in %s', (_name, before) => {
+    expect(resize(`${before}${real}`)).toBe(`${before}![r|25%](.assets/x.webp)`);
+  });
+
+  it('counts images before and after code', () => {
+    const text = `${real} \`${real}\` **${real}** ${real}`;
+    expect(resize(text, 1)).toBe(`${real} \`${real}\` **![r|25%](.assets/x.webp)** ${real}`);
+  });
+});
