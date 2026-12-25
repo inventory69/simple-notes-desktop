@@ -213,7 +213,7 @@ pub async fn check(
     });
     notes.extend(source.notes.into_iter().map(|(_, note)| note));
     notes.retain(|n| {
-        let mut names = assets::extract_asset_names(&n.content).into_iter();
+        let mut names = assets::extract_shown_asset_names(&n.content).into_iter();
         names.any(|name| !source.images.contains_key(&name) && !assets::is_cached(app, &name))
     });
     if notes.is_empty() {

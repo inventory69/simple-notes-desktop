@@ -26,6 +26,28 @@ pub fn extract_asset_names(content: &str) -> HashSet<String> {
         .collect()
 }
 
+/// Code innerhalb einer Zeile. Das `+` lässt auch doppelte Backticks als Rand gelten.
+static INLINE_CODE_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`[^`\n]+`").expect("inline code regex is valid"));
+
+/// Wie [`extract_asset_names`], aber ohne Links in Code: Die zeigen kein Bild, es kann also auch
+/// keins fehlen. Gleiche Regel wie Android. Nur für diese Frage: Beim Aufräumen, Hoch- und
+/// Herunterladen zählt jeder Link, dort könnte einer zu wenig ein echtes Bild löschen.
+pub fn extract_shown_asset_names(content: &str) -> HashSet<String> {
+    let mut in_block = false;
+    let mut names = HashSet::new();
+    for line in content.lines() {
+        if line.trim_start().starts_with("```") {
+            in_block = !in_block;
+        } else if !in_block {
+            names.extend(extract_asset_names(
+                &INLINE_CODE_REGEX.replace_all(line, " "),
+            ));
+        }
+    }
+    names
+}
+
 /// Extrahiert alle Referenzen über den gesamten Notiz-Bestand (inkl. Trash/Archiv —
 /// eine getrashte Notiz referenziert ihr Bild weiterhin, GC darf es nicht löschen).
 pub fn extract_all_referenced(notes: &[Note]) -> HashSet<String> {
@@ -191,6 +213,29 @@ mod tests {
     #[test]
     fn test_extract_asset_names_no_match_on_empty() {
         assert!(extract_asset_names("plain text, no images").is_empty());
+    }
+
+    #[test]
+    fn test_extract_shown_asset_names_skips_code() {
+        let link = "![](.assets/x.jpg)";
+        for code in [
+            format!("`1. {link}`"),
+            format!("`` {link} ``"),
+            format!("```\n{link}\n```"),
+            format!("  ```md\n  {link}\n  ```"),
+            format!("```\n{link}"),
+        ] {
+            assert!(extract_shown_asset_names(&code).is_empty(), "{code}");
+            assert_eq!(extract_asset_names(&code).len(), 1, "{code}");
+        }
+        for shown in [
+            format!("`a` {link} `b`"),
+            format!("a ` b\n{link}\nc ` d"),
+            format!("```\ncode\n```\n{link}"),
+            "![`a`](.assets/x.jpg)".to_string(),
+        ] {
+            assert_eq!(extract_shown_asset_names(&shown).len(), 1, "{shown}");
+        }
     }
 
     #[test]

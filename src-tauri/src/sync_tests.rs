@@ -4312,6 +4312,23 @@ async fn unreadable_files_are_named_before_turning_on() {
     }
 }
 
+/// Eine Anleitung mit `![](.assets/x.jpg)` als Beispiel vermisst kein Bild.
+#[tokio::test]
+async fn an_image_link_in_code_is_not_a_missing_image() {
+    let (_server, a, id) = plain_desktop().await;
+    let example = "Type `1. ![](.assets/x.jpg)`:\n```\n![](.assets/y.jpg)\n```";
+    a.edit(&id, example).await;
+    a.sync().await;
+    let check = || e2ee_migration::check(&a.client, a.app.handle(), Confirmed::default());
+    check().await.unwrap();
+
+    a.edit(&id, &format!("{example}\n![x](.assets/{IMAGE})"))
+        .await;
+    a.sync().await;
+    let error = check().await.unwrap_err();
+    assert!(matches!(error, AppError::E2eeImagesMissing(_)), "{error}");
+}
+
 #[tokio::test]
 async fn a_missing_image_is_named_before_turning_on() {
     let (server, a, id) = plain_desktop().await;
