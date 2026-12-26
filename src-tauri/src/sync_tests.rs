@@ -38,7 +38,7 @@ enum Cut {
 
 /// GET/PUT/DELETE/MKCOL/PROPFIND wie Apache und Nextcloud: 404 für Fehlendes, 409 ohne
 /// Elternordner, 412 bei falschem `If-Match` oder `If-None-Match: *` auf Vorhandenes. Pfade sind die kodierten Request-Pfade, Ordner enden
-/// auf `/`.
+/// auf `/`. Ein Ordner ist auch ohne `/` am Ende gemeint, und GET listet ihn, beides wie hacdias/webdav.
 #[derive(Default)]
 struct Dav {
     files: BTreeMap<String, (Vec<u8>, String)>,
@@ -88,6 +88,12 @@ impl Dav {
         let etag = format!("\"e{}\"", self.etag_counter);
         self.files.insert(path.to_string(), (body, etag.clone()));
         etag
+    }
+
+    /// Der Ordner unter diesem Pfad, mit oder ohne `/` am Ende.
+    fn dir_at(&self, path: &str) -> Option<String> {
+        let dir = format!("{}/", path.trim_end_matches('/'));
+        self.dirs.contains(&dir).then_some(dir)
     }
 
     /// Der Pfad, wie er hier schon heißt.
@@ -196,7 +202,7 @@ impl Respond for FakeDav {
                         let found = ResponseTemplate::new(200).set_body_bytes(body.clone());
                         with_etag(found, etag, &dav)
                     }
-                    None => ResponseTemplate::new(404),
+                    None => dav.propfind(&dav.dir_at(path).unwrap_or_default()),
                 }
             }
             "PUT" => {
@@ -219,7 +225,7 @@ impl Respond for FakeDav {
                 if current.is_some() && req.headers.contains_key("If-None-Match") {
                     return ResponseTemplate::new(412);
                 }
-                if !dav.dirs.contains(&parent_of(path)) {
+                if dav.dir_at(path).is_some() || !dav.dirs.contains(&parent_of(path)) {
                     return ResponseTemplate::new(409);
                 }
                 let code = if current.is_some() { 204 } else { 201 };
@@ -228,12 +234,12 @@ impl Respond for FakeDav {
             }
             "DELETE" => {
                 let was_file = dav.files.remove(path).is_some();
-                let was_dir = path != "/" && dav.dirs.contains(path);
-                if was_dir {
-                    dav.files.retain(|p, _| !p.starts_with(path));
-                    dav.dirs.retain(|p| !p.starts_with(path));
+                let dir = dav.dir_at(path).filter(|d| d != "/");
+                if let Some(dir) = &dir {
+                    dav.files.retain(|p, _| !p.starts_with(dir));
+                    dav.dirs.retain(|p| !p.starts_with(dir));
                 }
-                ResponseTemplate::new(if was_file || was_dir { 204 } else { 404 })
+                ResponseTemplate::new(if was_file || dir.is_some() { 204 } else { 404 })
             }
             "MKCOL" => {
                 if dav.dirs.contains(path) {
@@ -8873,6 +8879,303 @@ async fn an_image_that_is_not_proven_to_be_cut_off_stays() {
             assert_eq!(body_of(&server, &path), body, "{case}");
             // Auch ein beschädigtes eigenes Bild wird nicht verworfen, ohne dass ein heiles da ist.
             assert!(image_of(&a, &name).is_some(), "{case}");
+        }
+    }
+}
+
+// ── Markdown-Kopien ──────────────────────────────────────────────────────────
+
+/// Titel und wie die Datei auf dem Server heißt. Dieselben Titel wie in den Tests der Android-App
+/// (simple-notes-sync#211).
+const TITLES: [(&str, &str); 11] = [
+    ("#test", "#test.md"),
+    ("#", "#.md"),
+    ("abc #1", "abc #1.md"),
+    ("50%41", "50%41.md"),
+    ("100%", "100%.md"),
+    ("a%2Fb", "a%2Fb.md"),
+    ("%2e%2e%2fnotes#x", "%2e%2e%2fnotes#x.md"),
+    ("a+b", "a+b.md"),
+    ("Foo (1)", "Foo (1).md"),
+    ("Müller", "Müller.md"),
+    ("a\tb", "a b.md"),
+];
+
+impl Server {
+    /// Schreibende Anfragen an die Markdown-Kopien seit dem letzten Aufruf, mit den Namen, die auf dem
+    /// Server ankommen.
+    fn take_mirror_writes(&self) -> Vec<String> {
+        let mut writes = self.take_writes();
+        writes.retain(|w| !w.contains(" /notes/"));
+        let decode = |w: &String| urlencoding::decode(w).unwrap().into_owned();
+        writes.iter().map(decode).collect()
+    }
+
+    /// Die Markdown-Kopien und Ordner, mit den Namen, die sie auf dem Server haben.
+    fn mirrors(&self) -> BTreeSet<String> {
+        let (dirs, files) = self.contents();
+        let paths = dirs.into_iter().chain(files.into_keys());
+        paths
+            .filter(|p| p.starts_with("/notes-md/"))
+            .map(|p| urlencoding::decode(&p).unwrap().into_owned())
+            .collect()
+    }
+}
+
+impl Device {
+    async fn rename(&self, id: &str, title: &str) {
+        let mut note = self.get(id);
+        note.title = title.to_string();
+        tick();
+        crate::save_note(note, self.handle()).await.unwrap();
+    }
+}
+
+/// Ein Gerät mit Markdown-Export, einer Notiz „Note" und dem Ordner „job" mit der Notiz „Other".
+async fn mirroring_desktop() -> (Server, Device, String) {
+    let (server, a, id) = plain_desktop().await;
+    a.set_setting("markdown_export", true);
+    a.create_folder("job", false).await;
+    a.write("Other", Some("job")).await;
+    a.edit(&id, "mirrored").await;
+    a.sync().await;
+    assert_eq!(
+        server.mirrors(),
+        paths(["/notes-md/", "/notes-md/Note.md", "/notes-md/job/", OTHER])
+    );
+    server.take_writes();
+    (server, a, id)
+}
+
+const OTHER: &str = "/notes-md/job/Other.md";
+
+fn paths<const N: usize>(paths: [&str; N]) -> BTreeSet<String> {
+    paths.map(str::to_string).into()
+}
+
+#[tokio::test]
+async fn a_markdown_copy_has_the_name_of_its_note_whatever_the_title() {
+    for folder in [None, Some("job")] {
+        let (server, a, _) = mirroring_desktop().await;
+        let before = server.mirrors();
+        let dir = folder.map_or("/notes-md/".to_string(), |f| format!("/notes-md/{f}/"));
+        for (title, name) in TITLES {
+            let case = format!("{title:?} in {folder:?}");
+            let copy = format!("{dir}{name}");
+            let plain = format!("{dir}Plain.md");
+
+            let id = a.write(title, folder).await;
+            assert!(a.sync().await.error().is_none(), "{case}");
+            assert_eq!(
+                server.take_mirror_writes(),
+                [format!("PUT {copy}")],
+                "{case}"
+            );
+
+            a.rename(&id, "Plain").await;
+            assert!(a.sync().await.error().is_none(), "{case}");
+            let renamed = [format!("DELETE {copy}"), format!("PUT {plain}")];
+            assert_eq!(server.take_mirror_writes(), renamed, "{case}");
+
+            a.rename(&id, title).await;
+            assert!(a.sync().await.error().is_none(), "{case}");
+            let renamed = [format!("DELETE {plain}"), format!("PUT {copy}")];
+            assert_eq!(server.take_mirror_writes(), renamed, "{case}");
+
+            a.trash(&id).await;
+            assert!(a.sync().await.error().is_none(), "{case}");
+            assert_eq!(
+                server.take_mirror_writes(),
+                [format!("DELETE {copy}")],
+                "{case}"
+            );
+
+            // „Markdown-Export einschalten" lädt auch den Papierkorb neu hoch.
+            crate::backfill_markdown(a.handle()).await.unwrap();
+            assert!(a.sync().await.error().is_none(), "{case}");
+            let writes = server.take_mirror_writes();
+            assert!(
+                !writes.iter().any(|w| w.starts_with("DELETE")),
+                "{case}: {writes:?}"
+            );
+
+            a.purge(&id).await;
+            assert!(a.sync().await.error().is_none(), "{case}");
+            assert_eq!(server.take_mirror_writes(), [""; 0], "{case}");
+            assert_eq!(server.mirrors(), before, "{case}");
+        }
+    }
+}
+
+/// Der Ordner heißt wie der Anfang des Titels oder wie die Datei der Notiz.
+#[tokio::test]
+async fn a_folder_named_like_a_markdown_copy_survives() {
+    for (title, folder) in [("job#1", "job"), ("foo", "foo.md")] {
+        for rename in [false, true] {
+            let case = format!("{title} next to {folder}, rename: {rename}");
+            let (server, a, _) = mirroring_desktop().await;
+            a.create_folder(folder, false).await;
+            a.write("Inside", Some(folder)).await;
+            let id = a.write(title, None).await;
+            a.sync().await;
+            match rename {
+                true => a.rename(&id, "Plain").await,
+                false => a.trash(&id).await,
+            }
+            assert!(a.sync().await.error().is_none(), "{case}");
+            assert_eq!(a.get(&id).sync_status, SyncStatus::Synced, "{case}");
+            let mirrors = server.mirrors();
+            for path in [OTHER, &format!("/notes-md/{folder}/Inside.md")] {
+                assert!(mirrors.contains(path), "{case}: {mirrors:?}");
+            }
+            assert!(!mirrors.contains("/notes-md/job#1.md"), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_markdown_copy_of_another_note_with_the_same_title_stays() {
+    for rename in [false, true] {
+        let (server, a, _) = mirroring_desktop().await;
+        let first = a.write("Same", None).await;
+        a.sync().await;
+        let second = a.write("Same", None).await;
+        a.sync().await;
+        let copy = body_of(&server, "/notes-md/Same.md");
+        assert!(String::from_utf8_lossy(&copy).contains(&second));
+        match rename {
+            true => a.rename(&first, "Plain").await,
+            false => a.trash(&first).await,
+        }
+        a.sync().await;
+        assert_eq!(body_of(&server, "/notes-md/Same.md"), copy, "{rename}");
+        // Die eigene geht weg.
+        a.trash(&second).await;
+        a.sync().await;
+        assert!(!server.mirrors().contains("/notes-md/Same.md"), "{rename}");
+    }
+}
+
+/// `None`: Die Verbindung bricht ab.
+const PASSING: [Option<u16>; 7] = [
+    None,
+    Some(401),
+    Some(408),
+    Some(423),
+    Some(429),
+    Some(500),
+    Some(503),
+];
+const LASTING: [u16; 5] = [400, 403, 404, 414, 501];
+const COPY: &str = "/notes-md/Note.md";
+
+fn break_request(server: &Server, request: &str, code: Option<u16>) {
+    match code {
+        Some(code) => server.fail(request, code),
+        None => drop(server.dav().lost.insert(request.to_string(), None)),
+    }
+}
+
+#[tokio::test]
+async fn removing_a_markdown_copy_is_repeated_while_the_error_can_pass() {
+    for method in ["GET", "DELETE"] {
+        for code in PASSING {
+            let case = format!("{method} {code:?}");
+            let (server, a, id) = mirroring_desktop().await;
+            break_request(&server, &format!("{method} {COPY}"), code);
+            a.trash(&id).await;
+            assert!(a.sync().await.error().is_some(), "{case}");
+            assert_eq!(a.get(&id).sync_status, SyncStatus::Pending, "{case}");
+            server.recover();
+            assert!(a.sync().await.error().is_none(), "{case}");
+            assert_eq!(a.get(&id).sync_status, SyncStatus::Synced, "{case}");
+            assert!(!server.mirrors().contains(COPY), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_markdown_copy_the_server_never_gives_up_does_not_hold_the_note() {
+    for method in ["GET", "DELETE"] {
+        for code in LASTING {
+            let case = format!("{method} {code}");
+            let (server, a, id) = mirroring_desktop().await;
+            break_request(&server, &format!("{method} {COPY}"), Some(code));
+            a.trash(&id).await;
+            assert!(a.sync().await.error().is_none(), "{case}");
+            assert_eq!(a.get(&id).sync_status, SyncStatus::Synced, "{case}");
+            assert!(server.mirrors().contains(COPY), "{case}");
+        }
+    }
+}
+
+/// Ist `<titel>.md` schon vergeben, hängt die Android-App die ersten 8 Zeichen der ID an den Namen.
+#[tokio::test]
+async fn a_markdown_copy_the_phone_named_with_the_short_id_goes_too() {
+    for (title, name) in [("Note", "Note"), ("a\tb#", "a%20b%23")] {
+        for rename in [false, true] {
+            for foreign in [false, true] {
+                let case = format!("{title:?}, rename: {rename}, foreign: {foreign}");
+                let (server, a, id) = mirroring_desktop().await;
+                a.rename(&id, title).await;
+                a.sync().await;
+                let mut owner = a.get(&id);
+                if foreign {
+                    owner.id = uuid::Uuid::new_v4().to_string();
+                }
+                let copy = format!("/notes-md/{name}_{}.md", &id[..8]);
+                let text = crate::markdown::generate_markdown(&owner);
+                server.dav().put(&copy, text.into_bytes());
+                // Der eine Name darf den anderen nicht aufhalten. Beim Umbenennen gibt es nur diesen Versuch.
+                server.fail(&format!("GET /notes-md/{name}.md"), 500);
+                match rename {
+                    true => a.rename(&id, "Plain").await,
+                    false => a.trash(&id).await,
+                }
+                a.sync().await;
+                assert_eq!(server.dav().files.contains_key(&copy), foreign, "{case}");
+                server.recover();
+                assert!(a.sync().await.error().is_none(), "{case}");
+                assert_eq!(a.get(&id).sync_status, SyncStatus::Synced, "{case}");
+                assert_eq!(server.dav().files.contains_key(&copy), foreign, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn removing_the_copy_with_the_short_id_is_repeated_too() {
+    let (server, a, id) = mirroring_desktop().await;
+    let copy = format!("/notes-md/Note_{}.md", &id[..8]);
+    let text = body_of(&server, COPY);
+    server.dav().put(&copy, text);
+    server.fail(&format!("GET {copy}"), 503);
+    a.trash(&id).await;
+    assert!(a.sync().await.error().is_some());
+    assert_eq!(a.get(&id).sync_status, SyncStatus::Pending);
+    server.recover();
+    assert!(a.sync().await.error().is_none());
+    assert!(!server.dav().files.contains_key(&copy));
+}
+
+/// Danach kennt niemand mehr den alten Titel. Eine alte Datei zu viel ist besser als eine hängende Notiz.
+#[tokio::test]
+async fn renaming_tries_once_to_remove_the_old_markdown_copy() {
+    for method in ["GET", "DELETE"] {
+        for code in PASSING.into_iter().chain(LASTING.map(Some)) {
+            // Hier ist die Datei weg, nur die Antwort fehlt.
+            if (method, code) == ("DELETE", None) {
+                continue;
+            }
+            let case = format!("{method} {code:?}");
+            let (server, a, id) = mirroring_desktop().await;
+            break_request(&server, &format!("{method} {COPY}"), code);
+            a.rename(&id, "Plain").await;
+            assert!(a.sync().await.error().is_none(), "{case}");
+            assert_eq!(a.get(&id).sync_status, SyncStatus::Synced, "{case}");
+            let mirrors = server.mirrors();
+            assert!(mirrors.contains(COPY), "{case}");
+            assert!(mirrors.contains("/notes-md/Plain.md"), "{case}");
         }
     }
 }

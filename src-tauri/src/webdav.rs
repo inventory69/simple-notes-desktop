@@ -344,8 +344,12 @@ impl WebDavClient {
         }
     }
 
-    /// Markdown-URL einer Notiz: `{base}/{sync_folder}-md/{enc(folder)/}{title}.md`
+    /// Markdown-URL einer Notiz: `{base}/{sync_folder}-md/{enc(folder)/}{enc(title)}.md`
+    ///
+    /// Unkodiert beginnt bei `#` ein Fragment, das nie gesendet wird: aus `DELETE …/#test.md` wurde
+    /// `DELETE …/`, der ganze Ordner (simple-notes-sync#211).
     fn note_md_url(&self, folder: Option<&str>, safe_title: &str) -> String {
+        let safe_title = urlencoding::encode(safe_title);
         match folder {
             Some(f) => format!(
                 "{}/{}-md/{}/{}.md",
@@ -800,14 +804,10 @@ impl WebDavClient {
             // Titel-Diff: alte .md entfernen wenn der Titel sich geändert hat.
             if let Ok(existing) = self.get_note(&note.id, folder).await {
                 if existing.title != note.title {
-                    let old_safe = sanitize_filename(&existing.title, &note.id);
-                    let old_md_url = self.note_md_url(folder, &old_safe);
-                    let _ = self
-                        .client
-                        .delete(&old_md_url)
-                        .header("Authorization", &self.auth_header)
-                        .send()
-                        .await;
+                    // Nur ein Versuch: Nach dem PUT unten kennt niemand mehr den alten Titel.
+                    if let Err(e) = self.delete_markdown(note, &existing.title).await {
+                        eprintln!("[WebDAV] alte .md von {} bleibt liegen: {}", note.id, e);
+                    }
                 }
             }
         }
@@ -986,18 +986,61 @@ impl WebDavClient {
         }
     }
 
+    /// Löscht die Markdown-Kopien, die `note` unter `title` hat. Die Android-App hängt die ersten 8 Zeichen
+    /// der ID an, wenn der Name schon vergeben ist, und räumt so eine Kopie nicht weg, wenn hier gelöscht wird.
+    async fn delete_markdown(&self, note: &Note, title: &str) -> Result<()> {
+        let name = sanitize_filename(title, &note.id);
+        let short_id: String = note.id.chars().take(8).collect();
+        let plain = self.delete_markdown_copy(note, &name).await;
+        let suffixed = self
+            .delete_markdown_copy(note, &format!("{name}_{short_id}"))
+            .await;
+        plain.and(suffixed)
+    }
+
+    /// Löscht `{name}.md`, aber nur, wenn die ID von `note` darin steht. Unter demselben Namen kann die Kopie
+    /// einer anderen Notiz liegen oder ein Ordner, etwa `foo.md`.
+    ///
+    /// `Err` heißt: später noch einmal. Alles andere ist erledigt, auch wenn die Datei liegen bleibt, sonst
+    /// hinge die Notiz an einem Namen, den der Server nie annimmt. Dieselbe Regel hat die Android-App.
+    async fn delete_markdown_copy(&self, note: &Note, name: &str) -> Result<()> {
+        let url = self.note_md_url(note.folder_name.as_deref(), name);
+        let mut found = self.markdown_request(Method::GET, &url).await?;
+        if !found.status().is_success() {
+            return Ok(());
+        }
+        // Die ID steht am Anfang, und unter dem Namen kann etwas Großes liegen.
+        let mut start = Vec::new();
+        while let Some(chunk) = found.chunk().await.map_err(network)? {
+            if push_capped(&mut start, &chunk) {
+                break;
+            }
+        }
+        if markdown::frontmatter_id(&String::from_utf8_lossy(&start)) == Some(note.id.as_str()) {
+            self.markdown_request(Method::DELETE, &url).await?;
+        }
+        Ok(())
+    }
+
+    /// `Err` nur bei Fehlern, die vorübergehen: Netz, 401, 408, 423 (gesperrt), 429 und 5xx. Ein 501 geht
+    /// nicht vorbei, der Server kann es dann einfach nicht.
+    async fn markdown_request(&self, method: Method, url: &str) -> Result<Response> {
+        let request = self.client.request(method.clone(), url);
+        let request = request.header("Authorization", &self.auth_header);
+        let response = request.send().await.map_err(network)?;
+        match response.status().as_u16() {
+            401 | 408 | 423 | 429 | 500 | 502..=599 => Err(AppError::WebDav(format!(
+                "{method} Markdown failed: {}",
+                response.status()
+            ))),
+            _ => Ok(response),
+        }
+    }
+
     async fn save_markdown(&self, note: &Note) -> Result<()> {
         // Getrashte Notizen haben keinen Markdown-Export (Android-Parität): .md löschen statt PUT.
         if note.trashed_at.is_some() {
-            let safe_title = sanitize_filename(&note.title, &note.id);
-            let md_url = self.note_md_url(note.folder_name.as_deref(), &safe_title);
-            let _ = self
-                .client
-                .delete(&md_url)
-                .header("Authorization", &self.auth_header)
-                .send()
-                .await;
-            return Ok(());
+            return self.delete_markdown(note, &note.title).await;
         }
 
         // Bild-Referenzen sind eine App-interne Konvention (`.assets/<name>`, von jeder App
@@ -2067,6 +2110,8 @@ fn sanitize_filename(title: &str, id: &str) -> String {
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            // Etwa ein Tab. Kodiert käme er wirklich in den Dateinamen.
+            _ if c.is_control() => ' ',
             _ => c,
         })
         .collect::<String>()
@@ -2127,6 +2172,8 @@ mod tests {
         assert_eq!(sanitize_filename("Test:Colon", id), "Test_Colon");
         assert_eq!(sanitize_filename("Multi<>Special", id), "Multi__Special");
         assert_eq!(sanitize_filename("  Trimmed  ", id), "Trimmed");
+        assert_eq!(sanitize_filename("a\tb\nc\u{7f}", id), "a b c");
+        assert_eq!(sanitize_filename("\t", id), "untitled-abcdef12");
         assert_eq!(sanitize_filename("", id), "untitled-abcdef12");
         assert_eq!(sanitize_filename("   ", id), "untitled-abcdef12");
     }
@@ -2207,14 +2254,14 @@ mod tests {
     fn test_note_md_url_root() {
         let c = make_client();
         let url = c.note_md_url(None, "My Note");
-        assert_eq!(url, "http://server/notes-md/My Note.md");
+        assert_eq!(url, "http://server/notes-md/My%20Note.md");
     }
 
     #[test]
     fn test_note_md_url_folder() {
         let c = make_client();
         let url = c.note_md_url(Some("Work"), "My Note");
-        assert_eq!(url, "http://server/notes-md/Work/My Note.md");
+        assert_eq!(url, "http://server/notes-md/Work/My%20Note.md");
     }
 
     #[test]

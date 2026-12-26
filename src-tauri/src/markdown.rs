@@ -87,6 +87,19 @@ pub fn generate_markdown(note: &Note) -> String {
     md
 }
 
+/// Die `id` aus dem Kopf einer Markdown-Kopie, `None` = keine Kopie einer Notiz. Der Rest der Datei wird
+/// nicht gelesen, dort ist `id:` Text des Nutzers.
+pub fn frontmatter_id(md: &str) -> Option<&str> {
+    let mut lines = md.lines().map(str::trim_end);
+    if lines.next() != Some("---") {
+        return None;
+    }
+    lines
+        .take_while(|line| *line != "---")
+        .find_map(|line| line.strip_prefix("id:"))
+        .map(str::trim)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +120,26 @@ mod tests {
         let iso = timestamp_to_iso(ts);
         assert!(!iso.contains("."));
         assert!(iso.ends_with("Z"));
+    }
+
+    #[test]
+    fn test_frontmatter_id() {
+        let note = Note::new("Title".to_string(), "tauri-abc".to_string());
+        assert_eq!(
+            frontmatter_id(&generate_markdown(&note)),
+            Some(note.id.as_str())
+        );
+        for (md, id) in [
+            ("---\nid: a1\n---\n", Some("a1")),
+            ("---\r\ntype: text\r\nid: a1\r\n---\r\n", Some("a1")),
+            ("---\nid: a1-longer\n---\n", Some("a1-longer")),
+            ("---\ntype: text\n---\nid: a1\n", None),
+            ("# Title\n\n---\nid: a1\n---\n", None),
+            ("id: a1\n", None),
+            ("", None),
+        ] {
+            assert_eq!(frontmatter_id(md), id, "{md:?}");
+        }
     }
 
     #[test]
