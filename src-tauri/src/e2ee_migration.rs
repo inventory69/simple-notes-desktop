@@ -573,7 +573,7 @@ fn make_plan(
         let same_folder =
             |d: &PendingDeletion| e2ee::same_folder(d.folder.as_deref(), file.folder.as_deref());
         // Gerade erst in einen nur lokalen Ordner geschoben: Diese Datei räumt die Warteschlange weg.
-        let leaving = local.get(&note.id).is_some_and(&private)
+        let leaving = local.get(&note.id).is_some_and(private)
             && queue.iter().any(|d| d.id == note.id && same_folder(d));
         // Hier endgültig gelöscht, dort aber inzwischen bearbeitet: Dann kommt sie mit, und der erste Sync
         // danach verschont sie wie sonst auch.
