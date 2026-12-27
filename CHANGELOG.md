@@ -7,13 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-27
+
 ### Fixed
 
 - With Markdown export on, a `#` in a note title can no longer delete the whole folder of Markdown files ([a821e9a](https://github.com/inventory69/simple-notes-desktop/commit/a821e9aeedcb8dd12b613244c86fe427382f99e5))
   - Renaming such a note or moving it to the trash hit the folder instead of the note's own file; the notes themselves were not affected
   - A Markdown file is now deleted only if it belongs to the note, and titles with `#` or `%` get the right file name
-  - Update all your devices, phones too: an older version of either app can still delete the folder
   - Thanks to [@philipp-volgger](https://github.com/philipp-volgger) for the report in [simple-notes-sync#211](https://github.com/inventory69/simple-notes-sync/issues/211)
+- Update all your devices: older versions of this app, and of the Android app before v2.28.0-beta6, can still delete that folder ([a821e9a](https://github.com/inventory69/simple-notes-desktop/commit/a821e9aeedcb8dd12b613244c86fe427382f99e5))
 - An upload that is cut off no longer turns into a conflict or a broken file ([87c05d3](https://github.com/inventory69/simple-notes-desktop/commit/87c05d33cfa38f04174b1438b4b36b5641e1f2bf), [bd4e997](https://github.com/inventory69/simple-notes-desktop/commit/bd4e9974f8921f84c9722f71839ddf2753eafa3a))
   - Some servers keep half of a file when the connection drops; the app now recognizes that rest as its own and uploads the file again
   - The lists of deleted notes and of folders, which all your devices share, are repaired as well
