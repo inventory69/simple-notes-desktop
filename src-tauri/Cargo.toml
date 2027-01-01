@@ -55,7 +55,7 @@ tauri = { version = "2", features = ["test"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
-glib = "0.18"
+glib = "0.20"
 
 # Windows-only: In-App-Updater (Linux-Nutzer aktualisieren via Paketmanager)
 [target.'cfg(target_os = "windows")'.dependencies]
