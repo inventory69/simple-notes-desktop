@@ -32,7 +32,7 @@ Everything Simple Notes Desktop does. What changed in which version is in the [c
 
 ## Sync
 
-- Works with WebDAV servers that accept a username and password (Basic authentication): Nextcloud, ownCloud, Nutstore, a NAS or the [Docker server](https://github.com/inventory69/simple-notes-sync/blob/main/server/README.md) from the Android repository.
+- Works with WebDAV servers that accept a username and password (Basic authentication): Nextcloud, ownCloud, Nutstore, a NAS or the [Docker server](https://github.com/notedav/notedav-android/blob/main/server/README.md) from the Android repository.
 - Syncs on start, a few seconds after a change and every five minutes. Your notes are always stored on this computer first, so nothing waits for the server.
 - Folders become subfolders on the server, pictures are synced too.
 - A note changed on two devices is not overwritten. You choose which version stays, with a side by side comparison.
@@ -41,7 +41,7 @@ Everything Simple Notes Desktop does. What changed in which version is in the [c
 - Optional Markdown copies of every note on the server, for reading in other programs. This app only writes them, changes made there come back through the Android app. Not available with encryption.
 - Offline mode, if you do not want any sync.
 
-What the files on the server look like is described in [SYNC.md](https://github.com/inventory69/simple-notes-sync/blob/main/docs/SYNC.md) of the Android app.
+What the files on the server look like is described in [SYNC.md](https://github.com/notedav/notedav-android/blob/main/docs/SYNC.md) of the Android app.
 
 ## Desktop
 

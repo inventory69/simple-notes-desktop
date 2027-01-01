@@ -29,8 +29,8 @@ Please be respectful and considerate in all interactions. We welcome contributor
 
 ```bash
 # Clone the repository
-git clone https://github.com/inventory69/simple-notes-desktop.git
-cd simple-notes-desktop
+git clone https://github.com/notedav/notedav-desktop.git
+cd notedav-desktop
 
 # Install dependencies
 pnpm install
@@ -82,7 +82,7 @@ For detailed build instructions, see [BUILDING.md](BUILDING.md).
 ## Commit Messages
 
 We follow [Conventional Commits](https://www.conventionalcommits.org/), kept **consistent with
-the sibling Android app** ([simple-notes-sync](https://github.com/inventory69/simple-notes-sync)):
+the sibling Android app** ([simple-notes-sync](https://github.com/notedav/notedav-android)):
 
 ```
 <type>(<scope>): <description>

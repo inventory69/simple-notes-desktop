@@ -4,7 +4,7 @@ The app works without any server: install it and start writing. The second half 
 
 ## Install
 
-All files are on the page of the [latest release](https://github.com/inventory69/simple-notes-desktop/releases/latest).
+All files are on the page of the [latest release](https://github.com/notedav/notedav-desktop/releases/latest).
 
 ### Windows
 
@@ -47,7 +47,7 @@ On Windows a notice in the note list tells you about a new version, **Install** 
 
 You need a WebDAV server. If you already use the Android app, skip this part and use the same one.
 
-If you have none, the Android repository contains a small Docker server. The [quick start](https://github.com/inventory69/simple-notes-sync/blob/main/QUICKSTART.md#1-server) there takes a few minutes.
+If you have none, the Android repository contains a small Docker server. The [quick start](https://github.com/notedav/notedav-android/blob/main/QUICKSTART.md#1-server) there takes a few minutes.
 
 Enter the WebDAV address of your account. The app creates a folder `notes/` below it and keeps everything in there, so do not add it to the address. Examples:
 
@@ -92,7 +92,7 @@ The app makes an encrypted copy next to the readable one, so the server needs as
 
 **Turn it off:** The same place, **Turn off**. The notes are written readable again and checked, then the encrypted copy is deleted. If this is interrupted, encryption stays on. Your other devices ask before they sync without encryption.
 
-How the encrypted files look is described in [SYNC.md](https://github.com/inventory69/simple-notes-sync/blob/main/docs/SYNC.md#end-to-end-encryption) of the Android app.
+How the encrypted files look is described in [SYNC.md](https://github.com/notedav/notedav-android/blob/main/docs/SYNC.md#end-to-end-encryption) of the Android app.
 
 ## Where your notes are
 

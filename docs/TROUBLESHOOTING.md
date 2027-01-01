@@ -7,7 +7,7 @@ The **cloud** at the bottom of the note list is a good first stop: click it to s
 ## Connecting fails
 
 1. **"The server could not be reached."** Open the address in a browser on the same computer. If it does not load there, the problem is the network: wrong IP address, a firewall on the server, or a VPN that does not route to your home network.
-2. **"The username or password is wrong."** For the [Docker server](https://github.com/inventory69/simple-notes-sync/blob/main/server/README.md), compare the username with `users:` in `config.yml`. The password there is a hash, enter the password itself in the app.
+2. **"The username or password is wrong."** For the [Docker server](https://github.com/notedav/notedav-android/blob/main/server/README.md), compare the username with `users:` in `config.yml`. The password there is a hash, enter the password itself in the app.
 3. **Is the address right?** It needs `http://` or `https://`, the port, and for Nextcloud and ownCloud the full WebDAV path, see [the examples](SETUP.md#server). Leave out `notes/`, the app adds it.
 4. **Does the server accept Basic authentication?** Digest authentication is not supported.
 
@@ -70,11 +70,13 @@ The Windows installers are not signed. Windows may say that it protected your PC
 
 If in doubt, check that your file is the one our public build produced:
 
-- Compare its SHA-256 (`Get-FileHash <file>` in PowerShell) with the one shown next to the file on the [release page](https://github.com/inventory69/simple-notes-desktop/releases/latest).
-- For releases after v0.17.0, verify the signed build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify <file> --repo inventory69/simple-notes-desktop`
+- Compare its SHA-256 (`Get-FileHash <file>` in PowerShell) with the one shown next to the file on the [release page](https://github.com/notedav/notedav-desktop/releases/latest).
+- Verify the signed build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify <file> --repo notedav/notedav-desktop`
+  - v0.18.0 and v0.18.1 were built before the repository moved: `gh attestation verify <file> --owner inventory69 --signer-repo inventory69/simple-notes-desktop`
+  - v0.17.0 and older have no provenance
 
-If your antivirus flags the file, please [open an issue](https://github.com/inventory69/simple-notes-desktop/issues) with the name of the engine and the detection.
+If your antivirus flags the file, please [open an issue](https://github.com/notedav/notedav-desktop/issues) with the name of the engine and the detection.
 
 ## Reporting a bug
 
-[Open an issue](https://github.com/inventory69/simple-notes-desktop/issues/new) with your app version (Settings → About), your system and the steps that lead to the problem. The activity log contains note titles, so look through it before you post parts of it.
+[Open an issue](https://github.com/notedav/notedav-desktop/issues/new) with your app version (Settings → About), your system and the steps that lead to the problem. The activity log contains note titles, so look through it before you post parts of it.

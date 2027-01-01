@@ -2,11 +2,13 @@
 <img src="src-tauri/icons/128x128@2x.png" width="128" alt="Logo" />
 </div>
 
-<h1 align="center">Simple Notes Desktop</h1>
+<h1 align="center">notedav</h1>
+
+<p align="center">Früher Simple Notes Desktop · <a href="https://notedav.com">notedav.com</a></p>
 
 <div align="center">
 
-[![Release](https://img.shields.io/github/v/release/inventory69/simple-notes-desktop?style=for-the-badge&label=Release)](https://github.com/inventory69/simple-notes-desktop/releases/latest)
+[![Release](https://img.shields.io/github/v/release/notedav/notedav-desktop?style=for-the-badge&label=Release)](https://github.com/notedav/notedav-desktop/releases/latest)
 [![Windows](https://img.shields.io/badge/Windows-10%2B-0078D6?style=for-the-badge)](#installieren)
 [![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](#installieren)
 [![Lizenz](https://img.shields.io/badge/Lizenz-AGPL_v3-blue?style=for-the-badge&logo=gnu)](LICENSE)
@@ -18,7 +20,7 @@
 
 Quelloffene Notizen und Checklisten für Windows und Linux. Sie funktionieren offline und synchronisieren mit deinem eigenen WebDAV-Server, auf Wunsch Ende-zu-Ende-verschlüsselt (Beta). Kein Konto und keine Cloud nötig, kein Tracking.
 
-Das Gegenstück zu [Simple Notes Sync](https://github.com/inventory69/simple-notes-sync) für Android, beide Apps nutzen denselben Ordner auf dem Server. Die App erreicht auch Server, an die eine Web-App nicht herankommt, etwa `localhost` oder `http://192.168.x.x` zu Hause. Ohne Server funktioniert sie genauso.
+Das Gegenstück zur [Android-App](https://github.com/notedav/notedav-android), beide Apps nutzen denselben Ordner auf dem Server. Die App erreicht auch Server, an die eine Web-App nicht herankommt, etwa `localhost` oder `http://192.168.x.x` zu Hause. Ohne Server funktioniert sie genauso.
 
 <p align="center">
   <img src="docs/screenshots/1-overview.png" width="270" alt="Notizliste mit Ordnern neben einer offenen Notiz mit Bild">
@@ -32,10 +34,12 @@ Gebaut mit Tauri und Rust, nicht mit Electron: Der `.exe`-Installer für Windows
 
 ## Installieren
 
-- **Windows 10 und 11:** `.exe` oder `.msi` aus dem [neuesten Release](https://github.com/inventory69/simple-notes-desktop/releases/latest). Neue Versionen meldet und installiert die App selbst.
-- **Debian, Ubuntu, Fedora:** `.deb` oder `.rpm` aus dem [neuesten Release](https://github.com/inventory69/simple-notes-desktop/releases/latest)
+Die Installer und die App selbst heißen noch Simple Notes Desktop.
+
+- **Windows 10 und 11:** `.exe` oder `.msi` aus dem [neuesten Release](https://github.com/notedav/notedav-desktop/releases/latest). Neue Versionen meldet und installiert die App selbst.
+- **Debian, Ubuntu, Fedora:** `.deb` oder `.rpm` aus dem [neuesten Release](https://github.com/notedav/notedav-desktop/releases/latest)
 - **Arch Linux:** [`simple-notes-desktop-bin`](https://aur.archlinux.org/packages/simple-notes-desktop-bin) im AUR
-- **Anderes Linux:** das `.AppImage` aus dem [neuesten Release](https://github.com/inventory69/simple-notes-desktop/releases/latest)
+- **Anderes Linux:** das `.AppImage` aus dem [neuesten Release](https://github.com/notedav/notedav-desktop/releases/latest)
 
 Die Windows-Installer sind nicht signiert, deshalb kann Windows oder ein Virenscanner warnen. Wie du deine Datei prüfst, steht in der [Fehlersuche](docs/TROUBLESHOOTING.md#windows-warns-about-the-installer).
 
@@ -43,7 +47,7 @@ Die Windows-Installer sind nicht signiert, deshalb kann Windows oder ein Virensc
 
 Installieren und losschreiben. Zum Synchronisieren mit anderen Geräten:
 
-1. Du brauchst einen WebDAV-Server. Hast du keinen, richtest du ihn mit Docker in ein paar Minuten ein, siehe [Schnellstart der Android-App](https://github.com/inventory69/simple-notes-sync/blob/main/README.de.md#schnellstart).
+1. Du brauchst einen WebDAV-Server. Hast du keinen, richtest du ihn mit Docker in ein paar Minuten ein, siehe [Schnellstart der Android-App](https://github.com/notedav/notedav-android/blob/main/README.de.md#schnellstart).
 2. Öffne **Settings → Connection** und trage Adresse, Benutzername und Passwort ein. Nutzt du die Android-App, nimm dieselbe Adresse und denselben Sync-Ordner wie dort.
 3. Klicke auf **Connect**. Ab jetzt gleichen sich deine Notizen von selbst ab.
 

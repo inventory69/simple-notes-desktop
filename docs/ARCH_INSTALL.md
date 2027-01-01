@@ -18,7 +18,7 @@ makepkg -si
 
 ## AppImage
 
-Download the `.AppImage` from the [latest release](https://github.com/inventory69/simple-notes-desktop/releases/latest), then:
+Download the `.AppImage` from the [latest release](https://github.com/notedav/notedav-desktop/releases/latest), then:
 
 ```bash
 sudo pacman -S --needed fuse3
@@ -30,8 +30,8 @@ chmod +x Simple.Notes.Desktop_*_amd64.AppImage
 
 ```bash
 sudo pacman -S --needed base-devel git nodejs pnpm rust webkit2gtk-4.1 libappindicator-gtk3 librsvg patchelf
-git clone https://github.com/inventory69/simple-notes-desktop.git
-cd simple-notes-desktop
+git clone https://github.com/notedav/notedav-desktop.git
+cd notedav-desktop
 pnpm install
 pnpm tauri build --no-bundle
 ./src-tauri/target/release/simple-notes-desktop
