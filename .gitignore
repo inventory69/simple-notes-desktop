@@ -25,7 +25,6 @@ dist-ssr
 
 # Tauri / Rust
 src-tauri/target/
-src-tauri/Cargo.lock
 
 # Build artifacts
 *.AppImage
