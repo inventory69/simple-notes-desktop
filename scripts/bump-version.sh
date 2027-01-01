@@ -6,9 +6,10 @@
 # Updates version in:
 #   1. package.json
 #   2. src-tauri/Cargo.toml
-#   3. src-tauri/tauri.conf.json
-#   4. aur/PKGBUILD (pkgver only, sha256sum must be updated after release)
-#   5. aur/.SRCINFO (pkgver and source URL)
+#   3. src-tauri/Cargo.lock (own entry only, dependencies stay)
+#   4. src-tauri/tauri.conf.json
+#   5. aur/PKGBUILD (pkgver only, sha256sum must be updated after release)
+#   6. aur/.SRCINFO (pkgver and source URL)
 
 set -euo pipefail
 
@@ -45,7 +46,7 @@ if [ "$CURRENT_VERSION" = "$NEW_VERSION" ]; then
 fi
 
 # ─── 1. package.json ──────────────────────────────────────────────────
-echo "[1/5] Updating package.json..."
+echo "[1/6] Updating package.json..."
 node -e "
 const fs = require('fs');
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf-8'));
@@ -55,12 +56,17 @@ fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
 echo "  ✓ package.json → $NEW_VERSION"
 
 # ─── 2. src-tauri/Cargo.toml ──────────────────────────────────────────
-echo "[2/5] Updating src-tauri/Cargo.toml..."
+echo "[2/6] Updating src-tauri/Cargo.toml..."
 sed -i "s/^version = \"$CURRENT_VERSION\"/version = \"$NEW_VERSION\"/" src-tauri/Cargo.toml
 echo "  ✓ Cargo.toml → $NEW_VERSION"
 
-# ─── 3. src-tauri/tauri.conf.json ─────────────────────────────────────
-echo "[3/5] Updating src-tauri/tauri.conf.json..."
+# ─── 3. src-tauri/Cargo.lock ──────────────────────────────────────────
+echo "[3/6] Updating src-tauri/Cargo.lock..."
+sed -i "/^name = \"simple-notes-desktop\"$/{n;s/\"$CURRENT_VERSION\"/\"$NEW_VERSION\"/}" src-tauri/Cargo.lock
+echo "  ✓ Cargo.lock → $NEW_VERSION"
+
+# ─── 4. src-tauri/tauri.conf.json ─────────────────────────────────────
+echo "[4/6] Updating src-tauri/tauri.conf.json..."
 node -e "
 const fs = require('fs');
 const conf = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf-8'));
@@ -69,15 +75,15 @@ fs.writeFileSync('src-tauri/tauri.conf.json', JSON.stringify(conf, null, 2) + '\
 "
 echo "  ✓ tauri.conf.json → $NEW_VERSION"
 
-# ─── 4. aur/PKGBUILD ──────────────────────────────────────────────────
-echo "[4/5] Updating aur/PKGBUILD..."
+# ─── 5. aur/PKGBUILD ──────────────────────────────────────────────────
+echo "[5/6] Updating aur/PKGBUILD..."
 sed -i "s/^pkgver=.*/pkgver=$NEW_VERSION/" aur/PKGBUILD
 sed -i "s/^pkgrel=.*/pkgrel=1/" aur/PKGBUILD
 sed -i "s/^sha256sums=('[^']*'/sha256sums=('SKIP'/" aur/PKGBUILD   # nur die .deb, LICENSE-Hash bleibt
 echo "  ✓ PKGBUILD → $NEW_VERSION (sha256sums='SKIP' – update after release!)"
 
-# ─── 5. aur/.SRCINFO ──────────────────────────────────────────────────
-echo "[5/5] Updating aur/.SRCINFO..."
+# ─── 6. aur/.SRCINFO ──────────────────────────────────────────────────
+echo "[6/6] Updating aur/.SRCINFO..."
 sed -i "s/pkgver = $CURRENT_VERSION/pkgver = $NEW_VERSION/" aur/.SRCINFO
 sed -i "s/pkgrel = .*/pkgrel = 1/" aur/.SRCINFO
 sed -i "s|simple-notes-desktop-bin-${CURRENT_VERSION}.deb::https://github.com/notedav/notedav-desktop/releases/download/v${CURRENT_VERSION}/Simple.Notes.Desktop_${CURRENT_VERSION}_amd64.deb|simple-notes-desktop-bin-${NEW_VERSION}.deb::https://github.com/notedav/notedav-desktop/releases/download/v${NEW_VERSION}/Simple.Notes.Desktop_${NEW_VERSION}_amd64.deb|" aur/.SRCINFO
@@ -93,6 +99,7 @@ echo ""
 echo "Updated files:"
 echo "  • package.json"
 echo "  • src-tauri/Cargo.toml"
+echo "  • src-tauri/Cargo.lock"
 echo "  • src-tauri/tauri.conf.json"
 echo "  • aur/PKGBUILD"
 echo "  • aur/.SRCINFO"

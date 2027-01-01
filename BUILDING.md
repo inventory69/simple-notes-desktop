@@ -163,7 +163,7 @@ Lade den [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge
 
 ## Versionierung
 
-Die Version steht in fünf Dateien, `pnpm bump <Version>` ändert sie überall.
+Die Version steht in sechs Dateien, `pnpm bump <Version>` ändert sie überall.
 
 Bei einem Release vorher den Abschnitt in `CHANGELOG.md` und die Kurzfassung in `changelog-short.txt` schreiben, dann:
 ```bash
@@ -175,6 +175,8 @@ git push origin main vX.Y.Z
 ```
 
 Ist der Entwurf veröffentlicht, folgt das AUR-Paket: `pnpm update-aur-sha X.Y.Z`, dann `aur/upload-aur.sh`.
+
+Die Rust-Pakete legt `src-tauri/Cargo.lock` fest. Neuere Versionen kommen nur mit `cargo update` in `src-tauri` und einem eigenen Commit in den Build.
 
 ---
 
