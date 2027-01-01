@@ -18,7 +18,7 @@ else
   VERSION=$(node -e "console.log(require('./package.json').version)")
 fi
 
-REPO_URL="https://github.com/inventory69/simple-notes-desktop"
+REPO_URL="https://github.com/notedav/notedav-desktop"
 DEB_FILENAME="Simple.Notes.Desktop_${VERSION}_amd64.deb"
 DEB_URL="${REPO_URL}/releases/download/v${VERSION}/${DEB_FILENAME}"
 TMPFILE=$(mktemp)

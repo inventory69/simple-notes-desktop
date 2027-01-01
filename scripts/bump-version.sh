@@ -80,7 +80,7 @@ echo "  ✓ PKGBUILD → $NEW_VERSION (sha256sums='SKIP' – update after releas
 echo "[5/5] Updating aur/.SRCINFO..."
 sed -i "s/pkgver = $CURRENT_VERSION/pkgver = $NEW_VERSION/" aur/.SRCINFO
 sed -i "s/pkgrel = .*/pkgrel = 1/" aur/.SRCINFO
-sed -i "s|simple-notes-desktop-bin-${CURRENT_VERSION}.deb::https://github.com/inventory69/simple-notes-desktop/releases/download/v${CURRENT_VERSION}/Simple.Notes.Desktop_${CURRENT_VERSION}_amd64.deb|simple-notes-desktop-bin-${NEW_VERSION}.deb::https://github.com/inventory69/simple-notes-desktop/releases/download/v${NEW_VERSION}/Simple.Notes.Desktop_${NEW_VERSION}_amd64.deb|" aur/.SRCINFO
+sed -i "s|simple-notes-desktop-bin-${CURRENT_VERSION}.deb::https://github.com/notedav/notedav-desktop/releases/download/v${CURRENT_VERSION}/Simple.Notes.Desktop_${CURRENT_VERSION}_amd64.deb|simple-notes-desktop-bin-${NEW_VERSION}.deb::https://github.com/notedav/notedav-desktop/releases/download/v${NEW_VERSION}/Simple.Notes.Desktop_${NEW_VERSION}_amd64.deb|" aur/.SRCINFO
 sed -i "0,/sha256sums = .*/s//sha256sums = SKIP/" aur/.SRCINFO   # nur der erste (die .deb)
 echo "  ✓ .SRCINFO → $NEW_VERSION"
 

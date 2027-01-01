@@ -22,9 +22,9 @@ makepkg -si
 
 ## Without the AUR
 
-The AppImage and building from source are described in [ARCH_INSTALL.md](https://github.com/inventory69/simple-notes-desktop/blob/main/docs/ARCH_INSTALL.md).
+The AppImage and building from source are described in [ARCH_INSTALL.md](https://github.com/notedav/notedav-desktop/blob/main/docs/ARCH_INSTALL.md).
 
 ## Links
 
-- **GitHub**: https://github.com/inventory69/simple-notes-desktop
-- **Issues**: https://github.com/inventory69/simple-notes-desktop/issues
+- **GitHub**: https://github.com/notedav/notedav-desktop
+- **Issues**: https://github.com/notedav/notedav-desktop/issues

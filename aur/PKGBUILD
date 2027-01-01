@@ -4,7 +4,7 @@ pkgver=0.18.1
 pkgrel=1
 pkgdesc="Cross-platform note-taking app with WebDAV sync, built with Tauri"
 arch=('x86_64')
-url="https://github.com/inventory69/simple-notes-desktop"
+url="https://github.com/notedav/notedav-desktop"
 license=('AGPL-3.0-only')
 depends=(
   'webkit2gtk-4.1'

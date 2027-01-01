@@ -171,7 +171,7 @@ describe('settings', () => {
     it('opens links outside of the app', async () => {
       await dialog.show('about');
       document.querySelector('[data-section="about"] a').click();
-      expect(openUrl).toHaveBeenCalledWith('https://github.com/inventory69/simple-notes-desktop');
+      expect(openUrl).toHaveBeenCalledWith('https://github.com/notedav/notedav-desktop');
     });
   });
 
